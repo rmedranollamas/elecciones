@@ -254,7 +254,7 @@
       color: #ffffff;
     }
 
-    /* Sticky Subnav */
+    /* Sticky Editorial Tab Bar */
     .subnav {
       position: sticky;
       top: 0;
@@ -267,27 +267,59 @@
     }
     .nav-inner {
       display: flex;
-      gap: 18px;
+      gap: 6px;
       overflow-x: auto;
       scrollbar-width: none;
       -webkit-overflow-scrolling: touch;
-      padding: 9px 0;
+      padding: 7px 0 0;
     }
     .nav-inner::-webkit-scrollbar { display: none; }
-    .nav-inner a {
-      text-decoration: none;
+    .tab-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
       color: var(--ink-muted);
+      font-family: var(--font-sans);
       font-size: 13px;
-      font-weight: 600;
+      font-weight: 700;
       white-space: nowrap;
-      padding: 4px 0;
-      border-bottom: 2px solid transparent;
-      transition: color 0.15s ease, border-color 0.15s ease;
+      padding: 8px 13px 10px;
+      border-bottom: 2.5px solid transparent;
+      border-radius: 6px 6px 0 0;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
     }
-    .nav-inner a:hover,
-    .nav-inner a.active {
+    .tab-btn:hover {
+      color: var(--ink);
+      background: rgba(28, 25, 23, 0.04);
+    }
+    .tab-btn.active {
       color: var(--ink);
       border-bottom-color: var(--border-strong);
+      background: rgba(255, 255, 255, 0.72);
+    }
+    .tab-pill-badge {
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #e8eef6;
+      color: #0055a7;
+    }
+    .tab-btn.active .tab-pill-badge {
+      background: var(--border-strong);
+      color: #ffffff;
+    }
+
+    .tab-panel {
+      display: none;
+    }
+    .tab-panel.active {
+      display: block;
     }
 
     .container {
@@ -295,11 +327,11 @@
       width: 100%;
     }
     section {
-      margin-top: 28px;
+      margin-top: 26px;
       scroll-margin-top: 56px;
       min-width: 0;
     }
-    section:first-of-type { margin-top: 4px; }
+    .tab-panel > section:first-child { margin-top: 2px; }
 
     .section-head {
       display: flex;
@@ -739,6 +771,220 @@
       color: #78350f;
       font-weight: 600;
     }
+
+    /* Histogram Sub-View Switcher & Editorial Scenario Cards */
+    .hist-view-panel { display: none; }
+    .hist-view-panel.active { display: block; }
+
+    .scenario-filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .scen-filter-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--bg-card);
+      color: var(--ink-muted);
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .scen-filter-pill:hover {
+      background: var(--bg-subtle);
+      color: var(--ink);
+    }
+    .scen-filter-pill.active {
+      background: var(--border-strong);
+      border-color: var(--border-strong);
+      color: #ffffff;
+    }
+    .scen-filter-swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+
+    .scenario-cards-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      align-items: stretch;
+    }
+    .scenario-cards-grid.single-focus {
+      grid-template-columns: minmax(0, 760px);
+    }
+    @media (max-width: 980px) {
+      .scenario-cards-grid,
+      .scenario-cards-grid.single-focus {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .scen-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px 14px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .scen-card.focused {
+      border-color: var(--border-strong);
+      box-shadow: 0 0 0 1.5px var(--border-strong), var(--shadow-md);
+    }
+    .scen-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px 10px;
+      flex-wrap: wrap;
+    }
+    .scen-card-title-wrap {
+      min-width: 0;
+      flex: 1 1 220px;
+    }
+    .scen-card-title {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 1.08rem;
+      font-weight: 700;
+      line-height: 1.24;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .scen-title-bar {
+      display: inline-block;
+      width: 4px;
+      height: 17px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+    .scen-card-sub {
+      margin: 4px 0 0;
+      font-size: 0.855rem;
+      color: var(--ink-muted);
+      line-height: 1.38;
+    }
+    .scen-card-sub strong { color: var(--ink); }
+    .scen-card-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .scen-prob-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      color: #ffffff;
+      white-space: nowrap;
+    }
+    .scen-cycle-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-warm);
+      color: var(--ink);
+      border-radius: var(--radius-sm);
+      padding: 4px 9px;
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .scen-cycle-btn:hover {
+      background: var(--bg-subtle);
+      border-color: var(--border-strong);
+    }
+
+    .scen-dumbbell-wrap {
+      padding: 4px 0 2px;
+      border-top: 1px solid var(--border-soft);
+      border-bottom: 1px solid var(--border-soft);
+    }
+    .scen-dumbbell-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .scen-partner-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      line-height: 1.35;
+    }
+    .scen-partner-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .scen-partner-sq {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+
+    .scen-bars-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .scen-bar-seg {
+      cursor: pointer;
+      transition: opacity 0.12s ease;
+    }
+    .scen-bar-seg:hover { opacity: 0.84; }
+
+    .scen-card-foot {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid var(--border-soft);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      font-size: 11px;
+      color: var(--ink-soft);
+    }
+    .scen-guide-card {
+      background: var(--bg-warm);
+      border: 1px dashed var(--border);
+      justify-content: space-between;
+    }
+    .scen-guide-list {
+      margin: 6px 0 0;
+      padding-left: 18px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      line-height: 1.5;
+    }
+    .scen-guide-list li + li { margin-top: 5px; }
+    .scen-guide-list strong { color: var(--ink); }
 
     /* Cartogram */
     .cartogram-grid {
@@ -1190,15 +1436,13 @@
     </div>
   </header>
 
-  <nav class="subnav" aria-label="Navegación de secciones">
-    <div class="nav-inner" id="subnav-links">
-      <a href="#sec-resumen" class="active">Resumen y Hemiciclo</a>
-      <a href="#sec-mayorias">Probabilidad de Mayorías</a>
-      <a href="#sec-cartograma">Mapa Provincial &amp; D'Hondt</a>
-      <a href="#sec-tendencia">Tendencia de Encuestas</a>
-      <a href="#sec-whatif">Simulador "What-If" &amp; Art. 99</a>
-      <a href="#sec-encuestadoras">Encuestadoras &amp; Sesgos</a>
-      <a href="#sec-backtest">Validación Histórica (LOOCV)</a>
+  <nav class="subnav" aria-label="Secciones del panel">
+    <div class="nav-inner" id="subnav-links" role="tablist">
+      <button type="button" class="tab-btn active" id="tab-resumen" role="tab" aria-selected="true" aria-controls="panel-resumen" data-tab="resumen">Resumen</button>
+      <button type="button" class="tab-btn" id="tab-escenarios" role="tab" aria-selected="false" aria-controls="panel-escenarios" data-tab="escenarios">Escenarios y Mayorías <span class="tab-pill-badge">5</span></button>
+      <button type="button" class="tab-btn" id="tab-mapa" role="tab" aria-selected="false" aria-controls="panel-mapa" data-tab="mapa">Mapa Provincial</button>
+      <button type="button" class="tab-btn" id="tab-simulador" role="tab" aria-selected="false" aria-controls="panel-simulador" data-tab="simulador">Simulador y Pactos</button>
+      <button type="button" class="tab-btn" id="tab-encuestas" role="tab" aria-selected="false" aria-controls="panel-encuestas" data-tab="encuestas">Encuestas y Validación</button>
     </div>
   </nav>
 
@@ -1208,346 +1452,197 @@
       <button class="btn-outline" id="btn-reset-mode" type="button">Volver al escenario Monte Carlo base</button>
     </div>
 
-    <!-- SECTION 1: HERO KPIs & HEMICYCLE -->
-    <section id="sec-resumen">
-      <div class="kpi-grid" id="hero-kpis">
-        {% for p in top_parties[:3] %}
-        <div class="kpi-card">
-          <div class="kpi-label"><span class="dot" style="background:{{ p.color }};"></span>{{ p.short_name }} (Mediana simulada)</div>
-          <div class="kpi-val tabular">{{ p.median }} escaños</div>
-          <div class="kpi-sub tabular">{{ p.vote_pct }}% voto · Media {{ "%.1f"|format(p.mean_seats) }} · 80%: {{ p.p10 }}–{{ p.p90 }}</div>
-        </div>
-        {% endfor %}
-        <div class="kpi-card">
-          <div class="kpi-label">PP + Vox (&ge; 176) · Bloqueo Art. 99.5</div>
-          <div class="kpi-val tabular">{{ "%.1f"|format(investiture.first_ballot.pp_vox.prob * 100) if investiture.first_ballot.pp_vox else "—" }}%</div>
-          <div class="kpi-sub tabular">Bloqueo institucional: {{ "%.1f"|format(investiture.deadlock_prob * 100) }}%</div>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <h3 class="card-title">Hemiciclo del Congreso (350 escaños · Mayoría 176)</h3>
-          <div class="svg-box" id="hemicycle-box">
-            <svg id="hemicycle-svg" viewBox="0 0 760 405" role="img" aria-label="Hemiciclo de 350 escaños del Congreso de los Diputados"></svg>
+    <!-- TAB 1: RESUMEN -->
+    <div class="tab-panel active" id="panel-resumen" role="tabpanel" aria-labelledby="tab-resumen" data-tab-panel="resumen">
+      <section id="sec-resumen">
+        <div class="kpi-grid" id="hero-kpis">
+          {% for p in top_parties[:3] %}
+          <div class="kpi-card">
+            <div class="kpi-label"><span class="dot" style="background:{{ p.color }};"></span>{{ p.short_name }} (Mediana simulada)</div>
+            <div class="kpi-val tabular">{{ p.median }} escaños</div>
+            <div class="kpi-sub tabular">{{ p.vote_pct }}% voto · Media {{ "%.1f"|format(p.mean_seats) }} · 80%: {{ p.p10 }}–{{ p.p90 }}</div>
           </div>
-          <div class="majority-bar" id="majority-bar" title="Distribución izquierda-derecha (línea central = 176 escaños)"></div>
-          <div class="majority-mid"><div class="majority-mid-line"></div></div>
-          <div class="legend-row" style="justify-content:space-between;margin-top:4px;">
-            <span class="legend-item">← Izquierda / plurinacional</span>
-            <span class="legend-item"><strong>176 mayoría</strong></span>
-            <span class="legend-item">Derecha →</span>
-          </div>
-          <div class="legend-row" id="tier-legend">
-            <span class="legend-item"><span class="dot" style="background:#374151;"></span> Seguro (&ge;99%): <strong id="t-seg">{{ tier_totals.seguros }}</strong></span>
-            <span class="legend-item"><span class="dot" style="background:#374151;opacity:0.65;"></span> Probable (75–99%): <strong id="t-prob">{{ tier_totals.probables }}</strong></span>
-            <span class="legend-item"><span class="dot" style="background:#fff;border:2px solid #374151;"></span> En juego (25–75%): <strong id="t-juego">{{ tier_totals.en_juego }}</strong></span>
+          {% endfor %}
+          <div class="kpi-card">
+            <div class="kpi-label">PP + Vox (&ge; 176) · Bloqueo Art. 99.5</div>
+            <div class="kpi-val tabular">{{ "%.1f"|format(investiture.first_ballot.pp_vox.prob * 100) if investiture.first_ballot.pp_vox else "—" }}%</div>
+            <div class="kpi-sub tabular">Bloqueo institucional: {{ "%.1f"|format(investiture.deadlock_prob * 100) }}%</div>
           </div>
         </div>
 
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;">
-            <h3 class="card-title" style="margin-bottom:8px;">Proyección Nacional de Votos y Escaños</h3>
-            <span class="muted tabular" style="font-size:12px;" id="nat-table-subtitle">Monte Carlo 50.000 tiradas</span>
-          </div>
-          <div class="table-wrap">
-            <table id="national-table" class="sticky-col-table">
-              <thead>
-                <tr>
-                  <th>Partido</th>
-                  <th class="num">Voto % (P10–P90)</th>
-                  <th class="num">Media</th>
-                  <th class="num">Rango 80%</th>
-                  <th class="num">Seg</th>
-                  <th class="num">Prob</th>
-                  <th class="num">Jue</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-          <div class="cis-strip" id="cis-diff-strip"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- SECTION 1B: SIMULATION MAJORITY HISTOGRAM -->
-    <section id="sec-mayorias">
-      <div class="section-head">
-        <h2>Distribución de Mayorías ({{ "{:,}".format(metadata.n_sims).replace(",", ".") }} Simulaciones)</h2>
-        <p>Cada barra agrupa los escenarios según el voto combinado de PP (+UPN-PP) y Vox</p>
-      </div>
-
-      <div class="grid-2-hist">
-        <div class="card hist-card">
-          <div class="hist-header">
-            <div>
-              <h3 class="hist-title">Probabilidad de cada mayoría</h3>
-              <p class="hist-sub">Simulaciones según el voto de PP y Vox; el color indica qué bloque suma mayoría.</p>
+        <div class="grid-2">
+          <div class="card">
+            <h3 class="card-title">Hemiciclo del Congreso (350 escaños · Mayoría 176)</h3>
+            <div class="svg-box" id="hemicycle-box">
+              <svg id="hemicycle-svg" viewBox="0 0 760 405" role="img" aria-label="Hemiciclo de 350 escaños del Congreso de los Diputados"></svg>
             </div>
-            <button type="button" class="btn-outline hist-focus-btn" id="btn-hist-clear-focus">Mostrar todos los bloques</button>
+            <div class="majority-bar" id="majority-bar" title="Distribución izquierda-derecha (línea central = 176 escaños)"></div>
+            <div class="majority-mid"><div class="majority-mid-line"></div></div>
+            <div class="legend-row" style="justify-content:space-between;margin-top:4px;">
+              <span class="legend-item">← Izquierda / plurinacional</span>
+              <span class="legend-item"><strong>176 mayoría</strong></span>
+              <span class="legend-item">Derecha →</span>
+            </div>
+            <div class="legend-row" id="tier-legend">
+              <span class="legend-item"><span class="dot" style="background:#374151;"></span> Seguro (&ge;99%): <strong id="t-seg">{{ tier_totals.seguros }}</strong></span>
+              <span class="legend-item"><span class="dot" style="background:#374151;opacity:0.65;"></span> Probable (75–99%): <strong id="t-prob">{{ tier_totals.probables }}</strong></span>
+              <span class="legend-item"><span class="dot" style="background:#fff;border:2px solid #374151;"></span> En juego (25–75%): <strong id="t-juego">{{ tier_totals.en_juego }}</strong></span>
+            </div>
           </div>
-          <div class="svg-box hist-svg-wrap">
-            <svg id="majority-hist-svg" viewBox="0 0 680 435" role="img" aria-label="Histograma de simulaciones de mayoría según el voto de PP y Vox"></svg>
-          </div>
-          <div class="hist-footer">
-            <span>Toca o pasa el cursor por las barras para ver el desglose exacto · Pulsa una etiqueta para resaltar</span>
-            <span class="tabular">Modelo electoral 29-N · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
-          </div>
-        </div>
 
-        <div class="card maj-breakdown-card">
-          <div>
-            <h3 class="card-title">Desglose de las cinco mayorías (mutuamente excluyentes)</h3>
-            <div class="maj-list" id="majority-breakdown"></div>
-          </div>
-          <div class="maj-insight-box" id="majority-insight"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- SECTION 2: 52-PROVINCE CARTOGRAM & LOREG D'HONDT INSPECTOR -->
-    <section id="sec-cartograma">
-      <div class="section-head">
-        <h2>Mapa de las 52 Circunscripciones &amp; Inspector LOREG Art. 163</h2>
-        <div class="seg-group" id="map-mode-toggle">
-          <button class="seg-btn active" data-mapmode="winner">Ganador</button>
-          <button class="seg-btn" data-mapmode="margin">Margen último escaño</button>
-          <button class="seg-btn" data-mapmode="en_juego">Escaños en juego</button>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-            <h3 class="card-title" style="margin:0;">Cartograma proporcional de Congreso (toca una provincia)</h3>
-            <span class="muted" style="font-size:11.5px;">Madrid 38 · Barcelona 32 · Valencia 16 · Cádiz 8</span>
-          </div>
-          <div class="district-select-row">
-            <label for="district-select" class="muted" style="font-size:12px;font-weight:600;">Selector rápido:</label>
-            <select id="district-select" class="district-select" aria-label="Seleccionar circunscripción"></select>
-          </div>
-          <div class="cartogram-grid" id="cartogram-grid"></div>
-          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
-            <h3 class="card-title">Escaños más reñidos (Top 8 circunscripciones)</h3>
-            <div class="table-scroll-hint">Desliza horizontalmente para ver todas las columnas →</div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;">
+              <h3 class="card-title" style="margin-bottom:8px;">Proyección Nacional de Votos y Escaños</h3>
+              <span class="muted tabular" style="font-size:12px;" id="nat-table-subtitle">Monte Carlo 50.000 tiradas</span>
+            </div>
             <div class="table-wrap">
-              <table id="battlegrounds-table" class="sticky-col-table">
-                <thead>
-                  <tr>
-                    <th>Provincia</th>
-                    <th class="num">Esc.</th>
-                    <th>Titular</th>
-                    <th>Aspirante</th>
-                    <th class="num">Margen %</th>
-                    <th class="num">~Votos</th>
-                  </tr>
-                </thead>
-                <tbody></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-
-        <div class="card" id="district-inspector">
-          <div class="inspector-head">
-            <div>
-              <div class="muted" style="font-size:11px;text-transform:uppercase;letter-spacing:0.04em;" id="insp-ccaa">—</div>
-              <h3 style="margin:2px 0 0;font-family:var(--font-serif);font-size:1.35rem;" id="insp-title">Madrid — 38 escaños</h3>
-            </div>
-            <div class="tabular inspector-meta" id="insp-meta">—</div>
-          </div>
-
-          <div id="insp-battle-box" class="battle-box"></div>
-
-          <div class="table-wrap">
-            <table id="insp-party-table" class="sticky-col-table">
-              <thead>
-                <tr>
-                  <th>Candidatura</th>
-                  <th class="num">Voto % (P10–P90)</th>
-                  <th class="num">Media</th>
-                  <th class="num">P10–P90</th>
-                  <th class="num">Seg / Prob / Jue</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-
-          <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
-            <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Cocientes D'Hondt y cifra de reparto (voto esperado)</h4>
-            <div id="insp-quotients"></div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- SECTION 3: 100-DAY POLLING TREND -->
-    <section id="sec-tendencia">
-      <div class="section-head">
-        <h2>Evolución de Encuestas Nacionales (últimos 100 días)</h2>
-        <p>Bandas smoothed (P10–P90) y sondeos individuales (rombos = CIS, círculos = resto de casas)</p>
-      </div>
-      <div class="card">
-        <div class="chip-toggles" id="trend-toggles"></div>
-        <div class="svg-box">
-          <svg id="trend-svg" viewBox="0 0 920 330" role="img" aria-label="Gráfico de tendencia electoral"></svg>
-        </div>
-      </div>
-    </section>
-
-    <!-- SECTION 4: WHAT-IF SWING & ART. 99 INVESTITURE SIMULATOR -->
-    <section id="sec-whatif">
-      <div class="section-head">
-        <h2>Simulador Interactivo "What-If" (52 Provincias LOREG) &amp; Pactómetro Art. 99 CE</h2>
-        <button class="btn-outline" id="btn-reset-sliders" type="button">Restablecer escenario base</button>
-      </div>
-
-      <div class="grid-2-eq">
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-            <h3 class="card-title" style="margin:0;">Desplazamiento nacional de voto (&Delta; pp)</h3>
-            <span class="muted tabular" style="font-size:12px;" id="whatif-summary">Escenario base intacto</span>
-          </div>
-          <div class="slider-grid" id="whatif-sliders"></div>
-          <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
-            <h4 class="card-title" style="font-size:11.5px;">Reparto LOREG Art. 163 en vivo (escenario simulado vs base)</h4>
-            <div class="table-wrap">
-              <table id="whatif-table" class="sticky-col-table">
+              <table id="national-table" class="sticky-col-table">
                 <thead>
                   <tr>
                     <th>Partido</th>
-                    <th class="num">Voto Base</th>
-                    <th class="num">Voto Sim.</th>
-                    <th class="num">Esc. Sim.</th>
-                    <th class="num">Diferencia</th>
+                    <th class="num">Voto % (P10–P90)</th>
+                    <th class="num">Media</th>
+                    <th class="num">Rango 80%</th>
+                    <th class="num">Seg</th>
+                    <th class="num">Prob</th>
+                    <th class="num">Jue</th>
                   </tr>
                 </thead>
                 <tbody></tbody>
               </table>
             </div>
+            <div class="cis-strip" id="cis-diff-strip"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 2: ESCENARIOS Y MAYORÍAS -->
+    <div class="tab-panel" id="panel-escenarios" role="tabpanel" aria-labelledby="tab-escenarios" data-tab-panel="escenarios">
+      <section id="sec-escenarios">
+        <div class="section-head">
+          <div>
+            <h2>Escaños de PP y Vox en las {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} Simulaciones del Modelo</h2>
+            <p>Distribución completa de escenarios políticos y probabilidad de mayorías parlamentarias</p>
+          </div>
+          <div class="seg-group" id="hist-mode-toggle" aria-label="Vista del histograma">
+            <button type="button" class="seg-btn active" data-histmode="scenarios">Por escaños (5 escenarios)</button>
+            <button type="button" class="seg-btn" data-histmode="vote">Por voto PP+Vox (%)</button>
           </div>
         </div>
 
-        <div class="card">
-          <h3 class="card-title">Constructor de Investidura Art. 99 CE (1.ª y 2.ª Vuelta)</h3>
-          <div class="pact-presets" id="pact-presets">
-            <button class="btn-outline" data-preset="pp_vox" type="button">PP + Vox</button>
-            <button class="btn-outline" data-preset="pp_minority" type="button">PP minoría (abst. Vox/PNV)</button>
-            <button class="btn-outline" data-preset="prog_sin_junts" type="button">PSOE + FA + Socios (abst. Junts)</button>
-            <button class="btn-outline" data-preset="plurinacional" type="button">Bloque Plurinacional</button>
-            <button class="btn-outline" data-preset="gran_coalicion" type="button">Gran Coalición</button>
-          </div>
-
-          <div class="pact-result-grid" id="custom-pact-result"></div>
-
-          <div id="pact-builder-rows" class="pact-rows-box"></div>
-
-          <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Escenarios Monte Carlo precalculados (50.000 tiradas)</h4>
-          <div class="table-wrap">
-            <table id="investiture-mc-table">
-              <thead>
-                <tr>
-                  <th>Votación</th>
-                  <th>Escenario</th>
-                  <th class="num">Prob.</th>
-                  <th class="num">Mediana</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- SECTION 5: POLLSTER ACCURACY & HOUSE EFFECTS -->
-    <section id="sec-encuestadoras">
-      <div class="section-head">
-        <h2>Índice de Precisión y Sesgos de Casa ("House Effects")</h2>
-        <input class="search-box" id="pollster-search" type="search" placeholder="Filtrar encuestadora…" aria-label="Filtrar encuestadora" />
-      </div>
-      <div class="card">
-        <div class="table-scroll-hint">Desliza horizontalmente para ver los sesgos de casa →</div>
-        <div class="table-wrap">
-          <table id="pollster-table" class="sticky-col-table">
-            <thead>
-              <tr>
-                <th class="sortable" data-sort="pollster">Encuestadora ↕</th>
-                <th class="sortable" data-sort="grade">Grado ↕</th>
-                <th class="num sortable" data-sort="n_elections">Elecc. ↕</th>
-                <th class="num sortable" data-sort="n_polls_2026">2026 ↕</th>
-                <th class="num sortable" data-sort="shrunk_mae">MAE enc. ↕</th>
-                <th class="num sortable" data-sort="herding_ratio">Herding ↕</th>
-                <th class="num sortable" data-sort="delta_PP">&Delta;PP ↕</th>
-                <th class="num sortable" data-sort="delta_PSOE">&Delta;PSOE ↕</th>
-                <th class="num sortable" data-sort="delta_VOX">&Delta;VOX ↕</th>
-                <th class="num sortable" data-sort="delta_FA">&Delta;FA ↕</th>
-                <th class="num sortable" data-sort="delta_PODEMOS">&Delta;PODEMOS ↕</th>
-              </tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- SECTION 6: OUT-OF-SAMPLE LOOCV BACKTEST DIAGNOSTICS -->
-    <section id="sec-backtest">
-      <div class="section-head">
-        <h2>Validación Fuera de Muestra LOOCV (2015-D a 2023-J)</h2>
-        <div class="seg-group" id="bt-horizon-toggle">
-          <button class="seg-btn active" data-hor="global">Global</button>
-          <button class="seg-btn" data-hor="T-15d">T-15d</button>
-          <button class="seg-btn" data-hor="T-6d">T-6d</button>
-          <button class="seg-btn" data-hor="T-1d">T-1d</button>
-        </div>
-      </div>
-
-      <div id="backtest-container">
-        {% if not has_backtest %}
-        <div class="card"><p class="muted" style="margin:0;">No se encontró <code>backtest_summary.json</code>. Ejecuta <code>elecciones backtest</code> para generar métricas de calibración.</p></div>
-        {% else %}
-        <div class="grid-2-eq">
-          <div class="card">
-            <h3 class="card-title">Comparativa de Motores (260 carreras provinciales · 1.750 escaños)</h3>
-            <div class="table-scroll-hint">Desliza horizontalmente para ver coberturas →</div>
-            <div class="table-wrap">
-              <table id="bt-models-table" class="sticky-col-table">
-                <thead>
-                  <tr>
-                    <th>Motor</th>
-                    <th class="num">MAE Voto P/N</th>
-                    <th class="num">MAE Esc. P/N</th>
-                    <th class="num">Brier / Log</th>
-                    <th class="num">Cov Voto 80/95 (P)</th>
-                    <th class="num">Cov Voto 80/95 (N)</th>
-                    <th class="num">Cov Esc. 80/95 (N)</th>
-                  </tr>
-                </thead>
-                <tbody></tbody>
-              </table>
+        <!-- SUB-VIEW A: SEAT-BINNED 5-SCENARIO HISTOGRAM -->
+        <div class="hist-view-panel active" id="hist-view-scenarios">
+          <div class="grid-2-hist">
+            <div class="card hist-card">
+              <div class="hist-header">
+                <div>
+                  <h3 class="hist-title">Escaños de PP y Vox en las simulaciones del modelo</h3>
+                  <p class="hist-sub">Cada barra agrupa las simulaciones por escaños de PP (+UPN-PP) y Vox; el color indica el escenario político.</p>
+                </div>
+                <button type="button" class="btn-outline hist-focus-btn" id="btn-scen-clear-focus">Mostrar los 5 escenarios</button>
+              </div>
+              <div class="svg-box hist-svg-wrap">
+                <svg id="scenario-hist-svg" viewBox="0 0 680 435" role="img" aria-label="Histograma de escaños de PP y Vox clasificado en cinco escenarios políticos"></svg>
+              </div>
+              <div class="hist-footer">
+                <span>Pasa el cursor por las barras para ver cada tramo · Pulsa una etiqueta para resaltar y filtrar</span>
+                <span class="tabular">Corte {{ freshness.as_of_human }} · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
+              </div>
             </div>
-            <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;" id="bt-cal-params"></div>
-          </div>
 
+            <div class="card maj-breakdown-card">
+              <div>
+                <h3 class="card-title">Los cinco escenarios (mutuamente excluyentes)</h3>
+                <div class="maj-list" id="scenario-breakdown"></div>
+              </div>
+              <div class="maj-insight-box" id="scenario-insight"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-VIEW B: VOTE-SHARE MAJORITY HISTOGRAM -->
+        <div class="hist-view-panel" id="hist-view-vote">
+          <div id="sec-mayorias">
+            <div class="grid-2-hist">
+              <div class="card hist-card">
+                <div class="hist-header">
+                  <div>
+                    <h3 class="hist-title">Probabilidad de cada mayoría</h3>
+                    <p class="hist-sub">Simulaciones según el voto de PP y Vox; el color indica qué bloque suma mayoría.</p>
+                  </div>
+                  <button type="button" class="btn-outline hist-focus-btn" id="btn-hist-clear-focus">Mostrar todos los bloques</button>
+                </div>
+                <div class="svg-box hist-svg-wrap">
+                  <svg id="majority-hist-svg" viewBox="0 0 680 435" role="img" aria-label="Histograma de simulaciones de mayoría según el voto de PP y Vox"></svg>
+                </div>
+                <div class="hist-footer">
+                  <span>Toca o pasa el cursor por las barras para ver el desglose exacto · Pulsa una etiqueta para resaltar</span>
+                  <span class="tabular">Modelo electoral 29-N · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
+                </div>
+              </div>
+
+              <div class="card maj-breakdown-card">
+                <div>
+                  <h3 class="card-title">Desglose de las cinco mayorías (mutuamente excluyentes)</h3>
+                  <div class="maj-list" id="majority-breakdown"></div>
+                </div>
+                <div class="maj-insight-box" id="majority-insight"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- REPRESENTATIVE SCENARIO SIMULATION CARDS -->
+      <section id="sec-escenarios-cards">
+        <div class="section-head">
+          <div>
+            <h2>Simulaciones Representativas por Escenario</h2>
+            <p>Resultados reales extraídos del modelo Monte Carlo (medoide típico + 4 tiradas alternativas por escenario)</p>
+          </div>
+        </div>
+        <div class="scenario-filter-bar" id="scenario-filter-bar" role="group" aria-label="Filtrar escenario"></div>
+        <div class="scenario-cards-grid" id="scenario-cards-grid"></div>
+      </section>
+    </div>
+
+    <!-- TAB 3: MAPA PROVINCIAL -->
+    <div class="tab-panel" id="panel-mapa" role="tabpanel" aria-labelledby="tab-mapa" data-tab-panel="mapa">
+      <section id="sec-cartograma">
+        <div class="section-head">
+          <h2>Mapa de las 52 Circunscripciones &amp; Inspector LOREG Art. 163</h2>
+          <div class="seg-group" id="map-mode-toggle">
+            <button class="seg-btn active" data-mapmode="winner">Ganador</button>
+            <button class="seg-btn" data-mapmode="margin">Margen último escaño</button>
+            <button class="seg-btn" data-mapmode="en_juego">Escaños en juego</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
           <div class="card">
-            <h3 class="card-title">Calibración Empírica por Niveles de Certidumbre</h3>
-            <div id="bt-tiers-bars"></div>
-            <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
-              <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Error fuera de muestra por convocatoria histórica</h4>
-              <div class="table-scroll-hint">Desliza horizontalmente para ver métricas →</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+              <h3 class="card-title" style="margin:0;">Cartograma proporcional de Congreso (toca una provincia)</h3>
+              <span class="muted" style="font-size:11.5px;">Madrid 38 · Barcelona 32 · Valencia 16 · Cádiz 8</span>
+            </div>
+            <div class="district-select-row">
+              <label for="district-select" class="muted" style="font-size:12px;font-weight:600;">Selector rápido:</label>
+              <select id="district-select" class="district-select" aria-label="Seleccionar circunscripción"></select>
+            </div>
+            <div class="cartogram-grid" id="cartogram-grid"></div>
+            <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+              <h3 class="card-title">Escaños más reñidos (Top 8 circunscripciones)</h3>
+              <div class="table-scroll-hint">Desliza horizontalmente para ver todas las columnas →</div>
               <div class="table-wrap">
-                <table id="bt-elections-table" class="sticky-col-table">
+                <table id="battlegrounds-table" class="sticky-col-table">
                   <thead>
                     <tr>
-                      <th>Elección</th>
-                      <th class="num">MAE Voto P/N</th>
-                      <th class="num">MAE Esc. P/N</th>
-                      <th class="num">Brier</th>
-                      <th class="num">Cov Voto 80/95 (P)</th>
-                      <th class="num">Cov Esc. 80/95 (N)</th>
+                      <th>Provincia</th>
+                      <th class="num">Esc.</th>
+                      <th>Titular</th>
+                      <th>Aspirante</th>
+                      <th class="num">Margen %</th>
+                      <th class="num">~Votos</th>
                     </tr>
                   </thead>
                   <tbody></tbody>
@@ -1555,10 +1650,220 @@
               </div>
             </div>
           </div>
+
+          <div class="card" id="district-inspector">
+            <div class="inspector-head">
+              <div>
+                <div class="muted" style="font-size:11px;text-transform:uppercase;letter-spacing:0.04em;" id="insp-ccaa">—</div>
+                <h3 style="margin:2px 0 0;font-family:var(--font-serif);font-size:1.35rem;" id="insp-title">Madrid — 38 escaños</h3>
+              </div>
+              <div class="tabular inspector-meta" id="insp-meta">—</div>
+            </div>
+
+            <div id="insp-battle-box" class="battle-box"></div>
+
+            <div class="table-wrap">
+              <table id="insp-party-table" class="sticky-col-table">
+                <thead>
+                  <tr>
+                    <th>Candidatura</th>
+                    <th class="num">Voto % (P10–P90)</th>
+                    <th class="num">Media</th>
+                    <th class="num">P10–P90</th>
+                    <th class="num">Seg / Prob / Jue</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+
+            <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
+              <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Cocientes D'Hondt y cifra de reparto (voto esperado)</h4>
+              <div id="insp-quotients"></div>
+            </div>
+          </div>
         </div>
-        {% endif %}
-      </div>
-    </section>
+      </section>
+    </div>
+
+    <!-- TAB 4: SIMULADOR Y PACTOS -->
+    <div class="tab-panel" id="panel-simulador" role="tabpanel" aria-labelledby="tab-simulador" data-tab-panel="simulador">
+      <section id="sec-whatif">
+        <div class="section-head">
+          <h2>Simulador Interactivo "What-If" (52 Provincias LOREG) &amp; Pactómetro Art. 99 CE</h2>
+          <button class="btn-outline" id="btn-reset-sliders" type="button">Restablecer escenario base</button>
+        </div>
+
+        <div class="grid-2-eq">
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+              <h3 class="card-title" style="margin:0;">Desplazamiento nacional de voto (&Delta; pp)</h3>
+              <span class="muted tabular" style="font-size:12px;" id="whatif-summary">Escenario base intacto</span>
+            </div>
+            <div class="slider-grid" id="whatif-sliders"></div>
+            <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
+              <h4 class="card-title" style="font-size:11.5px;">Reparto LOREG Art. 163 en vivo (escenario simulado vs base)</h4>
+              <div class="table-wrap">
+                <table id="whatif-table" class="sticky-col-table">
+                  <thead>
+                    <tr>
+                      <th>Partido</th>
+                      <th class="num">Voto Base</th>
+                      <th class="num">Voto Sim.</th>
+                      <th class="num">Esc. Sim.</th>
+                      <th class="num">Diferencia</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Constructor de Investidura Art. 99 CE (1.ª y 2.ª Vuelta)</h3>
+            <div class="pact-presets" id="pact-presets">
+              <button class="btn-outline" data-preset="pp_vox" type="button">PP + Vox</button>
+              <button class="btn-outline" data-preset="pp_minority" type="button">PP minoría (abst. Vox/PNV)</button>
+              <button class="btn-outline" data-preset="prog_sin_junts" type="button">PSOE + FA + Socios (abst. Junts)</button>
+              <button class="btn-outline" data-preset="plurinacional" type="button">Bloque Plurinacional</button>
+              <button class="btn-outline" data-preset="gran_coalicion" type="button">Gran Coalición</button>
+            </div>
+
+            <div class="pact-result-grid" id="custom-pact-result"></div>
+
+            <div id="pact-builder-rows" class="pact-rows-box"></div>
+
+            <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Escenarios Monte Carlo precalculados (50.000 tiradas)</h4>
+            <div class="table-wrap">
+              <table id="investiture-mc-table">
+                <thead>
+                  <tr>
+                    <th>Votación</th>
+                    <th>Escenario</th>
+                    <th class="num">Prob.</th>
+                    <th class="num">Mediana</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 5: ENCUESTAS Y VALIDACIÓN -->
+    <div class="tab-panel" id="panel-encuestas" role="tabpanel" aria-labelledby="tab-encuestas" data-tab-panel="encuestas">
+      <section id="sec-tendencia">
+        <div class="section-head">
+          <h2>Evolución de Encuestas Nacionales (últimos 100 días)</h2>
+          <p>Bandas smoothed (P10–P90) y sondeos individuales (rombos = CIS, círculos = resto de casas)</p>
+        </div>
+        <div class="card">
+          <div class="chip-toggles" id="trend-toggles"></div>
+          <div class="svg-box">
+            <svg id="trend-svg" viewBox="0 0 920 330" role="img" aria-label="Gráfico de tendencia electoral"></svg>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-encuestadoras">
+        <div class="section-head">
+          <h2>Índice de Precisión y Sesgos de Casa ("House Effects")</h2>
+          <input class="search-box" id="pollster-search" type="search" placeholder="Filtrar encuestadora…" aria-label="Filtrar encuestadora" />
+        </div>
+        <div class="card">
+          <div class="table-scroll-hint">Desliza horizontalmente para ver los sesgos de casa →</div>
+          <div class="table-wrap">
+            <table id="pollster-table" class="sticky-col-table">
+              <thead>
+                <tr>
+                  <th class="sortable" data-sort="pollster">Encuestadora ↕</th>
+                  <th class="sortable" data-sort="grade">Grado ↕</th>
+                  <th class="num sortable" data-sort="n_elections">Elecc. ↕</th>
+                  <th class="num sortable" data-sort="n_polls_2026">2026 ↕</th>
+                  <th class="num sortable" data-sort="shrunk_mae">MAE enc. ↕</th>
+                  <th class="num sortable" data-sort="herding_ratio">Herding ↕</th>
+                  <th class="num sortable" data-sort="delta_PP">&Delta;PP ↕</th>
+                  <th class="num sortable" data-sort="delta_PSOE">&Delta;PSOE ↕</th>
+                  <th class="num sortable" data-sort="delta_VOX">&Delta;VOX ↕</th>
+                  <th class="num sortable" data-sort="delta_FA">&Delta;FA ↕</th>
+                  <th class="num sortable" data-sort="delta_PODEMOS">&Delta;PODEMOS ↕</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-backtest">
+        <div class="section-head">
+          <h2>Validación Fuera de Muestra LOOCV (2015-D a 2023-J)</h2>
+          <div class="seg-group" id="bt-horizon-toggle">
+            <button class="seg-btn active" data-hor="global">Global</button>
+            <button class="seg-btn" data-hor="T-15d">T-15d</button>
+            <button class="seg-btn" data-hor="T-6d">T-6d</button>
+            <button class="seg-btn" data-hor="T-1d">T-1d</button>
+          </div>
+        </div>
+
+        <div id="backtest-container">
+          {% if not has_backtest %}
+          <div class="card"><p class="muted" style="margin:0;">No se encontró <code>backtest_summary.json</code>. Ejecuta <code>elecciones backtest</code> para generar métricas de calibración.</p></div>
+          {% else %}
+          <div class="grid-2-eq">
+            <div class="card">
+              <h3 class="card-title">Comparativa de Motores (260 carreras provinciales · 1.750 escaños)</h3>
+              <div class="table-scroll-hint">Desliza horizontalmente para ver coberturas →</div>
+              <div class="table-wrap">
+                <table id="bt-models-table" class="sticky-col-table">
+                  <thead>
+                    <tr>
+                      <th>Motor</th>
+                      <th class="num">MAE Voto P/N</th>
+                      <th class="num">MAE Esc. P/N</th>
+                      <th class="num">Brier / Log</th>
+                      <th class="num">Cov Voto 80/95 (P)</th>
+                      <th class="num">Cov Voto 80/95 (N)</th>
+                      <th class="num">Cov Esc. 80/95 (N)</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+              <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;" id="bt-cal-params"></div>
+            </div>
+
+            <div class="card">
+              <h3 class="card-title">Calibración Empírica por Niveles de Certidumbre</h3>
+              <div id="bt-tiers-bars"></div>
+              <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
+                <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Error fuera de muestra por convocatoria histórica</h4>
+                <div class="table-scroll-hint">Desliza horizontalmente para ver métricas →</div>
+                <div class="table-wrap">
+                  <table id="bt-elections-table" class="sticky-col-table">
+                    <thead>
+                      <tr>
+                        <th>Elección</th>
+                        <th class="num">MAE Voto P/N</th>
+                        <th class="num">MAE Esc. P/N</th>
+                        <th class="num">Brier</th>
+                        <th class="num">Cov Voto 80/95 (P)</th>
+                        <th class="num">Cov Esc. 80/95 (N)</th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+          {% endif %}
+        </div>
+      </section>
+    </div>
   </main>
 
   <footer>
@@ -1593,11 +1898,16 @@
       ];
 
       const STATE = {
+        activeTab: "resumen",
+        histMode: "scenarios",
         engine: DATA.metadata.engine || "ensemble",
         cis: DATA.metadata.exclude_cis_headline ? "without" : "with",
         mapMode: "winner",
         selectedCpro: "26",
         histFocusCat: null,
+        scenFocusKey: null,
+        scenFilterKey: "all",
+        scenDrawIdx: {},
         hiddenTrendParties: new Set(),
         pollsterFilter: "",
         pollsterSortKey: "shrunk_mae",
@@ -2614,6 +2924,837 @@
         }
       }
 
+      // SEAT-BINNED 5-SCENARIO HISTOGRAM & REPRESENTATIVE SCENARIO CARDS
+      const SCENARIO_STACK_FALLBACK = [
+        "victoria_izquierda",
+        "decide_junts",
+        "no_hay_sorpresas",
+        "gana_psoe_gobierna_pp",
+        "ola_derecha",
+      ];
+      const SCENARIO_DISPLAY_ORDER = [
+        "victoria_izquierda",
+        "decide_junts",
+        "gana_psoe_gobierna_pp",
+        "no_hay_sorpresas",
+        "ola_derecha",
+      ];
+      const SCENARIO_DEFAULTS = {
+        victoria_izquierda: {
+          key: "victoria_izquierda",
+          label: "Victoria de la izquierda",
+          card_title: "Escenario 1. Un Gobierno de la izquierda",
+          sublabel: "PP + Vox < 176 y PSOE + socios sin Junts ≥ 176",
+          color: "#e11d2e",
+        },
+        decide_junts: {
+          key: "decide_junts",
+          label: "Decide Junts",
+          card_title: "Escenario 2. Decide Junts",
+          sublabel: "Ni PP + Vox ni PSOE + socios sin Junts llegan a 176",
+          color: "#9ca3af",
+        },
+        gana_psoe_gobierna_pp: {
+          key: "gana_psoe_gobierna_pp",
+          label: "Gana el PSOE, gobierna el PP",
+          card_title: "Escenario 3. Gana el PSOE, gobierna el PP",
+          sublabel: "PSOE supera en escaños al PP, pero PP + Vox suma 176–199",
+          color: "#85addb",
+        },
+        no_hay_sorpresas: {
+          key: "no_hay_sorpresas",
+          label: "No hay sorpresas",
+          card_title: "Escenario 4. No hay sorpresas",
+          sublabel: "PP supera o iguala al PSOE y PP + Vox suma 176–199",
+          color: "#0055a7",
+        },
+        ola_derecha: {
+          key: "ola_derecha",
+          label: "Ola de la derecha",
+          card_title: "Escenario 5. Ola de la derecha",
+          sublabel: "PP + Vox alcanza o supera los 200 escaños",
+          color: "#08244b",
+        },
+      };
+      const SCENARIO_PARTNER_ORDER = [
+        "FA", "ADELANTE", "COMPROMIS_FV", "PODEMOS", "UPC", "ARA_MES",
+        "BNG", "ERC", "EH_BILDU", "PNV", "GEROA_BAI", "CCA", "TERUEL_EXISTE", "SORIA_YA", "JUNTS",
+      ];
+
+      function resolveScenarioSimulations() {
+        const pre = DATA.investiture && DATA.investiture.scenario_simulations;
+        if (pre && Array.isArray(pre.bins) && pre.bins.length > 0 && Array.isArray(pre.scenarios)) {
+          return pre;
+        }
+        // Fallback synthesis from sim_sample for legacy bundles lacking scenario_simulations
+        const sample = DATA.sim_sample || [];
+        if (!sample.length) return null;
+        const alliesNoJunts = [
+          "PSOE", "FA", "PODEMOS", "COMPROMIS_FV", "UPC", "ARA_MES", "ADELANTE",
+          "ERC", "EH_BILDU", "PNV", "GEROA_BAI", "BNG", "CCA", "TERUEL_EXISTE", "SORIA_YA"
+        ];
+        const parsed = sample.map((d, idx) => {
+          const sh = d.shares || {};
+          const st = d.seats || {};
+          const ppSeats = Number(st.PP || 0) + Number(st.UPN_PP || 0);
+          const voxSeats = Number(st.VOX || 0);
+          const rightSeats = ppSeats + voxSeats;
+          const psoeSeats = Number(st.PSOE || 0);
+          const leftNoJ = alliesNoJunts.reduce((acc, p) => acc + Number(st[p] || 0), 0);
+          const leftWithJ = leftNoJ + Number(st.JUNTS || 0);
+          const rightVote = Number(sh.PP || 0) + Number(sh.UPN_PP || 0) + Number(sh.VOX || 0);
+          let key = "no_hay_sorpresas";
+          if (rightSeats < 176) {
+            key = leftNoJ >= 176 ? "victoria_izquierda" : "decide_junts";
+          } else if (rightSeats >= 200) {
+            key = "ola_derecha";
+          } else {
+            key = psoeSeats > ppSeats ? "gana_psoe_gobierna_pp" : "no_hay_sorpresas";
+          }
+          return {
+            key,
+            sim_index: idx,
+            right_vote_pct: Number(rightVote.toFixed(2)),
+            pp_seats: ppSeats,
+            vox_seats: voxSeats,
+            right_seats: rightSeats,
+            psoe_seats: psoeSeats,
+            left_no_junts_seats: leftNoJ,
+            left_with_junts_seats: leftWithJ,
+            seats: st,
+            shares: sh,
+          };
+        });
+        const baseRightVote = Number(
+          (parsed.reduce((acc, r) => acc + r.right_vote_pct, 0) / parsed.length).toFixed(2)
+        );
+        parsed.forEach(r => {
+          r.delta_right_vote_pp = Number((r.right_vote_pct - baseRightVote).toFixed(2));
+        });
+        const rsAll = parsed.map(r => r.right_seats).sort((a, b) => a - b);
+        const bw = 2;
+        const xMin = Math.max(0, Math.floor(rsAll[0] / bw) * bw);
+        const xMax = Math.min(350, (Math.floor(rsAll[rsAll.length - 1] / bw) + 1) * bw);
+        const nBins = Math.max(4, Math.round((xMax - xMin) / bw));
+        const bins = [];
+        for (let b = 0; b < nBins; b++) {
+          bins.push({
+            x0: xMin + b * bw,
+            x1: xMin + (b + 1) * bw,
+            total: 0,
+            counts: Object.fromEntries(SCENARIO_STACK_FALLBACK.map(k => [k, 0])),
+          });
+        }
+        const byKey = Object.fromEntries(SCENARIO_DISPLAY_ORDER.map(k => [k, []]));
+        parsed.forEach(r => {
+          byKey[r.key].push(r);
+          let bi = Math.floor((r.right_seats - xMin) / bw);
+          if (bi >= nBins) bi = nBins - 1;
+          if (bi >= 0 && bi < nBins) {
+            bins[bi].counts[r.key] += 1;
+            bins[bi].total += 1;
+          }
+        });
+        const qOf = (arr, q) => {
+          if (!arr.length) return null;
+          const s = [...arr].sort((a, b) => a - b);
+          return s[Math.min(s.length - 1, Math.max(0, Math.floor((s.length - 1) * q)))];
+        };
+        const scenarios = SCENARIO_DISPLAY_ORDER.map(k => {
+          const def = SCENARIO_DEFAULTS[k];
+          const rows = byKey[k];
+          const rs = rows.map(r => r.right_seats);
+          const vs = rows.map(r => r.right_vote_pct);
+          const medV = qOf(vs, 0.5);
+          return Object.assign({}, def, {
+            count: rows.length,
+            prob: rows.length / parsed.length,
+            median_right_seats: qOf(rs, 0.5),
+            p10_right_seats: qOf(rs, 0.1),
+            p90_right_seats: qOf(rs, 0.9),
+            median_right_vote_pct: medV,
+            p10_right_vote_pct: qOf(vs, 0.1),
+            p90_right_vote_pct: qOf(vs, 0.9),
+            median_delta_right_vote_pp: medV !== null ? Number((medV - baseRightVote).toFixed(2)) : null,
+            draws: rows.slice(0, 5),
+          });
+        });
+        return {
+          n_sims: parsed.length,
+          bin_width: bw,
+          x_min: xMin,
+          x_max: xMax,
+          x_label: "Escaños de PP y Vox (176, mayoría)",
+          majority_threshold: 176,
+          wave_threshold: 200,
+          baseline_right_vote_pct: baseRightVote,
+          mean_right_seats: Number((rsAll.reduce((a, b) => a + b, 0) / rsAll.length).toFixed(2)),
+          median_right_seats: qOf(rsAll, 0.5),
+          p10_right_seats: qOf(rsAll, 0.1),
+          p90_right_seats: qOf(rsAll, 0.9),
+          stack_order: [...SCENARIO_STACK_FALLBACK],
+          psoe_allies_no_junts: alliesNoJunts,
+          scenarios,
+          bins,
+        };
+      }
+
+      function toggleScenarioFocus(scenKey) {
+        STATE.scenFocusKey = STATE.scenFocusKey === scenKey ? null : scenKey;
+        renderScenarioHistogram();
+        renderScenarioCards();
+      }
+
+      function renderScenarioHistogram() {
+        const svg = document.getElementById("scenario-hist-svg");
+        const clearBtn = document.getElementById("btn-scen-clear-focus");
+        if (!svg) return;
+
+        const data = resolveScenarioSimulations();
+        if (!data || !data.bins || !data.bins.length) {
+          svg.innerHTML = `<text x="340" y="210" text-anchor="middle" fill="#78716c" font-size="13">Sin datos de escenarios disponibles</text>`;
+          return;
+        }
+
+        const focus = STATE.scenFocusKey;
+        if (clearBtn && clearBtn.classList) {
+          clearBtn.classList.toggle("visible", Boolean(focus));
+        }
+
+        const stackOrder = data.stack_order || SCENARIO_STACK_FALLBACK;
+        const scenByKey = {};
+        (data.scenarios || []).forEach(s => { scenByKey[s.key] = s; });
+        const getScen = k => scenByKey[k] || Object.assign({ count: 0, prob: 0, draws: [] }, SCENARIO_DEFAULTS[k] || { key: k, label: k, sublabel: "", color: "#64748b" });
+
+        const isCompact = (typeof window !== "undefined" && Number(window.innerWidth || 1280) <= 620);
+        const W = isCompact ? 400 : 680;
+        const H = isCompact ? 470 : 435;
+        const padL = isCompact ? 14 : 26;
+        const padR = isCompact ? 14 : 26;
+        const plotTop = isCompact ? 96 : 84;
+        const plotBottom = isCompact ? 396 : 366;
+        const plotW = W - padL - padR;
+        const plotH = plotBottom - plotTop;
+        if (typeof svg.setAttribute === "function") {
+          svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        }
+
+        const bins = data.bins;
+        const xMin = Number(data.x_min);
+        const xMax = Number(data.x_max);
+        const xSpan = Math.max(1e-6, xMax - xMin);
+        const majSeat = Number(data.majority_threshold || 176);
+        const waveSeat = Number(data.wave_threshold || 200);
+        const maxTotal = Math.max(1, ...bins.map(b => Number(b.total || 0)));
+        const xPx = val => padL + ((val - xMin) / xSpan) * plotW;
+        const barTopY = tot => plotBottom - (Number(tot || 0) / maxTotal) * plotH;
+
+        const cf = isCounterfactualMode();
+        const { solved, movedCount } = computeCurrentWhatIf();
+        const isScenarioModified = cf || movedCount > 0;
+        const curRightSeats = isScenarioModified
+          ? (Number((solved.natSeats || {}).PP || 0) + Number((solved.natSeats || {}).UPN_PP || 0) + Number((solved.natSeats || {}).VOX || 0))
+          : null;
+
+        let html = "";
+
+        // Stacked histogram step bars
+        const rawBarW = plotW / bins.length;
+        const drawBarW = rawBarW + 0.35;
+        html += `<g id="scen-bars-layer">`;
+        for (let i = 0; i < bins.length; i++) {
+          const b = bins[i];
+          const bx = padL + i * rawBarW;
+          let curY = plotBottom;
+          const counts = b.counts || {};
+          for (const k of stackOrder) {
+            const cnt = Number(counts[k] || 0);
+            if (cnt <= 0) continue;
+            const segH = (cnt / maxTotal) * plotH;
+            const segY = curY - segH;
+            const sc = getScen(k);
+            const op = !focus || focus === k ? "0.97" : "0.16";
+            html += `<rect class="hist-seg scen-seg" data-scen="${esc(k)}" x="${bx.toFixed(2)}" y="${segY.toFixed(2)}" width="${drawBarW.toFixed(2)}" height="${Math.max(0.6, segH + 0.25).toFixed(2)}" fill="${sc.color}" fill-opacity="${op}" />`;
+            curY = segY;
+          }
+        }
+        html += `</g>`;
+
+        // Crisp vertical majority rule at 176 seats (matching El País style)
+        const majInRange = majSeat >= xMin && majSeat <= xMax;
+        const majPx = xPx(Math.max(xMin, Math.min(xMax, majSeat)));
+        if (majInRange) {
+          html += `<line x1="${majPx.toFixed(1)}" y1="${(plotTop - 54).toFixed(1)}" x2="${majPx.toFixed(1)}" y2="${(plotBottom + 2).toFixed(1)}" stroke="#1c1917" stroke-width="1.35" />`;
+        }
+
+        // X-axis baseline & clean seat ticks (bold 176, skip neighbors colliding with 176)
+        html += `<line x1="${padL}" y1="${plotBottom}" x2="${W - padR}" y2="${plotBottom}" stroke="#d6d0c4" stroke-width="1" />`;
+        const tickStep = xSpan > 110 ? 20 : (xSpan > 60 ? 20 : 10);
+        const firstTick = Math.ceil((xMin + 2) / tickStep) * tickStep;
+        const tickFont = isCompact ? 11.5 : 12.5;
+        for (let tv = firstTick; tv <= xMax - 2; tv += tickStep) {
+          if (majInRange && Math.abs(tv - majSeat) < (isCompact ? 13 : 10)) continue;
+          const tx = xPx(tv);
+          html += `<text x="${tx.toFixed(1)}" y="${(plotBottom + 20).toFixed(1)}" text-anchor="middle" font-size="${tickFont}" fill="#78716c" class="tabular">${tv}</text>`;
+        }
+        if (majInRange) {
+          html += `<text x="${majPx.toFixed(1)}" y="${(plotBottom + 20).toFixed(1)}" text-anchor="middle" font-size="${tickFont + 0.5}" font-weight="800" fill="#141311" class="tabular">${majSeat}</text>`;
+        }
+        html += `<text x="${(W / 2).toFixed(1)}" y="${(plotBottom + (isCompact ? 47 : 46)).toFixed(1)}" text-anchor="middle" font-size="${isCompact ? 12.2 : 13}" font-weight="500" fill="#292524">&larr; Escaños de PP y Vox (${majSeat}, mayoría) &rarr;</text>`;
+
+        // Counterfactual / What-If live seat reference marker
+        if (isScenarioModified && curRightSeats !== null) {
+          const clampedX = Math.max(xMin, Math.min(xMax, curRightSeats));
+          const mx = xPx(clampedX);
+          const pillW = isCompact ? 98 : 112;
+          const pillX = Math.max(padL + 2, Math.min(W - padR - pillW - 2, mx - pillW / 2));
+          const pillY = plotTop + 4;
+          html += `<g class="scen-cf-marker" pointer-events="none">`;
+          html += `<line x1="${mx.toFixed(1)}" y1="${(pillY + 18).toFixed(1)}" x2="${mx.toFixed(1)}" y2="${plotBottom}" stroke="#1c1917" stroke-width="1.8" stroke-dasharray="4 3" />`;
+          html += `<rect x="${pillX.toFixed(1)}" y="${pillY}" width="${pillW}" height="20" rx="4" fill="#1c1917" />`;
+          html += `<text x="${(pillX + pillW / 2).toFixed(1)}" y="${pillY + 13.5}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff" class="tabular">Sim: ${curRightSeats} esc.</text>`;
+          html += `</g>`;
+        }
+
+        // Interactive hover band + bar hit targets (rendered underneath callouts)
+        html += `<rect id="scen-hover-band" x="0" y="${plotTop}" width="${rawBarW.toFixed(2)}" height="${plotH}" fill="#1c1917" fill-opacity="0.09" style="display:none;pointer-events:none;" />`;
+        html += `<g id="scen-hits-layer">`;
+        for (let i = 0; i < bins.length; i++) {
+          const b = bins[i];
+          if ((b.total || 0) <= 0) continue;
+          const bx = padL + i * rawBarW;
+          const bTop = Math.min(plotBottom - 24, barTopY(b.total) - 8);
+          html += `<rect class="hist-bin-hit scen-bin-hit" data-bin="${i}" x="${bx.toFixed(2)}" y="${Math.max(plotTop, bTop).toFixed(2)}" width="${rawBarW.toFixed(2)}" height="${(plotBottom - Math.max(plotTop, bTop)).toFixed(2)}" fill="transparent" />`;
+        }
+        html += `</g>`;
+
+        // Helper for local bar clearance
+        const minBarTopNear = (cx, halfSpan) => {
+          let bestTop = plotBottom;
+          for (let i = 0; i < bins.length; i++) {
+            const bMid = padL + (i + 0.5) * rawBarW;
+            if (bMid >= cx - halfSpan && bMid <= cx + halfSpan) {
+              const t = barTopY(bins[i].total);
+              if (t < bestTop) bestTop = t;
+            }
+          }
+          return bestTop;
+        };
+
+        // Direct editorial scenario callouts (matching Screenshot 2 layout)
+        const renderScenLabel = (scenKey, anchor, xPos, yPos, lines, opts = {}) => {
+          const sc = getScen(scenKey);
+          const pctStr = fmtHistBigPct(sc.prob);
+          const op = !focus || focus === scenKey ? "1" : "0.26";
+          const txtCol = opts.color || (scenKey === "decide_junts" ? "#6b7280" : (scenKey === "gana_psoe_gobierna_pp" ? "#4f81bd" : sc.color));
+          const titleFont = opts.titleFont || (isCompact ? 12.2 : 13.5);
+          const pctFont = opts.pctFont || (isCompact ? 14.5 : 16);
+          const haloCls = opts.noHalo ? "" : "hist-callout-halo";
+          let g = `<g class="hist-callout scen-callout" data-scen="${esc(scenKey)}" opacity="${op}">`;
+          let curY = yPos;
+          lines.forEach((line, idx) => {
+            const labelTxt = idx === 0 && opts.inlinePct ? `${line} (${pctStr})` : line;
+            g += `<text x="${xPos.toFixed(1)}" y="${curY.toFixed(1)}" text-anchor="${anchor}" font-size="${titleFont}" font-weight="800" fill="${txtCol}" class="${haloCls}">${esc(labelTxt)}</text>`;
+            curY += isCompact ? 15 : 16.5;
+          });
+          if (!opts.inlinePct) {
+            g += `<text x="${xPos.toFixed(1)}" y="${(curY + 1).toFixed(1)}" text-anchor="${anchor}" font-size="${pctFont}" font-weight="800" fill="${txtCol}" class="tabular ${haloCls}">${esc(pctStr)}</text>`;
+          }
+          g += `</g>`;
+          return g;
+        };
+
+        // 1. Top-center right of 176 line: "Gana el PSOE, gobierna el PP"
+        const ganaX = majInRange ? Math.min(W - padR - (isCompact ? 105 : 160), majPx + 10) : (padL + plotW * 0.42);
+        html += renderScenLabel(
+          "gana_psoe_gobierna_pp",
+          "start",
+          ganaX,
+          isCompact ? 34 : 36,
+          ["Gana el PSOE,", "gobierna el PP"]
+        );
+
+        // 2. Left of 176 line: "Decide Junts" (upper left) and "Victoria de la izquierda" (lower left)
+        const leftZoneRight = majInRange ? (majPx - 10) : (padL + plotW * 0.34);
+        const juntsX = Math.max(padL + (isCompact ? 70 : 92), leftZoneRight);
+        const juntsClearY = minBarTopNear(juntsX - 30, 42);
+        const juntsY = Math.max(plotTop + 14, Math.min(isCompact ? 154 : 144, juntsClearY - 70));
+        html += renderScenLabel("decide_junts", "end", juntsX, juntsY, ["Decide Junts"]);
+
+        const izqX = padL + (isCompact ? 4 : 8);
+        const izqClearY = minBarTopNear(izqX + 55, 52);
+        const izqY = Math.max(juntsY + (isCompact ? 62 : 66), Math.min(plotBottom - 84, izqClearY - 46));
+        html += renderScenLabel("victoria_izquierda", "start", izqX, izqY, ["Victoria de la", "izquierda"]);
+
+        // 3. Inside royal-blue mid-right zone [176, 200): "No hay sorpresas"
+        const midLeftPx = xPx(Math.max(xMin, majSeat));
+        const midRightPx = xPx(Math.min(xMax, waveSeat));
+        const midCenterPx = 0.5 * (midLeftPx + midRightPx);
+        const midZoneW = midRightPx - midLeftPx;
+        if (midZoneW >= (isCompact ? 56 : 74) && (getScen("no_hay_sorpresas").prob || 0) >= 0.08) {
+          html += renderScenLabel(
+            "no_hay_sorpresas",
+            "middle",
+            midCenterPx,
+            plotBottom - (isCompact ? 48 : 54),
+            ["No hay", "sorpresas"],
+            { color: "#ffffff", noHalo: true, titleFont: isCompact ? 11.2 : 12.8, pctFont: isCompact ? 13 : 14.5 }
+          );
+        } else {
+          html += renderScenLabel(
+            "no_hay_sorpresas",
+            "middle",
+            midCenterPx,
+            plotTop + 26,
+            ["No hay sorpresas"]
+          );
+        }
+
+        // 4. Right side above dark-navy slope: "Ola de la derecha"
+        const olaX = W - padR - (isCompact ? 4 : 8);
+        const olaClearY = minBarTopNear(olaX - 54, 48);
+        const olaY = Math.max(plotTop + 34, Math.min(isCompact ? 174 : 162, olaClearY - 46));
+        html += renderScenLabel("ola_derecha", "end", olaX, olaY, ["Ola de la", "derecha"]);
+
+        svg.innerHTML = html;
+
+        // Wire callout clicks
+        svg.querySelectorAll(".scen-callout").forEach(el => {
+          el.addEventListener("click", () => toggleScenarioFocus(el.getAttribute("data-scen")));
+        });
+
+        // Wire bin hover tooltips
+        const hoverBand = document.getElementById("scen-hover-band");
+        const nSims = Math.max(1, Number(data.n_sims || 1));
+        svg.querySelectorAll(".scen-bin-hit").forEach(rect => {
+          const onShow = evt => {
+            const idx = Number(rect.getAttribute("data-bin"));
+            const b = bins[idx];
+            if (!b) return;
+            if (hoverBand && typeof hoverBand.setAttribute === "function") {
+              hoverBand.setAttribute("x", (padL + idx * rawBarW).toFixed(2));
+              hoverBand.style.display = "block";
+            }
+            const bTot = Number(b.total || 0);
+            const bShare = (bTot / nSims) * 100;
+            const seatLabel = Number(b.x1) - Number(b.x0) <= 1
+              ? `${b.x0} escaños`
+              : `${b.x0}–${Number(b.x1) - 1} escaños`;
+            const rowsHtml = [...stackOrder].reverse().map(k => {
+              const cnt = Number((b.counts || {})[k] || 0);
+              if (cnt <= 0) return "";
+              const sc = getScen(k);
+              const pctInBin = bTot > 0 ? (cnt / bTot) * 100 : 0;
+              return `<div style="display:flex;justify-content:space-between;gap:10px;margin-top:2px;"><span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${sc.color};margin-right:5px;"></span>${esc(sc.label)}</span><strong class="tabular">${pctInBin.toFixed(0)}% (${fmtInt(cnt)})</strong></div>`;
+            }).join("");
+            showTip(
+              evt,
+              `<div><strong>PP + Vox: ${seatLabel}</strong></div>` +
+              `<div style="opacity:0.85;font-size:11px;margin-bottom:4px;">${fmtInt(bTot)} simulaciones (${bShare.toFixed(2)}% del total)</div>` +
+              rowsHtml
+            );
+          };
+          rect.addEventListener("mouseenter", onShow);
+          rect.addEventListener("mousemove", onShow);
+          rect.addEventListener("click", onShow);
+          rect.addEventListener("mouseleave", () => {
+            if (hoverBand) hoverBand.style.display = "none";
+            hideTip();
+          });
+        });
+
+        renderScenarioBreakdown(data, getScen, isScenarioModified, curRightSeats);
+      }
+
+      function renderScenarioBreakdown(data, getScen, isScenarioModified, curRightSeats) {
+        const listEl = document.getElementById("scenario-breakdown");
+        const insightEl = document.getElementById("scenario-insight");
+        const focus = STATE.scenFocusKey;
+
+        if (listEl) {
+          listEl.innerHTML = SCENARIO_DISPLAY_ORDER.map(k => {
+            const sc = getScen(k);
+            const pct = Number(sc.prob || 0) * 100;
+            const pctLabel = pct > 0 && pct < 0.1 ? "<0.1%" : pct.toFixed(1) + "%";
+            const cls = focus ? (focus === k ? "maj-row active" : "maj-row dimmed") : "maj-row";
+            const seatSpan = (sc.p10_right_seats !== null && sc.p10_right_seats !== undefined && sc.p90_right_seats !== null && sc.p90_right_seats !== undefined)
+              ? `PP+Vox: ${sc.p10_right_seats}–${sc.p90_right_seats} esc.`
+              : "Sin tiradas en rango";
+            const deltaTxt = (sc.median_delta_right_vote_pp !== null && sc.median_delta_right_vote_pp !== undefined)
+              ? `Δ voto: ${Number(sc.median_delta_right_vote_pp) >= 0 ? "+" : ""}${Number(sc.median_delta_right_vote_pp).toFixed(1)} pp`
+              : "";
+            return `
+              <div class="${cls}" data-scen="${esc(k)}" role="button" tabindex="0">
+                <div class="maj-row-top">
+                  <span class="maj-row-title">
+                    <span class="maj-swatch" style="background:${sc.color};"></span>
+                    <span>${esc(sc.label)}</span>
+                  </span>
+                  <span class="maj-row-prob">${pctLabel}</span>
+                </div>
+                <div class="maj-row-bar">
+                  <div class="maj-row-fill" style="width:${Math.min(100, Math.max(pct > 0 ? 1.2 : 0, pct)).toFixed(1)}%;background:${sc.color};"></div>
+                </div>
+                <div class="maj-row-meta tabular">
+                  <span>${fmtInt(sc.count || 0)} sims · ${seatSpan}</span>
+                  <span>${deltaTxt}</span>
+                </div>
+              </div>
+            `;
+          }).join("");
+
+          listEl.querySelectorAll(".maj-row").forEach(row => {
+            const activate = () => toggleScenarioFocus(row.getAttribute("data-scen"));
+            row.addEventListener("click", activate);
+            row.addEventListener("keydown", evt => {
+              if (evt.key === "Enter" || evt.key === " ") {
+                evt.preventDefault();
+                activate();
+              }
+            });
+          });
+        }
+
+        if (insightEl) {
+          const rightMajProb = (
+            Number(getScen("gana_psoe_gobierna_pp").prob || 0) +
+            Number(getScen("no_hay_sorpresas").prob || 0) +
+            Number(getScen("ola_derecha").prob || 0)
+          ) * 100;
+          const medSeats = data.median_right_seats;
+          const p10s = data.p10_right_seats;
+          const p90s = data.p90_right_seats;
+          const baseVote = Number(data.baseline_right_vote_pct || 0);
+          const cfHtml = isScenarioModified && curRightSeats !== null
+            ? `<div class="maj-insight-cf tabular">Escenario activo (${STATE.engine.toUpperCase()}, ${STATE.cis === "with" ? "con CIS" : "sin CIS"}): PP + Vox obtiene ${curRightSeats} escaños (marcado en el histograma).</div>`
+            : "";
+          insightEl.innerHTML =
+            `<div>Mediana simulada de <strong>PP + Vox</strong>: <strong>${medSeats} escaños</strong> (80%: ${p10s}–${p90s}) con promedio de encuestas en <strong>${baseVote.toFixed(1)}%</strong>. Alcanzan mayoría (&ge;176) en el <strong>${rightMajProb.toFixed(1)}%</strong> de las tiradas.</div>` +
+            `<div style="margin-top:5px;font-size:11px;">En <em>Gana el PSOE, gobierna el PP</em>, el PSOE supera en escaños al PP (+UPN-PP), pero PP + Vox suma entre 176 y 199 diputados.</div>` +
+            cfHtml;
+        }
+      }
+
+      function buildDumbbellSvg(scenVotePct, baseVotePct, accentColor) {
+        const W = 460, H = 56;
+        const trackL = 138, trackR = 442;
+        const minV = Math.min(37, Math.floor(Math.min(scenVotePct, baseVotePct)) - 3);
+        const maxV = Math.max(58, Math.ceil(Math.max(scenVotePct, baseVotePct)) + 3);
+        const span = Math.max(8, maxV - minV);
+        const xOf = v => trackL + ((v - minV) / span) * (trackR - trackL);
+
+        const sx = xOf(scenVotePct);
+        const bx = xOf(baseVotePct);
+        const midY = 36;
+        const closeDots = Math.abs(sx - bx) < 76;
+        const scenOnLeft = sx <= bx;
+
+        // Avoid label collisions when scenario and poll average are close
+        const scenTxtAnchor = closeDots ? (scenOnLeft ? "end" : "start") : "middle";
+        const baseTxtAnchor = closeDots ? (scenOnLeft ? "start" : "end") : "middle";
+        const scenLblX = closeDots ? (scenOnLeft ? sx - 9 : sx + 9) : Math.max(trackL + 22, Math.min(trackR - 22, sx));
+        const baseLblX = closeDots ? (scenOnLeft ? bx + 9 : bx - 9) : Math.max(trackL + 22, Math.min(trackR - 22, bx));
+
+        let html = `<svg class="scen-dumbbell-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Comparativa de voto PP y Vox: escenario ${scenVotePct.toFixed(1)}% frente a encuestas ${baseVotePct.toFixed(1)}%">`;
+        // Left title
+        html += `<text x="0" y="${midY + 4}" font-size="12.5" font-weight="800" fill="#141311">PP y Vox <tspan font-weight="500" fill="#57534e">(voto)</tspan></text>`;
+        // Subtle full track rail
+        html += `<line x1="${trackL}" y1="${midY}" x2="${trackR}" y2="${midY}" stroke="#ebe6dc" stroke-width="2" stroke-linecap="round" />`;
+        // Highlight connector between polls and scenario
+        html += `<line x1="${Math.min(sx, bx).toFixed(1)}" y1="${midY}" x2="${Math.max(sx, bx).toFixed(1)}" y2="${midY}" stroke="${accentColor}" stroke-opacity="0.5" stroke-width="3.5" stroke-linecap="round" />`;
+        // Top micro-labels ("escenario" / "encuestas")
+        html += `<text x="${scenLblX.toFixed(1)}" y="12" text-anchor="${scenTxtAnchor}" font-size="10.5" font-weight="700" fill="#141311">escenario</text>`;
+        html += `<text x="${scenLblX.toFixed(1)}" y="25" text-anchor="${scenTxtAnchor}" font-size="12" font-weight="800" fill="${accentColor}" class="tabular">${scenVotePct.toFixed(1)}%</text>`;
+        html += `<text x="${baseLblX.toFixed(1)}" y="12" text-anchor="${baseTxtAnchor}" font-size="10.5" font-weight="600" fill="#78716c">encuestas</text>`;
+        html += `<text x="${baseLblX.toFixed(1)}" y="25" text-anchor="${baseTxtAnchor}" font-size="11.5" font-weight="700" fill="#57534e" class="tabular">${baseVotePct.toFixed(1)}%</text>`;
+        // Hollow circle for poll average, filled circle for scenario
+        html += `<circle cx="${bx.toFixed(1)}" cy="${midY}" r="5.5" fill="#ffffff" stroke="#57534e" stroke-width="2.2" />`;
+        html += `<circle cx="${sx.toFixed(1)}" cy="${midY}" r="6" fill="${accentColor}" stroke="#ffffff" stroke-width="1.5" />`;
+        html += `</svg>`;
+        return html;
+      }
+
+      function buildCoalitionBarsSvg(draw, alliesNoJunts) {
+        const W = 460, H = 180;
+        const barX = 0;
+        const maxBarW = 398;
+        const rightSeats = Number(draw.right_seats || 0);
+        const leftNoJ = Number(draw.left_no_junts_seats || 0);
+        const leftWithJ = Number(draw.left_with_junts_seats || 0);
+        const maxSeats = Math.max(218, rightSeats + 14, leftWithJ + 14);
+        const sToPx = s => (Math.max(0, Number(s || 0)) / maxSeats) * maxBarW;
+        const majX = barX + sToPx(176);
+
+        const seatsMap = draw.seats || {};
+        const sharesMap = draw.shares || {};
+        const segAttr = (pid, label, sCnt) => {
+          const sh = sharesMap[pid];
+          const shStr = sh !== undefined ? `${Number(sh).toFixed(1)}% voto` : "";
+          return `class="scen-bar-seg" data-party="${esc(label)}" data-seats="${sCnt}" data-share="${esc(shStr)}"`;
+        };
+
+        const partnerIds = SCENARIO_PARTNER_ORDER.filter(
+          pid => pid !== "JUNTS" && alliesNoJunts.includes(pid) && Number(seatsMap[pid] || 0) > 0
+        );
+        const juntsSeats = Number(seatsMap.JUNTS || 0);
+
+        const rows = [
+          {
+            label: "PP y Vox",
+            yLabel: 22,
+            yBar: 28,
+            total: rightSeats,
+            segments: [
+              { pid: "VOX", label: "Vox", seats: Number(draw.vox_seats || 0), color: pColor("VOX"), showNum: true },
+              { pid: "PP", label: "PP (+UPN-PP)", seats: Number(draw.pp_seats || 0), color: pColor("PP"), showNum: true },
+            ].filter(seg => seg.seats > 0),
+          },
+          {
+            label: "PSOE y socios, sin Junts",
+            yLabel: 78,
+            yBar: 84,
+            total: leftNoJ,
+            segments: [
+              { pid: "PSOE", label: "PSOE", seats: Number(draw.psoe_seats || 0), color: pColor("PSOE"), showNum: true },
+              ...partnerIds.map(pid => ({
+                pid,
+                label: pShort(pid),
+                seats: Number(seatsMap[pid] || 0),
+                color: pColor(pid),
+                showNum: false,
+              })),
+            ].filter(seg => seg.seats > 0),
+          },
+          {
+            label: "PSOE y socios, con Junts",
+            yLabel: 134,
+            yBar: 140,
+            total: leftWithJ,
+            segments: [
+              { pid: "PSOE", label: "PSOE", seats: Number(draw.psoe_seats || 0), color: pColor("PSOE"), showNum: true },
+              ...partnerIds.map(pid => ({
+                pid,
+                label: pShort(pid),
+                seats: Number(seatsMap[pid] || 0),
+                color: pColor(pid),
+                showNum: false,
+              })),
+              ...(juntsSeats > 0 ? [{ pid: "JUNTS", label: "Junts", seats: juntsSeats, color: "#6b7280", showNum: false }] : []),
+            ].filter(seg => seg.seats > 0),
+          },
+        ];
+
+        const barH = 26;
+        let html = `<svg class="scen-bars-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Comparativa de coaliciones frente a la mayoría de 176 escaños">`;
+
+        // Majority header label
+        html += `<text x="${(majX - 5).toFixed(1)}" y="18" text-anchor="end" font-size="11.5" font-weight="800" fill="#141311" class="tabular">Mayoría: 176</text>`;
+
+        const totalsHtml = [];
+        rows.forEach(row => {
+          html += `<text x="0" y="${row.yLabel}" font-size="12.5" font-weight="700" fill="#141311">${esc(row.label)}</text>`;
+          // Subtle full-bar background rail up to 176
+          html += `<rect x="${barX}" y="${row.yBar}" width="${(majX - barX).toFixed(1)}" height="${barH}" rx="2" fill="#f3f0e8" />`;
+          let cx = barX;
+          row.segments.forEach(seg => {
+            const sw = sToPx(seg.seats);
+            html += `<rect ${segAttr(seg.pid, seg.label, seg.seats)} x="${cx.toFixed(2)}" y="${row.yBar}" width="${Math.max(1.2, sw).toFixed(2)}" height="${barH}" fill="${seg.color}" stroke="#ffffff" stroke-width="0.9" />`;
+            if (seg.showNum && sw >= 24) {
+              const ink = contrastInk(seg.color);
+              html += `<text x="${(cx + sw / 2).toFixed(1)}" y="${row.yBar + 17.5}" text-anchor="middle" font-size="12.5" font-weight="800" fill="${ink}" pointer-events="none" class="tabular">${seg.seats}</text>`;
+            }
+            cx += sw;
+          });
+          // Bold total seats right of the bar (rendered after vertical 176 rule with white halo)
+          const totX = Math.min(W - 4, cx + 8);
+          const totAnchor = totX > W - 26 ? "end" : "start";
+          const totColor = row.total >= 176 ? "#141311" : "#57534e";
+          totalsHtml.push(
+            `<text x="${(totAnchor === "end" ? W - 2 : totX).toFixed(1)}" y="${row.yBar + 18}" text-anchor="${totAnchor}" font-size="14" font-weight="800" fill="${totColor}" class="tabular hist-callout-halo">${row.total}</text>`
+          );
+        });
+
+        // Crisp vertical majority rule at 176 across all 3 coalition rows (underneath seat total numbers)
+        html += `<line x1="${majX.toFixed(1)}" y1="8" x2="${majX.toFixed(1)}" y2="${H - 6}" stroke="#1c1917" stroke-width="1.5" pointer-events="none" />`;
+        html += totalsHtml.join("");
+        html += `</svg>`;
+        return html;
+      }
+
+      function renderScenarioCards() {
+        const filterEl = document.getElementById("scenario-filter-bar");
+        const gridEl = document.getElementById("scenario-cards-grid");
+        if (!gridEl) return;
+
+        const data = resolveScenarioSimulations();
+        if (!data || !Array.isArray(data.scenarios) || !data.scenarios.length) {
+          gridEl.innerHTML = `<div class="card"><p class="muted" style="margin:0;">Sin simulaciones de escenario disponibles en este snapshot.</p></div>`;
+          return;
+        }
+
+        const scenarios = data.scenarios;
+        const alliesNoJunts = data.psoe_allies_no_junts || [];
+        const baseVotePct = Number(data.baseline_right_vote_pct || 0);
+
+        if (filterEl) {
+          const allActive = STATE.scenFilterKey === "all";
+          let fHtml = `<button type="button" class="scen-filter-pill ${allActive ? "active" : ""}" data-filter="all">Todos los escenarios (${scenarios.length})</button>`;
+          scenarios.forEach((sc, idx) => {
+            const active = STATE.scenFilterKey === sc.key;
+            const pct = fmtHistBigPct(sc.prob);
+            fHtml += `<button type="button" class="scen-filter-pill ${active ? "active" : ""}" data-filter="${esc(sc.key)}"><span class="scen-filter-swatch" style="background:${sc.color};"></span>${idx + 1}. ${esc(sc.label)} <span class="tabular" style="opacity:0.8;">(${esc(pct)})</span></button>`;
+          });
+          filterEl.innerHTML = fHtml;
+          filterEl.querySelectorAll(".scen-filter-pill").forEach(btn => {
+            btn.addEventListener("click", () => {
+              const fk = btn.getAttribute("data-filter");
+              STATE.scenFilterKey = fk;
+              STATE.scenFocusKey = fk === "all" ? null : fk;
+              renderScenarioHistogram();
+              renderScenarioCards();
+            });
+          });
+        }
+
+        const visible = STATE.scenFilterKey === "all"
+          ? scenarios
+          : scenarios.filter(s => s.key === STATE.scenFilterKey);
+
+        if (gridEl.classList) {
+          gridEl.classList.toggle("single-focus", visible.length === 1);
+        }
+
+        let cardsHtml = visible.map(sc => {
+          const draws = Array.isArray(sc.draws) ? sc.draws : [];
+          const drawIdx = draws.length ? ((STATE.scenDrawIdx[sc.key] || 0) % draws.length) : 0;
+          const draw = draws[drawIdx];
+          const probPct = Number(sc.prob || 0) * 100;
+          const probLabel = probPct > 0 && probPct < 0.1 ? "<0.1%" : probPct.toFixed(1) + "%";
+          const isFocused = STATE.scenFocusKey === sc.key;
+
+          if (!draw) {
+            return `
+              <article class="scen-card ${isFocused ? "focused" : ""}" data-scen-card="${esc(sc.key)}">
+                <div class="scen-card-head">
+                  <div class="scen-card-title-wrap">
+                    <h3 class="scen-card-title"><span class="scen-title-bar" style="background:${sc.color};"></span>${esc(sc.card_title || sc.label)}</h3>
+                    <p class="scen-card-sub">${esc(sc.sublabel || "")}</p>
+                  </div>
+                  <span class="scen-prob-pill" style="background:${sc.color};">${esc(probLabel)}</span>
+                </div>
+                <p class="muted" style="margin:6px 0 0;font-size:13px;">Ninguna de las ${fmtInt(data.n_sims)} simulaciones cae en este escenario con los datos actuales.</p>
+              </article>
+            `;
+          }
+
+          const delta = Number(draw.delta_right_vote_pp || 0);
+          const absDelta = Math.abs(delta).toFixed(1);
+          let deltaPhrase = `se sitúan <strong>en línea (${delta >= 0 ? "+" : ""}${delta.toFixed(1)} pp)</strong> con el promedio de encuestas`;
+          if (delta <= -0.35) {
+            deltaPhrase = `bajan <strong>${absDelta} puntos</strong> frente al promedio de encuestas`;
+          } else if (delta >= 0.35) {
+            deltaPhrase = `suben <strong>${absDelta} puntos</strong> frente al promedio de encuestas`;
+          }
+          const subtitleHtml = `Escaños de una simulación del modelo en la que <strong>PP y Vox</strong> ${deltaPhrase}.`;
+
+          const seatsMap = draw.seats || {};
+          const sharesMap = draw.shares || {};
+          const shownPartners = SCENARIO_PARTNER_ORDER.filter(pid => Number(seatsMap[pid] || 0) > 0);
+          const legendHtml = shownPartners.map(pid => {
+            const col = pid === "JUNTS" ? "#6b7280" : pColor(pid);
+            return `<span class="scen-partner-chip"><span class="scen-partner-sq" style="background:${col};"></span>${esc(pShort(pid))}</span>`;
+          }).join("");
+
+          const ppVote = Number(sharesMap.PP || 0) + Number(sharesMap.UPN_PP || 0);
+          const psoeVote = Number(sharesMap.PSOE || 0);
+          const voxVote = Number(sharesMap.VOX || 0);
+          const drawTag = drawIdx === 0
+            ? `Simulación típica (medoide) · #${fmtInt(Number(draw.sim_index || 0) + 1)}`
+            : `Tirada alternativa ${drawIdx + 1}/${draws.length} · #${fmtInt(Number(draw.sim_index || 0) + 1)}`;
+
+          const cycleBtnHtml = draws.length > 1
+            ? `<button type="button" class="scen-cycle-btn tabular" data-cycle-scen="${esc(sc.key)}" title="Cambiar a otra simulación real de este escenario">Otra simulación (${drawIdx + 1}/${draws.length}) &#8635;</button>`
+            : "";
+
+          return `
+            <article class="scen-card ${isFocused ? "focused" : ""}" data-scen-card="${esc(sc.key)}">
+              <div class="scen-card-head">
+                <div class="scen-card-title-wrap">
+                  <h3 class="scen-card-title"><span class="scen-title-bar" style="background:${sc.color};"></span>${esc(sc.card_title || sc.label)}</h3>
+                  <p class="scen-card-sub">${subtitleHtml}</p>
+                </div>
+                <div class="scen-card-actions">
+                  <span class="scen-prob-pill" style="background:${sc.color};" title="${fmtInt(sc.count)} de ${fmtInt(data.n_sims)} simulaciones">${esc(probLabel)}</span>
+                  ${cycleBtnHtml}
+                </div>
+              </div>
+
+              <div class="scen-dumbbell-wrap">
+                ${buildDumbbellSvg(Number(draw.right_vote_pct || 0), baseVotePct, sc.color)}
+              </div>
+
+              <div class="scen-partner-legend">${legendHtml}</div>
+
+              <div>
+                ${buildCoalitionBarsSvg(draw, alliesNoJunts)}
+              </div>
+
+              <div class="scen-card-foot tabular">
+                <span>Voto tirada: PP ${ppVote.toFixed(1)}% · PSOE ${psoeVote.toFixed(1)}% · Vox ${voxVote.toFixed(1)}%</span>
+                <span>${esc(drawTag)}</span>
+              </div>
+            </article>
+          `;
+        }).join("");
+
+        // Balance 2-column desktop grid with a concise methodology card when all 5 scenarios are visible
+        if (STATE.scenFilterKey === "all" && visible.length === 5) {
+          cardsHtml += `
+            <article class="scen-card scen-guide-card">
+              <div>
+                <h3 class="scen-card-title"><span class="scen-title-bar" style="background:#1c1917;"></span>Cómo se eligen estas simulaciones</h3>
+                <ul class="scen-guide-list">
+                  <li><strong>Tiradas reales de 350 escaños:</strong> cada tarjeta muestra una elección completa salida del simulador Monte Carlo jerárquico (Student-<em>t</em>, 52 circunscripciones LOREG Art. 163), preservando correlaciones territoriales y de bloque.</li>
+                  <li><strong>Medoide típico por defecto:</strong> la primera simulación (1/5) es la tirada real más cercana a la mediana condicional de ese escenario.</li>
+                  <li><strong>Explora variaciones:</strong> pulsa <em>Otra simulación</em> en cualquier tarjeta para recorrer 5 tiradas reales distintas dentro del mismo escenario, o pasa el cursor por cualquier bloque de color para ver sus escaños y voto exactos.</li>
+                </ul>
+              </div>
+              <div class="scen-card-foot tabular">
+                <span>Promedio encuestas PP + Vox: ${baseVotePct.toFixed(1)}%</span>
+                <span>Base: ${fmtInt(data.n_sims)} simulaciones</span>
+              </div>
+            </article>
+          `;
+        }
+
+        gridEl.innerHTML = cardsHtml;
+
+        // Wire draw cycle buttons
+        gridEl.querySelectorAll(".scen-cycle-btn").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const k = btn.getAttribute("data-cycle-scen");
+            const sc = scenarios.find(s => s.key === k);
+            const len = sc && Array.isArray(sc.draws) ? sc.draws.length : 1;
+            STATE.scenDrawIdx[k] = ((STATE.scenDrawIdx[k] || 0) + 1) % Math.max(1, len);
+            renderScenarioCards();
+          });
+        });
+
+        // Wire coalition bar segment hover tooltips
+        gridEl.querySelectorAll(".scen-bar-seg").forEach(seg => {
+          const onShow = evt => {
+            const party = seg.getAttribute("data-party") || "";
+            const seats = seg.getAttribute("data-seats") || "0";
+            const share = seg.getAttribute("data-share") || "";
+            showTip(evt, `<strong>${esc(party)}</strong><br>${esc(seats)} escaños${share ? ` · ${esc(share)}` : ""}`);
+          };
+          seg.addEventListener("mouseenter", onShow);
+          seg.addEventListener("mousemove", onShow);
+          seg.addEventListener("click", onShow);
+          seg.addEventListener("mouseleave", hideTip);
+        });
+      }
+
       // 52-PROVINCE CARTOGRAM & D'HONDT INSPECTOR
       function getActiveDistrictState() {
         const cf = isCounterfactualMode();
@@ -3393,7 +4534,76 @@
         }).join("");
       }
 
-      // EVENT WIRING
+      // EVENT WIRING & TAB NAVIGATION
+      const TAB_KEYS = ["resumen", "escenarios", "mapa", "simulador", "encuestas"];
+      const LEGACY_HASH_TO_TAB = {
+        "resumen": "resumen",
+        "sec-resumen": "resumen",
+        "escenarios": "escenarios",
+        "sec-escenarios": "escenarios",
+        "sec-escenarios-cards": "escenarios",
+        "sec-mayorias": "escenarios",
+        "mayorias": "escenarios",
+        "mapa": "mapa",
+        "sec-cartograma": "mapa",
+        "simulador": "simulador",
+        "sec-whatif": "simulador",
+        "encuestas": "encuestas",
+        "sec-tendencia": "encuestas",
+        "sec-encuestadoras": "encuestas",
+        "sec-backtest": "encuestas",
+      };
+
+      function setHistogramMode(mode) {
+        STATE.histMode = mode === "vote" ? "vote" : "scenarios";
+        document.querySelectorAll("#hist-mode-toggle .seg-btn").forEach(b => {
+          b.classList.toggle("active", b.getAttribute("data-histmode") === STATE.histMode);
+        });
+        const vScen = document.getElementById("hist-view-scenarios");
+        const vVote = document.getElementById("hist-view-vote");
+        if (vScen && vScen.classList) vScen.classList.toggle("active", STATE.histMode === "scenarios");
+        if (vVote && vVote.classList) vVote.classList.toggle("active", STATE.histMode === "vote");
+        hideTip();
+      }
+
+      function activateTab(tabKey, opts = {}) {
+        const resolved = TAB_KEYS.includes(tabKey) ? tabKey : "resumen";
+        STATE.activeTab = resolved;
+        document.querySelectorAll("#subnav-links .tab-btn").forEach(btn => {
+          const isAct = btn.getAttribute("data-tab") === resolved;
+          btn.classList.toggle("active", isAct);
+          if (typeof btn.setAttribute === "function") {
+            btn.setAttribute("aria-selected", isAct ? "true" : "false");
+          }
+        });
+        document.querySelectorAll(".tab-panel").forEach(panel => {
+          const isAct = panel.getAttribute("data-tab-panel") === resolved;
+          panel.classList.toggle("active", isAct);
+        });
+        hideTip();
+        if (opts.updateHash && typeof window !== "undefined" && window.history && typeof window.history.replaceState === "function") {
+          try {
+            window.history.replaceState(null, "", "#" + resolved);
+          } catch (_) { /* ignore restricted history contexts */ }
+        }
+        if (opts.scrollTop && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+          const subnav = document.querySelector(".subnav");
+          const topY = subnav && typeof subnav.offsetTop === "number" ? Math.max(0, subnav.offsetTop - 4) : 0;
+          if (typeof window.scrollY === "number" && window.scrollY > topY + 20) {
+            window.scrollTo({ top: topY, behavior: "smooth" });
+          }
+        }
+      }
+
+      function resolveTabFromHash() {
+        if (typeof window === "undefined" || !window.location || !window.location.hash) return null;
+        const raw = String(window.location.hash).replace(/^#/, "").trim().toLowerCase();
+        if (raw === "sec-mayorias" || raw === "mayorias") {
+          setHistogramMode("vote");
+        }
+        return LEGACY_HASH_TO_TAB[raw] || null;
+      }
+
       function syncModeButtons() {
         document.querySelectorAll("#engine-toggle .seg-btn").forEach(b => b.classList.toggle("active", b.getAttribute("data-engine") === STATE.engine));
         document.querySelectorAll("#cis-toggle .seg-btn").forEach(b => b.classList.toggle("active", b.getAttribute("data-cis") === STATE.cis));
@@ -3401,10 +4611,45 @@
 
       function refreshInteractiveScenarioViews() {
         updateWhatIfAndPact();
+        renderScenarioHistogram();
         renderMajorityHistogram();
         renderCartogram();
         renderBattlegrounds();
         renderDistrictInspector();
+      }
+
+      const tabBtns = Array.from(document.querySelectorAll("#subnav-links .tab-btn"));
+      tabBtns.forEach((btn, idx) => {
+        btn.addEventListener("click", () => {
+          activateTab(btn.getAttribute("data-tab"), { updateHash: true, scrollTop: true });
+        });
+        btn.addEventListener("keydown", evt => {
+          if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
+            evt.preventDefault();
+            const nextIdx = (idx + (evt.key === "ArrowRight" ? 1 : -1) + tabBtns.length) % tabBtns.length;
+            const target = tabBtns[nextIdx];
+            if (target) {
+              activateTab(target.getAttribute("data-tab"), { updateHash: true, scrollTop: false });
+              if (typeof target.focus === "function") target.focus();
+            }
+          }
+        });
+      });
+
+      document.querySelectorAll("#hist-mode-toggle .seg-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          setHistogramMode(btn.getAttribute("data-histmode"));
+        });
+      });
+
+      const scenClearBtn = document.getElementById("btn-scen-clear-focus");
+      if (scenClearBtn) {
+        scenClearBtn.addEventListener("click", () => {
+          STATE.scenFocusKey = null;
+          STATE.scenFilterKey = "all";
+          renderScenarioHistogram();
+          renderScenarioCards();
+        });
       }
 
       const histClearBtn = document.getElementById("btn-hist-clear-focus");
@@ -3524,7 +4769,7 @@
         }
       }
 
-      // Responsive chart redraw & touch tooltip dismissal (guarded for headless tests)
+      // Responsive chart redraw, hashchange tab sync & touch tooltip dismissal (guarded for headless tests)
       if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
         let lastCompact = Number(window.innerWidth || 1280) <= 620;
         let resizeTimer = null;
@@ -3535,37 +4780,21 @@
           if (typeof setTimeout === "function") {
             if (resizeTimer) clearTimeout(resizeTimer);
             resizeTimer = setTimeout(() => {
+              renderScenarioHistogram();
               renderMajorityHistogram();
               renderTrendChart();
             }, 120);
           } else {
+            renderScenarioHistogram();
             renderMajorityHistogram();
             renderTrendChart();
           }
         });
+        window.addEventListener("hashchange", () => {
+          const fromHash = resolveTabFromHash();
+          if (fromHash) activateTab(fromHash, { updateHash: false, scrollTop: false });
+        });
         window.addEventListener("scroll", hideTip, { passive: true });
-      }
-
-      // Active subnav section highlighting on scroll
-      if (typeof IntersectionObserver !== "undefined" && typeof document.querySelectorAll === "function") {
-        const navLinks = Array.from(document.querySelectorAll("#subnav-links a"));
-        const sections = Array.from(document.querySelectorAll("main section[id]"));
-        if (navLinks.length && sections.length) {
-          const byHref = Object.fromEntries(navLinks.map(a => [a.getAttribute("href"), a]));
-          const observer = new IntersectionObserver(
-            entries => {
-              const visible = entries.filter(e => e.isIntersecting).sort((a, b) => b.intersectionRatio - a.intersectionRatio);
-              if (visible.length) {
-                const activeLink = byHref["#" + visible[0].target.id];
-                if (activeLink) {
-                  navLinks.forEach(a => a.classList.toggle("active", a === activeLink));
-                }
-              }
-            },
-            { rootMargin: "-20% 0px -65% 0px", threshold: [0.05, 0.25] }
-          );
-          sections.forEach(sec => observer.observe(sec));
-        }
       }
 
       function getMadridCalendarDate(tsMs) {
@@ -3637,6 +4866,8 @@
       renderFreshnessAge();
       syncModeButtons();
       renderHemicycleAndNational();
+      renderScenarioHistogram();
+      renderScenarioCards();
       renderMajorityHistogram();
       renderDistrictSelect();
       renderCartogram();
@@ -3650,6 +4881,8 @@
       renderInvestitureMcTable();
       renderPollsterTable();
       renderBacktest();
+      const initialTab = resolveTabFromHash();
+      if (initialTab) activateTab(initialTab, { updateHash: false, scrollTop: false });
     })();
   </script>
 </body>

@@ -36,6 +36,11 @@ def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) ->
     assert "Madrid — 38 escaños" in text
     assert "Madrid (28)" not in text
     assert 'id="hemicycle-svg"' in text
+    assert 'id="tab-escenarios"' in text
+    assert 'id="panel-escenarios"' in text
+    assert 'id="scenario-hist-svg"' in text
+    assert 'id="scenario-breakdown"' in text
+    assert 'id="scenario-cards-grid"' in text
     assert 'id="majority-hist-svg"' in text
     assert 'id="majority-breakdown"' in text
     assert "Probabilidad de cada mayoría" in text
@@ -72,6 +77,15 @@ def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) ->
     assert mh["n_sims"] == payload["metadata"]["n_sims"]
     assert len(mh["categories"]) == 5
     assert len(mh["bins"]) >= 10
+    ss = payload["investiture"].get("scenario_simulations")
+    assert ss is not None
+    assert ss["n_sims"] == payload["metadata"]["n_sims"]
+    assert len(ss["scenarios"]) == 5
+    assert len(ss["bins"]) >= 10
+    assert sum(sc["count"] for sc in ss["scenarios"]) == ss["n_sims"]
+    for sc in ss["scenarios"]:
+        assert len(sc["draws"]) >= 1
+        assert sum(sc["draws"][0]["seats"].values()) == 350
     assert payload["metadata"]["latest_poll"] is not None
     assert payload["metadata"]["latest_poll"]["pollster"]
     assert payload["metadata"]["latest_poll"]["fieldwork_end"]
@@ -162,6 +176,20 @@ const cisBtns = [
   makeEl("cb0", {{ "data-cis": "with", cls: ["seg-btn", "active"] }}),
   makeEl("cb1", {{ "data-cis": "without", cls: ["seg-btn"] }}),
 ];
+const tabBtns = [
+  makeEl("tab-resumen", {{ "data-tab": "resumen", cls: ["tab-btn", "active"] }}),
+  makeEl("tab-escenarios", {{ "data-tab": "escenarios", cls: ["tab-btn"] }}),
+  makeEl("tab-mapa", {{ "data-tab": "mapa", cls: ["tab-btn"] }}),
+  makeEl("tab-simulador", {{ "data-tab": "simulador", cls: ["tab-btn"] }}),
+  makeEl("tab-encuestas", {{ "data-tab": "encuestas", cls: ["tab-btn"] }}),
+];
+const tabPanels = [
+  makeEl("panel-resumen", {{ "data-tab-panel": "resumen", cls: ["tab-panel", "active"] }}),
+  makeEl("panel-escenarios", {{ "data-tab-panel": "escenarios", cls: ["tab-panel"] }}),
+  makeEl("panel-mapa", {{ "data-tab-panel": "mapa", cls: ["tab-panel"] }}),
+  makeEl("panel-simulador", {{ "data-tab-panel": "simulador", cls: ["tab-panel"] }}),
+  makeEl("panel-encuestas", {{ "data-tab-panel": "encuestas", cls: ["tab-panel"] }}),
+];
 
 const documentStub = {{
   getElementById: id => getEl(id),
@@ -176,6 +204,8 @@ const documentStub = {{
   querySelectorAll: sel => {{
     if (sel === "#engine-toggle .seg-btn") return engineBtns;
     if (sel === "#cis-toggle .seg-btn") return cisBtns;
+    if (sel === "#subnav-links .tab-btn") return tabBtns;
+    if (sel === ".tab-panel") return tabPanels;
     return [];
   }},
 }};
@@ -218,6 +248,32 @@ if (!hasAllCats) {{
 if (baseHistSvg.includes("hist-cf-marker")) {{
   throw new Error("Base majority histogram should not show counterfactual marker");
 }}
+const baseScenSvg = getEl("scenario-hist-svg").innerHTML;
+const baseScenBreakdown = getEl("scenario-breakdown").innerHTML;
+const baseScenCards = getEl("scenario-cards-grid").innerHTML;
+if (!baseScenSvg.includes("scen-seg") || !baseScenSvg.includes("176")) {{
+  throw new Error("Scenario histogram SVG missing bars or 176 majority line");
+}}
+const hasAllScens = baseScenBreakdown.includes("Victoria de la izquierda")
+  && baseScenBreakdown.includes("Gana el PSOE, gobierna el PP")
+  && baseScenBreakdown.includes("Ola de la derecha");
+if (!hasAllScens) {{
+  throw new Error("Scenario breakdown missing expected 5 scenarios");
+}}
+const hasCardParts = baseScenCards.includes("Escenario 1. Un Gobierno de la izquierda")
+  && baseScenCards.includes("Mayoría: 176")
+  && baseScenCards.includes("Otra simulación (1/5)");
+if (!hasCardParts) {{
+  throw new Error("Scenario cards missing expected title, majority line, or draw switcher");
+}}
+tabBtns[1].click(); // Switch to Escenarios y Mayorías tab
+const escTabOk = tabBtns[1].classList.contains("active")
+  && tabPanels[1].classList.contains("active")
+  && !tabPanels[0].classList.contains("active");
+if (!escTabOk) {{
+  throw new Error("Tab click did not activate Escenarios panel cleanly");
+}}
+tabBtns[0].click(); // Return to Resumen
 const baseCartoCount = getEl("cartogram-grid").children.length;
 if (baseCartoCount !== 52) throw new Error("Expected 52 cartogram tiles, got " + baseCartoCount);
 if (getEl("insp-ccaa").textContent.includes("ESCENARIO SIMULADO")) {{
@@ -230,6 +286,9 @@ const kernelSeats = parseTotalSeats(kernelTable);
 const kernelInsp = getEl("insp-tbody").innerHTML;
 if (!getEl("majority-hist-svg").innerHTML.includes("hist-cf-marker")) {{
   throw new Error("Counterfactual kernel switch did not draw histogram scenario marker");
+}}
+if (!getEl("scenario-hist-svg").innerHTML.includes("scen-cf-marker")) {{
+  throw new Error("Counterfactual kernel switch did not draw seat-scenario histogram marker");
 }}
 if (!getEl("mode-notice").classList.contains("visible")) {{
   throw new Error("Notice missing in kernel");

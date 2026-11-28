@@ -2420,6 +2420,7 @@ class InvestitureSummary:
     second_ballot: dict[str, SecondBallotScenario]
     deadlock_prob: float
     majority_histogram: dict[str, Any] | None = None
+    scenario_simulations: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         dp = _require_float(self.deadlock_prob, "deadlock_prob")
@@ -2435,6 +2436,12 @@ class InvestitureSummary:
                 raise SchemaValidationError("majority_histogram.n_sims must be >= 1")
             _require_sequence_not_str(mh.get("categories"), "majority_histogram.categories")
             _require_sequence_not_str(mh.get("bins"), "majority_histogram.bins")
+        if self.scenario_simulations is not None:
+            ss = _require_mapping(self.scenario_simulations, "scenario_simulations")
+            if _require_int(ss.get("n_sims"), "scenario_simulations.n_sims") < 1:
+                raise SchemaValidationError("scenario_simulations.n_sims must be >= 1")
+            _require_sequence_not_str(ss.get("scenarios"), "scenario_simulations.scenarios")
+            _require_sequence_not_str(ss.get("bins"), "scenario_simulations.bins")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> InvestitureSummary:
@@ -2447,6 +2454,12 @@ class InvestitureSummary:
             if raw_mh is not None
             else None
         )
+        raw_ss = d.get("scenario_simulations")
+        ss = (
+            dict(_require_mapping(raw_ss, "scenario_simulations"))
+            if raw_ss is not None
+            else None
+        )
         return cls(
             first_ballot={str(k): PactProbability.from_dict(v) for k, v in fb.items()},
             second_ballot={
@@ -2454,6 +2467,7 @@ class InvestitureSummary:
             },
             deadlock_prob=_require_float(d.get("deadlock_prob"), "deadlock_prob"),
             majority_histogram=mh,
+            scenario_simulations=ss,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2464,6 +2478,8 @@ class InvestitureSummary:
         }
         if self.majority_histogram is not None:
             out["majority_histogram"] = dict(self.majority_histogram)
+        if self.scenario_simulations is not None:
+            out["scenario_simulations"] = dict(self.scenario_simulations)
         return out
 
 
