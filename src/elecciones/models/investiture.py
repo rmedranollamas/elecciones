@@ -77,6 +77,53 @@ MAJORITY_HISTOGRAM_CATEGORIES: Final[tuple[dict[str, str], ...]] = (
     },
 )
 
+SCENARIO_WAVE_SEATS: Final[int] = 200
+SCENARIO_CATEGORIES: Final[tuple[dict[str, str], ...]] = (
+    {
+        "key": "victoria_izquierda",
+        "label": "Victoria de la izquierda",
+        "card_title": "Escenario 1. Un Gobierno de la izquierda",
+        "sublabel": "PP + Vox < 176 y PSOE + socios sin Junts ≥ 176",
+        "color": "#e11d2e",
+    },
+    {
+        "key": "decide_junts",
+        "label": "Decide Junts",
+        "card_title": "Escenario 2. Decide Junts",
+        "sublabel": "Ni PP + Vox ni PSOE + socios sin Junts llegan a 176",
+        "color": "#9ca3af",
+    },
+    {
+        "key": "gana_psoe_gobierna_pp",
+        "label": "Gana el PSOE, gobierna el PP",
+        "card_title": "Escenario 3. Gana el PSOE, gobierna el PP",
+        "sublabel": "PSOE supera en escaños al PP, pero PP + Vox suma 176–199",
+        "color": "#85addb",
+    },
+    {
+        "key": "no_hay_sorpresas",
+        "label": "No hay sorpresas",
+        "card_title": "Escenario 4. No hay sorpresas",
+        "sublabel": "PP supera o iguala al PSOE y PP + Vox suma 176–199",
+        "color": "#0055a7",
+    },
+    {
+        "key": "ola_derecha",
+        "label": "Ola de la derecha",
+        "card_title": "Escenario 5. Ola de la derecha",
+        "sublabel": "PP + Vox alcanza o supera los 200 escaños",
+        "color": "#08244b",
+    },
+)
+# Bottom-to-top stacking matches editorial layering at 176 and 200 seat thresholds
+SCENARIO_STACK_ORDER: Final[tuple[str, ...]] = (
+    "victoria_izquierda",
+    "decide_junts",
+    "no_hay_sorpresas",
+    "gana_psoe_gobierna_pp",
+    "ola_derecha",
+)
+
 # Canonical 1st-ballot absolute majority (>= 176) coalition definitions
 DEFAULT_FIRST_BALLOT_SCENARIOS: Final[tuple[tuple[str, str, tuple[str, ...]], ...]] = (
     ("pp_solo", "PP (+UPN) mayoría absoluta", ("PP", "UPN_PP")),
@@ -490,6 +537,282 @@ def compute_majority_histogram(
     }
 
 
+def _select_representative_draws(
+    sub_indices: np.ndarray,
+    features: np.ndarray,
+    order_metric: np.ndarray,
+    max_draws: int,
+) -> list[int]:
+    """Select canonical medoid draw plus up to ``max_draws - 1`` diverse core draws."""
+    n_sub = int(sub_indices.size)
+    if n_sub == 0 or max_draws < 1:
+        return []
+    sub_feats = features[sub_indices]
+    med = np.median(sub_feats, axis=0)
+    scales = np.std(sub_feats, axis=0)
+    scales = np.where(scales > 1e-6, scales, 1.0)
+    dists = np.linalg.norm((sub_feats - med) / scales, axis=1)
+
+    medoid_pos = int(np.argmin(dists))
+    chosen: list[int] = [int(sub_indices[medoid_pos])]
+    chosen_set: set[int] = {chosen[0]}
+    if max_draws == 1 or n_sub == 1:
+        return chosen
+
+    if n_sub <= max_draws:
+        for pos in np.argsort(dists, kind="mergesort"):
+            idx = int(sub_indices[int(pos)])
+            if idx not in chosen_set:
+                chosen.append(idx)
+                chosen_set.add(idx)
+        return chosen[:max_draws]
+
+    # Restrict secondary draws to the typical inner 75% core (avoid extreme outliers)
+    core_cutoff = float(np.percentile(dists, 75.0))
+    core_mask = dists <= core_cutoff
+    core_indices = sub_indices[core_mask]
+    if core_indices.size < max_draws:
+        core_indices = sub_indices
+
+    core_order = np.argsort(order_metric[core_indices], kind="mergesort")
+    sorted_core = core_indices[core_order]
+    n_extra = max_draws - 1
+    quantiles = np.linspace(0.15, 0.85, n_extra)
+    for q in quantiles:
+        target_pos = int(round(float(q) * (sorted_core.size - 1)))
+        # Search nearest unused index around target_pos
+        picked: int | None = None
+        for offset in range(sorted_core.size):
+            for cand_pos in (target_pos + offset, target_pos - offset):
+                if 0 <= cand_pos < sorted_core.size:
+                    cand_idx = int(sorted_core[cand_pos])
+                    if cand_idx not in chosen_set:
+                        picked = cand_idx
+                        break
+            if picked is not None:
+                break
+        if picked is not None:
+            chosen.append(picked)
+            chosen_set.add(picked)
+
+    return chosen[:max_draws]
+
+
+def compute_scenario_simulations(
+    national_seats: np.ndarray,
+    national_shares: np.ndarray,
+    party_ids: Sequence[str],
+    *,
+    bin_width: int = 2,
+    majority_threshold: int = CONGRESS_MAJORITY_SEATS,
+    wave_threshold: int = SCENARIO_WAVE_SEATS,
+    max_draws_per_scenario: int = 5,
+) -> dict[str, Any]:
+    """Compute seat-binned 5-scenario distribution and representative Monte Carlo draws.
+
+    Partitions 100% of simulation draws into five mutually exclusive political scenarios
+    binned by combined ``PP (+UPN_PP) + Vox`` seats:
+      1. ``victoria_izquierda``: ``PP+Vox < 176`` and ``PSOE + allies (no Junts) >= 176``
+      2. ``decide_junts``: ``PP+Vox < 176`` and ``PSOE + allies (no Junts) < 176``
+      3. ``gana_psoe_gobierna_pp``: ``176 <= PP+Vox < 200`` and ``PSOE > PP (+UPN_PP)`` (seats)
+      4. ``no_hay_sorpresas``: ``176 <= PP+Vox < 200`` and ``PP (+UPN_PP) >= PSOE`` (seats)
+      5. ``ola_derecha``: ``PP+Vox >= 200``
+    """
+    seats_mat = np.asarray(national_seats, dtype=np.int32)
+    shares_mat = np.asarray(national_shares, dtype=np.float64)
+    if seats_mat.ndim != 2 or seats_mat.shape[1] != len(party_ids):
+        raise ValueError(
+            f"national_seats shape {seats_mat.shape} incompatible with {len(party_ids)} parties"
+        )
+    if shares_mat.shape != seats_mat.shape:
+        raise ValueError(
+            f"national_shares shape {shares_mat.shape} must match national_seats {seats_mat.shape}"
+        )
+    n_sims = int(seats_mat.shape[0])
+    if n_sims < 1:
+        raise ValueError("national_seats must contain at least 1 simulation")
+    if bin_width < 1:
+        raise ValueError(f"bin_width must be >= 1, got {bin_width}")
+    if max_draws_per_scenario < 1:
+        raise ValueError(f"max_draws_per_scenario must be >= 1, got {max_draws_per_scenario}")
+
+    p_idx = {pid: j for j, pid in enumerate(party_ids)}
+
+    s_pp = _sum_seat_columns(seats_mat, p_idx, ("PP", "UPN_PP"))
+    s_vox = _sum_seat_columns(seats_mat, p_idx, ("VOX",))
+    s_right = s_pp + s_vox
+    s_psoe = _sum_seat_columns(seats_mat, p_idx, ("PSOE",))
+    s_left_no_junts = _sum_seat_columns(seats_mat, p_idx, MAJORITY_HISTOGRAM_PSOE_ALLIES)
+    s_left_with_junts = _sum_seat_columns(
+        seats_mat, p_idx, (*MAJORITY_HISTOGRAM_PSOE_ALLIES, "JUNTS")
+    )
+
+    # Combined PP (+UPN_PP) + Vox national valid-vote share in percentage points [0, 100]
+    raw_right_share = _sum_share_columns(shares_mat, p_idx, MAJORITY_HISTOGRAM_X_PARTIES)
+    share_scale = 1.0 if float(np.max(shares_mat)) > 1.5 else 100.0
+    right_vote_pct = np.clip(raw_right_share * share_scale, 0.0, 100.0)
+    baseline_right_vote_pct = round(float(np.mean(right_vote_pct)), 2)
+
+    below_maj = s_right < majority_threshold
+    in_mid_right = (s_right >= majority_threshold) & (s_right < wave_threshold)
+
+    scen_masks: dict[str, np.ndarray] = {
+        "victoria_izquierda": below_maj & (s_left_no_junts >= majority_threshold),
+        "decide_junts": below_maj & (s_left_no_junts < majority_threshold),
+        "gana_psoe_gobierna_pp": in_mid_right & (s_psoe > s_pp),
+        "no_hay_sorpresas": in_mid_right & (s_psoe <= s_pp),
+        "ola_derecha": s_right >= wave_threshold,
+    }
+
+    # Seat axis bounds aligned to bin_width multiples so 176 and 200 sit cleanly on bin edges
+    bw = int(bin_width)
+    q_low, q_high = (float(v) for v in np.percentile(s_right, [0.8, 99.2]))
+    x_min = max(0, (math.floor(q_low) // bw) * bw)
+    x_max = min(CONGRESS_TOTAL_SEATS, ((math.floor(q_high) // bw) + 1) * bw)
+    if x_max - x_min < bw * 4:
+        center = int(round(0.5 * (x_min + x_max)))
+        x_min = max(0, ((center - bw * 2) // bw) * bw)
+        x_max = min(CONGRESS_TOTAL_SEATS, x_min + bw * 4)
+    n_bins = max(1, (x_max - x_min) // bw)
+
+    raw_idx = (s_right - x_min) // bw
+    raw_idx = np.where(s_right == x_max, n_bins - 1, raw_idx)
+    in_range = (raw_idx >= 0) & (raw_idx < n_bins)
+    clipped_low = int(np.sum(raw_idx < 0))
+    clipped_high = int(np.sum(raw_idx >= n_bins))
+    valid_idx = raw_idx[in_range]
+
+    counts_by_scen: dict[str, np.ndarray] = {}
+    for key in SCENARIO_STACK_ORDER:
+        mask_in = scen_masks[key][in_range]
+        counts_by_scen[key] = np.bincount(valid_idx[mask_in], minlength=n_bins)
+
+    bins_out: list[dict[str, Any]] = []
+    for b in range(n_bins):
+        x0 = int(x_min + b * bw)
+        x1 = int(x_min + (b + 1) * bw)
+        b_counts = {key: int(counts_by_scen[key][b]) for key in SCENARIO_STACK_ORDER}
+        bins_out.append(
+            {
+                "x0": x0,
+                "x1": x1,
+                "total": sum(b_counts.values()),
+                "counts": b_counts,
+            }
+        )
+
+    # Features for medoid and stratified draw selection
+    features = np.column_stack(
+        [
+            s_pp.astype(np.float64),
+            s_vox.astype(np.float64),
+            s_psoe.astype(np.float64),
+            s_left_no_junts.astype(np.float64),
+            right_vote_pct,
+        ]
+    )
+    order_metric = right_vote_pct + 0.04 * (s_psoe.astype(np.float64) - s_pp.astype(np.float64))
+
+    def _serialize_draw(idx: int) -> dict[str, Any]:
+        row_seats = seats_mat[idx]
+        row_shares = shares_mat[idx] * share_scale
+        rv = round(float(right_vote_pct[idx]), 2)
+        seats_dict = {
+            party_ids[j]: int(row_seats[j])
+            for j in range(len(party_ids))
+            if int(row_seats[j]) > 0
+        }
+        shares_dict = {
+            party_ids[j]: round(float(row_shares[j]), 2)
+            for j in range(len(party_ids))
+            if int(row_seats[j]) > 0 or float(row_shares[j]) >= 1.0
+        }
+        return {
+            "sim_index": int(idx),
+            "right_vote_pct": rv,
+            "delta_right_vote_pp": round(rv - baseline_right_vote_pct, 2),
+            "pp_seats": int(s_pp[idx]),
+            "vox_seats": int(s_vox[idx]),
+            "right_seats": int(s_right[idx]),
+            "psoe_seats": int(s_psoe[idx]),
+            "left_no_junts_seats": int(s_left_no_junts[idx]),
+            "left_with_junts_seats": int(s_left_with_junts[idx]),
+            "seats": seats_dict,
+            "shares": shares_dict,
+        }
+
+    scenarios_out: list[dict[str, Any]] = []
+    for spec in SCENARIO_CATEGORIES:
+        key = spec["key"]
+        mask = scen_masks[key]
+        sub_indices = np.flatnonzero(mask)
+        cnt = int(sub_indices.size)
+        prob = round(cnt / n_sims, 6)
+        if cnt > 0:
+            r_sub = s_right[sub_indices]
+            v_sub = right_vote_pct[sub_indices]
+            s_p10, s_med, s_p90 = (
+                int(v) for v in np.percentile(r_sub, [10.0, 50.0, 90.0], method="nearest")
+            )
+            v_p10, v_med, v_p90 = (
+                round(float(v), 2) for v in np.percentile(v_sub, [10.0, 50.0, 90.0])
+            )
+            med_delta = round(v_med - baseline_right_vote_pct, 2)
+            draw_indices = _select_representative_draws(
+                sub_indices, features, order_metric, max_draws_per_scenario
+            )
+            draws_out = [_serialize_draw(i) for i in draw_indices]
+        else:
+            s_p10 = s_med = s_p90 = None
+            v_p10 = v_med = v_p90 = None
+            med_delta = None
+            draws_out = []
+
+        scenarios_out.append(
+            {
+                "key": key,
+                "label": spec["label"],
+                "card_title": spec["card_title"],
+                "sublabel": spec["sublabel"],
+                "color": spec["color"],
+                "count": cnt,
+                "prob": prob,
+                "median_right_seats": s_med,
+                "p10_right_seats": s_p10,
+                "p90_right_seats": s_p90,
+                "median_right_vote_pct": v_med,
+                "p10_right_vote_pct": v_p10,
+                "p90_right_vote_pct": v_p90,
+                "median_delta_right_vote_pp": med_delta,
+                "draws": draws_out,
+            }
+        )
+
+    p10_s, med_s, p90_s = (
+        int(v) for v in np.percentile(s_right, [10.0, 50.0, 90.0], method="nearest")
+    )
+    return {
+        "n_sims": n_sims,
+        "bin_width": bw,
+        "x_min": int(x_min),
+        "x_max": int(x_max),
+        "x_label": "Escaños de PP y Vox (176, mayoría)",
+        "majority_threshold": int(majority_threshold),
+        "wave_threshold": int(wave_threshold),
+        "baseline_right_vote_pct": baseline_right_vote_pct,
+        "mean_right_seats": round(float(np.mean(s_right)), 2),
+        "median_right_seats": med_s,
+        "p10_right_seats": p10_s,
+        "p90_right_seats": p90_s,
+        "clipped_low": clipped_low,
+        "clipped_high": clipped_high,
+        "stack_order": list(SCENARIO_STACK_ORDER),
+        "psoe_allies_no_junts": list(MAJORITY_HISTOGRAM_PSOE_ALLIES),
+        "scenarios": scenarios_out,
+        "bins": bins_out,
+    }
+
+
 def compute_investiture_summary(
     national_seats: np.ndarray,
     party_ids: Sequence[str],
@@ -589,10 +912,16 @@ def compute_investiture_summary(
         if national_shares is not None
         else None
     )
+    scenario_simulations = (
+        compute_scenario_simulations(seats_mat, national_shares, party_ids)
+        if national_shares is not None
+        else None
+    )
 
     return InvestitureSummary(
         first_ballot=first_ballot,
         second_ballot=second_ballot,
         deadlock_prob=round(deadlock_prob, 6),
         majority_histogram=majority_histogram,
+        scenario_simulations=scenario_simulations,
     )

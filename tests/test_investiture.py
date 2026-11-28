@@ -451,5 +451,87 @@ def test_majority_histogram_mutually_exclusive_partition() -> None:
     roundtrip = InvestitureSummary.from_dict(inv.to_dict())
     assert roundtrip.majority_histogram is not None
     assert roundtrip.majority_histogram["n_sims"] == 5
+    assert roundtrip.scenario_simulations is not None
+    assert roundtrip.scenario_simulations["n_sims"] == 5
+
+
+def test_scenario_simulations_partition_and_medoid_draws() -> None:
+    from elecciones.models import compute_scenario_simulations
+
+    party_ids = ("PP", "UPN_PP", "VOX", "PSOE", "FA", "ERC", "PNV", "CCA", "JUNTS")
+    p_idx = {p: i for i, p in enumerate(party_ids)}
+
+    # 10 synthetic 350-seat Congress chambers (2 per scenario) covering all 5 narrative scenarios:
+    # 0,1 -> victoria_izquierda: PP+Vox < 176 & PSOE+allies (no Junts) >= 176
+    # 2,3 -> decide_junts: PP+Vox < 176 & PSOE+allies (no Junts) < 176
+    # 4,5 -> gana_psoe_gobierna_pp: 176 <= PP+Vox < 200 & PSOE > PP+UPN_PP
+    # 6,7 -> no_hay_sorpresas: 176 <= PP+Vox < 200 & PP+UPN_PP >= PSOE (row 7 tests tie)
+    # 8,9 -> ola_derecha: PP+Vox >= 200
+    rows = [
+        # (PP, UPN_PP, VOX, PSOE, FA, ERC, PNV, CCA, JUNTS, right_vote_share)
+        (108, 2, 50, 140, 22, 12, 6, 2, 8, 0.43),
+        (112, 2, 54, 136, 20, 11, 5, 4, 6, 0.45),
+        (114, 2, 56, 130, 18, 12, 6, 4, 8, 0.46),
+        (118, 2, 54, 131, 18, 11, 5, 4, 7, 0.465),
+        (112, 2, 68, 126, 16, 10, 5, 3, 8, 0.48),
+        (114, 2, 64, 128, 16, 10, 5, 3, 8, 0.475),
+        (130, 2, 56, 118, 16, 11, 5, 4, 8, 0.495),
+        (120, 2, 60, 122, 18, 11, 5, 4, 8, 0.485),  # tie PP+UPN=122 == PSOE=122
+        (140, 2, 62, 106, 14, 10, 5, 3, 8, 0.53),
+        (148, 2, 68, 96, 12, 9, 5, 2, 8, 0.56),
+    ]
+    seats = np.zeros((len(rows), len(party_ids)), dtype=np.int32)
+    shares = np.zeros((len(rows), len(party_ids)), dtype=np.float64)
+    for i, r in enumerate(rows):
+        seats[i] = r[:9]
+        rv = r[9]
+        shares[i, p_idx["PP"]] = rv * 0.62
+        shares[i, p_idx["UPN_PP"]] = rv * 0.02
+        shares[i, p_idx["VOX"]] = rv * 0.36
+        shares[i, p_idx["PSOE"]] = (1.0 - rv) * 0.65
+        shares[i, p_idx["FA"]] = (1.0 - rv) * 0.15
+
+    assert np.all(seats.sum(axis=1) == 350)
+
+    res = compute_scenario_simulations(
+        seats, shares, party_ids, bin_width=2, max_draws_per_scenario=5
+    )
+    assert res["n_sims"] == 10
+    assert res["majority_threshold"] == 176
+    assert res["wave_threshold"] == 200
+    assert res["x_min"] % 2 == 0 and res["x_max"] % 2 == 0
+
+    by_key = {sc["key"]: sc for sc in res["scenarios"]}
+    for key in (
+        "victoria_izquierda",
+        "decide_junts",
+        "gana_psoe_gobierna_pp",
+        "no_hay_sorpresas",
+        "ola_derecha",
+    ):
+        assert by_key[key]["count"] == 2
+        assert by_key[key]["prob"] == pytest.approx(0.2)
+        assert len(by_key[key]["draws"]) == 2
+        for dr in by_key[key]["draws"]:
+            assert sum(dr["seats"].values()) == 350
+            assert dr["right_seats"] == dr["pp_seats"] + dr["vox_seats"]
+
+    # Every 2-seat bin must not mix <176 with >=176 or <200 with >=200
+    for b in res["bins"]:
+        cnts = b["counts"]
+        if b["x1"] <= 176:
+            assert cnts["gana_psoe_gobierna_pp"] == 0
+            assert cnts["no_hay_sorpresas"] == 0
+            assert cnts["ola_derecha"] == 0
+        elif b["x0"] >= 176 and b["x1"] <= 200:
+            assert cnts["victoria_izquierda"] == 0
+            assert cnts["decide_junts"] == 0
+            assert cnts["ola_derecha"] == 0
+        elif b["x0"] >= 200:
+            assert cnts["victoria_izquierda"] == 0
+            assert cnts["decide_junts"] == 0
+            assert cnts["gana_psoe_gobierna_pp"] == 0
+            assert cnts["no_hay_sorpresas"] == 0
+
 
 
