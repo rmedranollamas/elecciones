@@ -1,6 +1,6 @@
 {
   "metadata": {
-    "generated_at": "2026-11-30T02:26:20+01:00",
+    "generated_at": "2026-11-30T21:21:00+01:00",
     "as_of_date": "2026-11-23",
     "election_date": "2026-11-29",
     "n_sims": 50000,
@@ -8,7 +8,7 @@
     "engine": "ensemble",
     "exclude_cis_headline": false,
     "blackout_active": false,
-    "simulation_runtime_ms": 798.66,
+    "simulation_runtime_ms": 1457.63,
     "latest_poll": {
       "pollster": "Data10",
       "media": "Okdiario",
