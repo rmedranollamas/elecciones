@@ -16,12 +16,17 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Final
 
+import httpx
+
 from elecciones.config import (
     BLACKOUT_CUTOFF_DATE_2026,
+    atomic_write_bytes,
     get_polls_dir,
     get_raw_cache_dir,
     make_http_client,
+    stream_download_bytes,
 )
+from elecciones.ingest.party_registry import BRUJULA_PARTY_MAP, canon_brujula_party
 from elecciones.ingest.wikipedia import normalize_pollster_key
 from elecciones.schemas import (
     ManualPollOverlay,
@@ -59,23 +64,19 @@ MANUAL_POLLS_COLUMNS: Final[tuple[str, ...]] = (
     "CCA",
     "ADELANTE",
     "UPN_PP",
+    "UPN",
+    "UPC",
+    "ARA_MES",
+    "GEROA_BAI",
+    "TERUEL_EXISTE",
+    "SORIA_YA",
+    "PACMA",
+    "FO",
+    "ALHORA",
 )
 
-_BRUJULA_PARTY_MAP: Final[dict[str, str]] = {
-    "PP": "PP",
-    "PSOE": "PSOE",
-    "VOX": "VOX",
-    "SUMAR": "FA_FV",
-    "PODEMOS": "PODEMOS",
-    "SALF": "SALF",
-    "ERC": "ERC",
-    "JUNTS": "JUNTS",
-    "BILDU": "EH_BILDU",
-    "PNV": "PNV",
-    "BNG": "BNG",
-    "CC": "CCA",
-    "UPN": "UPN",
-}
+_BRUJULA_PARTY_MAP: Final[dict[str, str]] = BRUJULA_PARTY_MAP
+_BRUJULA_JS_NAME_RE: Final[re.Pattern[str]] = re.compile(r"\b(datos\.[a-z0-9]{4,32}\.js)\b")
 
 
 def ensure_brujula_js(
@@ -97,9 +98,8 @@ def ensure_brujula_js(
 
     try:
         with make_http_client(timeout=30.0) as client:
-            html_resp = client.get(BRUJULA_POLLS_URL)
-            html_resp.raise_for_status()
-            m = re.search(r'(datos\.[a-z0-9]+\.js)', html_resp.text)
+            html_bytes = stream_download_bytes(client, BRUJULA_POLLS_URL, max_bytes=5 * 1024 * 1024)
+            m = _BRUJULA_JS_NAME_RE.search(html_bytes.decode("utf-8", errors="replace"))
             if not m:
                 if cached_files:
                     return cached_files[-1]
@@ -107,15 +107,24 @@ def ensure_brujula_js(
                     "Could not find datos.*.js reference in Brújula HTML"
                 )
             js_name = m.group(1)
-            js_url = f"https://brujula29n.com/en/polls/{js_name}"
-            js_resp = client.get(js_url)
-            if js_resp.status_code >= 400:
-                js_resp = client.get(f"https://brujula29n.com/{js_name}")
-            js_resp.raise_for_status()
+            js_bytes: bytes | None = None
+            for url in (
+                f"https://brujula29n.com/en/polls/{js_name}",
+                f"https://brujula29n.com/{js_name}",
+            ):
+                try:
+                    js_bytes = stream_download_bytes(client, url, max_bytes=10 * 1024 * 1024)
+                    break
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code >= 400:
+                        continue
+                    raise
+            if js_bytes is None:
+                raise SchemaValidationError(f"Failed downloading Brújula JS asset {js_name}")
             target = cache_dir / f"brujula29n_{js_name}"
-            target.write_bytes(js_resp.content)
+            atomic_write_bytes(target, js_bytes)
             return target
-    except Exception:
+    except (httpx.HTTPError, OSError):
         if cached_files:
             return cached_files[-1]
         raise
@@ -127,8 +136,12 @@ def parse_brujula_polls(js_path: Path) -> list[PollRecord]:
     brace_idx = text.find("{")
     if brace_idx < 0:
         raise SchemaValidationError(f"Invalid JS payload in {js_path}")
-    payload_str = text[brace_idx:].strip().rstrip(";")
-    payload = json.loads(payload_str)
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(text, brace_idx)
+    except json.JSONDecodeError as exc:
+        raise SchemaValidationError(f"Invalid JSON payload inside {js_path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SchemaValidationError(f"Expected JSON object in {js_path}")
     items = payload.get("encuestas", {}).get("encuestas", [])
 
     records: list[PollRecord] = []
@@ -155,10 +168,12 @@ def parse_brujula_polls(js_path: Path) -> list[PollRecord]:
 
         raw_pct = item.get("pct") or {}
         shares: dict[str, float] = {}
-        for bk, pk in _BRUJULA_PARTY_MAP.items():
-            val = raw_pct.get(bk)
-            if isinstance(val, (int, float)) and 0.0 <= float(val) <= 100.0:
-                shares[pk] = float(val) / 100.0
+        for bk, raw_v in raw_pct.items():
+            pk = canon_brujula_party(str(bk))
+            if pk is None:
+                continue
+            if isinstance(raw_v, (int, float)) and 0.0 <= float(raw_v) <= 100.0:
+                shares[pk] = shares.get(pk, 0.0) + float(raw_v) / 100.0
         if not shares:
             continue
         records.append(
@@ -184,29 +199,39 @@ def reconcile_with_brujula(
     brujula_polls: Sequence[PollRecord],
 ) -> dict[str, Any]:
     """Audit Wikipedia 2026 polls against Brújula 29N on overlapping non-CIS polls."""
-    wiki_by_exact: dict[tuple[str, date], PollRecord] = {}
-    wiki_by_pollster: dict[str, list[PollRecord]] = {}
-    for wp in wikipedia_polls:
-        wiki_by_exact[(wp.pollster, wp.fieldwork_end)] = wp
-        wiki_by_pollster.setdefault(wp.pollster, []).append(wp)
+    non_cis_wiki = [wp for wp in wikipedia_polls if not wp.is_cis]
+    non_cis_brujula = [bp for bp in brujula_polls if not bp.is_cis]
 
+    wiki_by_exact: dict[tuple[str, date], list[tuple[int, PollRecord]]] = {}
+    wiki_by_pollster: dict[str, list[tuple[int, PollRecord]]] = {}
+    for idx, wp in enumerate(non_cis_wiki):
+        wiki_by_exact.setdefault((wp.pollster, wp.fieldwork_end), []).append((idx, wp))
+        wiki_by_pollster.setdefault(wp.pollster, []).append((idx, wp))
+
+    used_wiki: set[int] = set()
     matched = 0
     unmatched_in_wiki: list[dict[str, Any]] = []
     abs_diffs_pp: dict[str, list[float]] = {"PP": [], "PSOE": [], "VOX": []}
     flagged_diffs: list[dict[str, Any]] = []
 
-    for bp in brujula_polls:
-        match = wiki_by_exact.get((bp.pollster, bp.fieldwork_end))
-        if match is None:
-            # Tolerate +-1 day coding difference for overlapping waves
+    for bp in non_cis_brujula:
+        match_pair: tuple[int, PollRecord] | None = None
+        for idx, wp in wiki_by_exact.get((bp.pollster, bp.fieldwork_end), []):
+            if idx not in used_wiki:
+                match_pair = (idx, wp)
+                break
+        if match_pair is None:
+            # Tolerate +-1 day coding difference for overlapping waves (1-to-1)
             cands = [
-                wp
-                for wp in wiki_by_pollster.get(bp.pollster, [])
-                if abs((wp.fieldwork_end - bp.fieldwork_end).days) <= 1
+                (idx, wp)
+                for idx, wp in wiki_by_pollster.get(bp.pollster, [])
+                if idx not in used_wiki and abs((wp.fieldwork_end - bp.fieldwork_end).days) <= 1
             ]
             if cands:
-                match = min(cands, key=lambda w: abs((w.fieldwork_end - bp.fieldwork_end).days))
-        if match is None:
+                match_pair = min(
+                    cands, key=lambda pair: abs((pair[1].fieldwork_end - bp.fieldwork_end).days)
+                )
+        if match_pair is None:
             unmatched_in_wiki.append(
                 {
                     "pollster": bp.pollster,
@@ -216,6 +241,8 @@ def reconcile_with_brujula(
             )
             continue
 
+        match_idx, match = match_pair
+        used_wiki.add(match_idx)
         matched += 1
         row_diffs: dict[str, float] = {}
         for pid in ("PP", "PSOE", "VOX"):
@@ -241,8 +268,8 @@ def reconcile_with_brujula(
         for pid, vals in abs_diffs_pp.items()
     }
     return {
-        "wikipedia_total": len(wikipedia_polls),
-        "brujula_total": len(brujula_polls),
+        "wikipedia_total": len(non_cis_wiki),
+        "brujula_total": len(non_cis_brujula),
         "matched_polls": matched,
         "unmatched_in_wikipedia": unmatched_in_wiki,
         "mean_abs_diff_pp": mean_abs,
@@ -291,7 +318,11 @@ def _overlay_matches(base: PollRecord, ov_poll: PollRecord) -> bool:
         return False
     if base.fieldwork_end != ov_poll.fieldwork_end:
         return False
-    return base.fieldwork_start == ov_poll.fieldwork_start
+    if base.fieldwork_start != ov_poll.fieldwork_start:
+        return False
+    if ov_poll.media.strip():
+        return base.media.strip().lower() == ov_poll.media.strip().lower()
+    return True
 
 
 def apply_manual_poll_overlay(

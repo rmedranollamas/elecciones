@@ -2,28 +2,44 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 from zoneinfo import ZoneInfo
 
+from elecciones.schemas import (
+    AUTONOMOUS_CITY_CPROS as AUTONOMOUS_CITY_CPROS,
+)
+from elecciones.schemas import (
+    CONGRESS_TOTAL_SEATS as CONGRESS_TOTAL_SEATS,
+)
+from elecciones.schemas import (
+    SENATE_DIRECT_SEATS as SENATE_DIRECT_SEATS,
+)
+
 if TYPE_CHECKING:
     import httpx
 
 MADRID_TZ: Final[ZoneInfo] = ZoneInfo("Europe/Madrid")
 
-CONGRESS_TOTAL_SEATS: Final[int] = 350
-SENATE_DIRECT_SEATS: Final[int] = 208
-CONSTITUENCY_COUNT: Final[int] = 52
-PROVINCE_COUNT: Final[int] = 50
 DEFAULT_PROVINCE_THRESHOLD: Final[float] = 0.03
-AUTONOMOUS_CITY_CPROS: Final[frozenset[str]] = frozenset({"51", "52"})
+
+ALLOWED_SCRAPE_HOSTS: Final[frozenset[str]] = frozenset(
+    {
+        "en.wikipedia.org",
+        "www.boe.es",
+        "www.cis.es",
+        "brujula29n.com",
+        "raw.githubusercontent.com",
+    }
+)
 
 ELECTION_DATE_2026: Final[date] = date(2026, 11, 29)
-ELECTION_DATE: Final[date] = ELECTION_DATE_2026
 CAMPAIGN_CLIFF_DAYS_2026: Final[int] = 60
 BLACKOUT_CUTOFF_DATE_2026: Final[date] = date(2026, 11, 23)
 BLACKOUT_START_CET: Final[datetime] = datetime(2026, 11, 24, 0, 0, 0, tzinfo=MADRID_TZ)
@@ -211,18 +227,54 @@ def is_in_blackout_window(now: str | datetime | date | None = None) -> bool:
     return evaluate_lifecycle(now).blackout_active
 
 
-def make_http_client(timeout: float = 30.0) -> httpx.Client:
-    """Create a configured ``httpx.Client`` honoring proxy and CA env settings."""
+def atomic_write_bytes(path: Path, data: bytes) -> Path:
+    """Atomically write ``data`` to ``path`` via a same-directory temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> Path:
+    """Atomically write ``content`` to ``path`` via UTF-8 encoded temp file swap."""
+    return atomic_write_bytes(path, content.encode(encoding))
+
+
+def make_http_client(
+    timeout: float = 30.0,
+    *,
+    allowed_hosts: frozenset[str] = ALLOWED_SCRAPE_HOSTS,
+) -> httpx.Client:
+    """Create a hardened ``httpx.Client`` with HTTPS/allowlist enforcement and fail-closed CA."""
     import ssl
 
     import httpx
 
     ca_bundle = os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
-    ssl_ctx: ssl.SSLContext | bool = (
-        ssl.create_default_context(cafile=ca_bundle)
-        if ca_bundle and Path(ca_bundle).is_file()
-        else True
-    )
+    if ca_bundle:
+        ca_path = Path(ca_bundle)
+        if not ca_path.is_file():
+            raise FileNotFoundError(f"Configured TLS CA bundle does not exist: {ca_bundle}")
+        ssl_ctx: ssl.SSLContext | bool = ssl.create_default_context(cafile=str(ca_path))
+    else:
+        ssl_ctx = True
+
     http_proxy = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
     https_proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
 
@@ -231,10 +283,21 @@ def make_http_client(timeout: float = 30.0) -> httpx.Client:
         mounts["http://"] = httpx.HTTPTransport(proxy=http_proxy, verify=ssl_ctx)
     if https_proxy:
         mounts["https://"] = httpx.HTTPTransport(proxy=https_proxy, verify=ssl_ctx)
-    # Bypass proxy for loopback addresses cleanly (avoids httpx NO_PROXY='[::1]' URL parse crash).
-    for host in ("localhost", "127.0.0.1"):
-        mounts[f"http://{host}"] = httpx.HTTPTransport()
-        mounts[f"https://{host}"] = httpx.HTTPTransport(verify=ssl_ctx)
+
+    def _validate_request(request: httpx.Request) -> None:
+        host = (request.url.host or "").lower()
+        if request.url.scheme != "https":
+            raise httpx.UnsupportedProtocol(
+                f"Refusing non-HTTPS outbound request to {request.url}"
+            )
+        if request.url.username or request.url.password:
+            raise httpx.UnsupportedProtocol(
+                f"Refusing outbound request with embedded credentials to {host}"
+            )
+        if allowed_hosts and host not in allowed_hosts:
+            raise httpx.UnsupportedProtocol(
+                f"Refusing outbound request to unapproved host {host!r}"
+            )
 
     return httpx.Client(
         timeout=timeout,
@@ -242,8 +305,44 @@ def make_http_client(timeout: float = 30.0) -> httpx.Client:
         verify=ssl_ctx,
         mounts=mounts if mounts else None,
         trust_env=False,
+        event_hooks={"request": [_validate_request]},
         headers={
             "User-Agent": HTTP_USER_AGENT,
             "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
         },
     )
+
+
+def stream_download_bytes(
+    client: httpx.Client,
+    url: str,
+    *,
+    max_bytes: int = 25 * 1024 * 1024,
+    expected_sha256: str | None = None,
+) -> bytes:
+    """Download ``url`` via streaming with strict size cap and optional SHA-256 check."""
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
+    buf = bytearray()
+    with client.stream("GET", url) as resp:
+        resp.raise_for_status()
+        raw_len = resp.headers.get("Content-Length")
+        if raw_len is not None and raw_len.strip().isdigit() and int(raw_len.strip()) > max_bytes:
+            raise ValueError(
+                f"Remote payload exceeds max_bytes ({raw_len} > {max_bytes}): {url}"
+            )
+        for chunk in resp.iter_bytes(chunk_size=65_536):
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError(
+                    f"Streamed response exceeded max_bytes ({len(buf)} > {max_bytes}): {url}"
+                )
+    payload = bytes(buf)
+    if expected_sha256 is not None:
+        actual = hashlib.sha256(payload).hexdigest().lower()
+        if actual != expected_sha256.lower():
+            raise ValueError(
+                f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
+            )
+    return payload
+

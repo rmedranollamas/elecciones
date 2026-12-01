@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from elecciones.config import get_elections_dir, get_metadata_dir, get_polls_dir
 from elecciones.ingest.cis import (
     build_cis_3584_and_transfers,
@@ -32,6 +34,7 @@ from elecciones.ingest.wikipedia import (
     load_national_polls,
     load_regional_polls,
 )
+from elecciones.schemas import SchemaValidationError
 
 
 def fetch_all(
@@ -107,6 +110,12 @@ def fetch_all(
         polls_dir=polls_dir,
     )
 
+    manual_csv = ensure_manual_polls_template(
+        (polls_dir / "manual_polls_2026.csv") if polls_dir is not None else None
+    )
+    overlays = load_manual_overlays(manual_csv)
+    polls_2026_with_manual = apply_manual_poll_overlay(polls_2026, overlays)
+
     cis_rows, _transfers = build_cis_3584_and_transfers(
         offline=offline,
         refresh_static=refresh_static,
@@ -114,14 +123,8 @@ def fetch_all(
         polls_dir=polls_dir,
         metadata_dir=metadata_dir,
         elections_dir=elections_dir,
-        national_2026_polls=polls_2026,
+        national_2026_polls=polls_2026_with_manual,
     )
-
-    manual_csv = ensure_manual_polls_template(
-        (polls_dir / "manual_polls_2026.csv") if polls_dir is not None else None
-    )
-    overlays = load_manual_overlays(manual_csv)
-    polls_2026_with_manual = apply_manual_poll_overlay(polls_2026, overlays)
 
     brujula_report: dict[str, Any] = {}
     try:
@@ -132,7 +135,7 @@ def fetch_all(
         )
         brujula_polls = parse_brujula_polls(js_path)
         brujula_report = reconcile_with_brujula(polls_2026_with_manual, brujula_polls)
-    except Exception as exc:
+    except (httpx.HTTPError, OSError, SchemaValidationError, ValueError) as exc:
         brujula_report = {"warning": str(exc)}
 
     return {
