@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 import json
+import math
+import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -191,7 +195,8 @@ def _build_freshness_context(
         d_as_of = date.fromisoformat(str(meta_dict.get("as_of_date", "")))
         today_madrid = datetime.now(MADRID_TZ).date()
         ref_date = max(d_as_of, today_madrid)
-        days_left = (d_elec - ref_date).days
+        raw_days_left = (d_elec - ref_date).days
+        days_left = raw_days_left if raw_days_left >= 0 else None
     except ValueError:
         days_left = None
 
@@ -232,9 +237,15 @@ def _load_ratings_csv(
             row: dict[str, Any] = {}
             for key, val in raw.items():
                 if key in int_cols:
-                    row[key] = int(float(val or 0))
+                    fval = float(val or 0)
+                    if not math.isfinite(fval):
+                        raise ValueError(f"Non-finite integer value for {key}: {val!r}")
+                    row[key] = int(fval)
                 elif key in float_cols:
-                    row[key] = round(float(val or 0.0), 4)
+                    fval = float(val or 0.0)
+                    if not math.isfinite(fval):
+                        raise ValueError(f"Non-finite float value for {key}: {val!r}")
+                    row[key] = round(fval, 4)
                 else:
                     row[key] = str(val or "").strip()
             if row.get("pollster"):
@@ -276,9 +287,15 @@ def _compact_constituency_dict(
 
 
 def _safe_json_for_html_script(payload: Any) -> str:
-    """Serialize JSON cleanly without allowing ``</script>`` or JS line-separator breaks."""
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return raw.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    """Serialize finite JSON cleanly without allowing ``</script>`` or HTML/JS breaks."""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def build_dashboard_payload(
@@ -401,7 +418,11 @@ def generate_dashboard(
 
     env = Environment(
         loader=FileSystemLoader(str(_TEMPLATES_DIR)),
-        autoescape=select_autoescape(["html", "xml"]),
+        autoescape=select_autoescape(
+            enabled_extensions=("html", "htm", "xml", "j2"),
+            default_for_string=True,
+            default=True,
+        ),
         trim_blocks=True,
         lstrip_blocks=True,
     )
@@ -415,6 +436,12 @@ def generate_dashboard(
         has_backtest=backtest is not None,
         payload_json=payload_json,
     )
+    script_match = re.search(r"<script>(.*?)</script>\s*</body>", rendered, re.DOTALL)
+    if script_match is None:
+        raise ValueError("Rendered dashboard missing inline application script block")
+    digest = hashlib.sha256(script_match.group(1).encode("utf-8")).digest()
+    csp_hash = f"sha256-{base64.b64encode(digest).decode('ascii')}"
+    rendered = rendered.replace("__ELECCIONES_CSP_SHA256__", csp_hash, 1)
 
     resolved_output = output_path or (get_docs_dir() / "index.html")
     resolved_output.parent.mkdir(parents=True, exist_ok=True)

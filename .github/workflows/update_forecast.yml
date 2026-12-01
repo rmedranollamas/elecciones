@@ -15,11 +15,13 @@ on:
         description: "Bypass LOREG Art. 69.7 blackout guard (manual local debugging only)"
         type: boolean
         default: false
+      force_post_election:
+        description: "Allow manual archived post-election regeneration of snapshots/dashboard"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: pages-and-forecast
@@ -28,64 +30,90 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
-      skip: ${{ steps.blackout.outputs.skip }}
+      skip: ${{ steps.lifecycle.outputs.skip }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Check LOREG Art. 69.7 blackout window (2026-11-24 00:00 CET to 2026-11-29 20:00 CET)
-        id: blackout
+      - name: Check electoral lifecycle & post-election archive freeze
+        id: lifecycle
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_DURING_BLACKOUT: ${{ inputs.force_during_blackout }}
+          FORCE_POST_ELECTION: ${{ inputs.force_post_election }}
         run: |
           NOW_CET=$(TZ=Europe/Madrid date +"%Y-%m-%dT%H:%M:%S")
           echo "Madrid timestamp: $NOW_CET"
-          if [[ "${{ inputs.force_during_blackout }}" != "true" ]] && \
-             [[ "$NOW_CET" > "2026-11-23T23:59:59" ]] && \
-             [[ "$NOW_CET" < "2026-11-29T20:00:00" ]]; then
+          if [[ "$EVENT_NAME" == "schedule" ]] && [[ "$NOW_CET" > "2026-11-23T23:59:59" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "LOREG Art. 69.7 blackout active — skipping automated poll fetch & publication."
+            echo "Scheduled forecast updates halted (blackout >= 24-N / post-election 29-N archive)."
+          elif [[ "$FORCE_DURING_BLACKOUT" != "true" ]] && \
+               [[ "$NOW_CET" > "2026-11-23T23:59:59" ]] && \
+               [[ "$NOW_CET" < "2026-11-29T20:00:00" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "LOREG Art. 69.7 blackout active — skipping poll fetch & publication."
+          elif [[ "$FORCE_POST_ELECTION" != "true" ]] && \
+               [[ "$NOW_CET" > "2026-11-29T19:59:59" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "29-N election archived — skipping poll fetch & publication unless force_post_election=true."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Checkout repository
+        if: steps.lifecycle.outputs.skip != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - name: Set up uv
-        if: steps.blackout.outputs.skip != 'true'
-        uses: astral-sh/setup-uv@v5
+        if: steps.lifecycle.outputs.skip != 'true'
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
       - name: Install Python 3.11 & dependencies
-        if: steps.blackout.outputs.skip != 'true'
+        if: steps.lifecycle.outputs.skip != 'true'
         run: |
           uv python install 3.11
           uv sync --frozen
 
       - name: Run full 29-N pipeline
-        if: steps.blackout.outputs.skip != 'true'
+        if: steps.lifecycle.outputs.skip != 'true'
+        env:
+          OFFLINE_MODE: ${{ inputs.offline }}
+          FORCE_DURING_BLACKOUT: ${{ inputs.force_during_blackout }}
         run: |
-          if [[ "${{ inputs.offline }}" == "true" ]]; then
-            uv run elecciones run-all --offline
-          else
-            uv run elecciones run-all
+          ARGS=()
+          if [[ "$OFFLINE_MODE" == "true" ]]; then
+            ARGS+=(--offline)
           fi
+          if [[ "$FORCE_DURING_BLACKOUT" == "true" ]]; then
+            ARGS+=(--no-respect-blackout)
+          fi
+          uv run elecciones run-all "${ARGS[@]}"
+
+      - name: Verify dashboard & CLI invariants before publishing
+        if: steps.lifecycle.outputs.skip != 'true'
+        run: uv run pytest tests/test_dashboard_cli.py
 
       - name: Commit updated data snapshots and docs dashboard
-        if: steps.blackout.outputs.skip != 'true'
+        if: steps.lifecycle.outputs.skip != 'true'
+        env:
+          TARGET_REF: ${{ github.ref_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/polls data/metadata/coalition_transfers.json data/outputs docs/index.html
+          git add -- data/polls data/metadata/coalition_transfers.json data/outputs docs/index.html
           if ! git diff --cached --quiet; then
             git commit -m "chore(data): update 29-N polls, forecast & dashboard [skip ci]"
-            git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            git pull --rebase --autostash origin -- "${TARGET_REF}"
+            git push origin -- "HEAD:${TARGET_REF}"
           else
             echo "No forecast changes to commit."
           fi
 
       - name: Upload Pages artifact
-        if: steps.blackout.outputs.skip != 'true'
-        uses: actions/upload-pages-artifact@v5
+        if: steps.lifecycle.outputs.skip != 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: docs
 
@@ -93,15 +121,18 @@ jobs:
     needs: update
     if: ${{ needs.update.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Setup GitHub Pages
-        uses: actions/configure-pages@v6
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
         with:
           enablement: true
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

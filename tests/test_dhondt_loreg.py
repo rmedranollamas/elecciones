@@ -610,6 +610,28 @@ def test_fuzz_dirichlet_scalar_vs_vectorized_parity() -> None:
             assert vec[m, c].tolist() == [det.seats[p] for p in parties]
 
 
+def test_5000_draws_52_constituencies_invariants() -> None:
+    catalog = ConstituenciesCatalog.from_dict(_build_52_catalog_dict())
+    seats_vec = np.array([c.seats_2026 for c in catalog.constituencies], dtype=np.int32)
+    city_vec = np.array([c.is_autonomous_city for c in catalog.constituencies], dtype=bool)
+
+    rng = np.random.Generator(np.random.PCG64(SIMULATION_SEED))
+    mask = np.zeros((52, 20), dtype=bool)
+    mask[:, :6] = True
+    for c in range(52):
+        mask[c, rng.choice(np.arange(6, 20), size=3, replace=False)] = True
+    raw = rng.uniform(0.01, 0.35, size=(5_000, 52, 20)) * mask[np.newaxis, :, :]
+    shares = raw / raw.sum(axis=2, keepdims=True) * 0.985
+
+    out = allocate_batch_vectorized(
+        shares, seats_vec, is_autonomous_city=city_vec, active_mask=mask, n_workers=2
+    )
+    assert out.shape == (5_000, 52, 20)
+    assert np.all(out.sum(axis=(1, 2)) == CONGRESS_TOTAL_SEATS)
+    assert np.all(out[:, ~mask] == 0)
+
+
+@pytest.mark.benchmark
 def test_50000_draws_52_constituencies_under_1500ms() -> None:
     catalog = ConstituenciesCatalog.from_dict(_build_52_catalog_dict())
     seats_vec = np.array([c.seats_2026 for c in catalog.constituencies], dtype=np.int32)

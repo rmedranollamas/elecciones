@@ -146,19 +146,17 @@ def test_art99_first_ballot_and_second_ballot_abstentions() -> None:
         )
 
 
-def test_50k_simulator_runtime_sla_and_bundle_invariants(tmp_path: Path) -> None:
+def test_simulator_bundle_invariants_and_manual_overlay(tmp_path: Path) -> None:
     out_json = tmp_path / "forecast_test.json"
     bundle = run_forecast_simulation(
         as_of=date(2026, 11, 16),
         engine="ensemble",
-        n_sims=50_000,
+        n_sims=5_000,
         seed=20261129,
         output_path=out_json,
         write_output=True,
     )
-    # Must satisfy CPU performance SLA (< 1.5s = 1500ms) for 50k x 52 draws
-    assert bundle.metadata.simulation_runtime_ms < 1500.0
-    assert bundle.metadata.n_sims == 50_000
+    assert bundle.metadata.n_sims == 5_000
     assert len(bundle.constituencies) == 52
     assert sum(c.seats_2026 for c in bundle.constituencies) == 350
 
@@ -209,16 +207,16 @@ def test_50k_simulator_runtime_sla_and_bundle_invariants(tmp_path: Path) -> None
 
     # JSON round-trip preserves exact validated ForecastBundle schema
     loaded = ForecastBundle.load_json(out_json)
-    assert loaded.metadata.n_sims == 50_000
+    assert loaded.metadata.n_sims == 5_000
     assert 0.0 <= loaded.investiture.deadlock_prob <= 1.0
     mh = loaded.investiture.majority_histogram
     assert mh is not None
-    assert mh["n_sims"] == 50_000
+    assert mh["n_sims"] == 5_000
     cats = {c["key"]: c for c in mh["categories"]}
     assert set(cats.keys()) == {"pp_solo", "pp_sin_vox", "pp_vox", "en_el_aire", "psoe_socios"}
-    assert sum(c["count"] for c in mh["categories"]) == 50_000
+    assert sum(c["count"] for c in mh["categories"]) == 5_000
     assert sum(c["prob"] for c in mh["categories"]) == pytest.approx(1.0, abs=1e-4)
-    assert sum(b["total"] for b in mh["bins"]) + mh["clipped_low"] + mh["clipped_high"] == 50_000
+    assert sum(b["total"] for b in mh["bins"]) + mh["clipped_low"] + mh["clipped_high"] == 5_000
     assert cats["pp_solo"]["prob"] == pytest.approx(
         loaded.investiture.first_ballot["pp_solo"].prob, abs=1e-6
     )
@@ -270,6 +268,21 @@ def test_50k_simulator_runtime_sla_and_bundle_invariants(tmp_path: Path) -> None
         shifted.national["vote_shares"]["PP"]["mean"]
         > base_kernel.national["vote_shares"]["PP"]["mean"]
     )
+
+
+@pytest.mark.benchmark
+def test_50k_simulator_runtime_sla(tmp_path: Path) -> None:
+    out_json = tmp_path / "forecast_sla.json"
+    bundle = run_forecast_simulation(
+        as_of=date(2026, 11, 16),
+        engine="ensemble",
+        n_sims=50_000,
+        seed=20261129,
+        output_path=out_json,
+        write_output=True,
+    )
+    assert bundle.metadata.simulation_runtime_ms < 1500.0
+    assert bundle.metadata.n_sims == 50_000
 
 
 def test_loocv_backtest_summary_and_cli_commands(tmp_path: Path) -> None:

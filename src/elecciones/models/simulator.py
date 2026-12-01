@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 
-from elecciones.backtest.runner import load_calibrated_config
 from elecciones.config import (
     BLACKOUT_CUTOFF_DATE_2026,
     DEFAULT_HYPERPARAMETERS,
@@ -24,7 +23,11 @@ from elecciones.config import (
 )
 from elecciones.ingest.cross_check import apply_manual_poll_overlay, load_manual_overlays
 from elecciones.ingest.wikipedia import load_national_polls
-from elecciones.models.covariance import HierarchicalCovarianceConfig, run_hierarchical_monte_carlo
+from elecciones.models.covariance import (
+    HierarchicalCovarianceConfig,
+    load_calibrated_config,
+    run_hierarchical_monte_carlo,
+)
 from elecciones.models.dhondt import allocate_dhondt_loreg
 from elecciones.models.ensemble import run_stage1
 from elecciones.models.investiture import compute_investiture_summary

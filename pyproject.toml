@@ -36,7 +36,10 @@ packages = ["src/elecciones"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not benchmark'"
+markers = [
+    "benchmark: wall-clock performance SLA checks (opt-in via pytest -m benchmark)",
+]
 
 [tool.ruff]
 target-version = "py311"

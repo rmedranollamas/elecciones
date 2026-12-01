@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src '__ELECCIONES_CSP_SHA256__'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
   <meta name="description" content="Predictor estadístico probabilístico para las Elecciones Generales de España 29-N (2026): 50.000 simulaciones Monte Carlo, desagregación provincial IPF, D'Hondt LOREG Art. 163 e investidura Art. 99 CE." />
   <meta name="theme-color" content="#faf9f5" />
   <title>Elecciones 29-N 2026 · Predictor Estadístico LOREG Art. 163</title>
@@ -1954,12 +1955,17 @@
           .replace(/&/g, "&amp;")
           .replace(/</g, "&lt;")
           .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;");
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+      function safeHex(hex, fallback = "#64748B") {
+        const s = String(hex || "").trim();
+        return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
       }
       function pMeta(pid) {
         return PARTY_META[pid] || { short_name: pid, name: pid, color: "#64748B", bloc: "other" };
       }
-      function pColor(pid) { return pMeta(pid).color || "#64748B"; }
+      function pColor(pid) { return safeHex(pMeta(pid).color); }
       function pShort(pid) { return pMeta(pid).short_name || pid; }
       function contrastInk(hex) {
         const h = (hex || "#64748B").replace("#", "");
@@ -4143,7 +4149,7 @@
             const pid = pt.getAttribute("data-pid");
             const val = Number(pt.getAttribute("data-val"));
             const cisTag = pt.getAttribute("data-cis") === "1" ? " · <em>CIS</em>" : "";
-            showTip(evt, `<strong>${esc(pol)}</strong> (${dStr}${cisTag})<br>${esc(pShort(pid))}: <strong>${fmtPct(val, 1)}</strong>`);
+            showTip(evt, `<strong>${esc(pol)}</strong> (${esc(dStr)}${cisTag})<br>${esc(pShort(pid))}: <strong>${fmtPct(val, 1)}</strong>`);
           };
           pt.addEventListener("mouseenter", onShow);
           pt.addEventListener("click", onShow);
@@ -4448,8 +4454,8 @@
           <tr>
             <td><strong>${esc(r.pollster)}</strong></td>
             <td><span class="grade-pill grade-${esc(r.grade)}">${esc(r.grade)}</span></td>
-            <td class="num">${r.n_elections}</td>
-            <td class="num">${r.n_polls_2026}</td>
+            <td class="num">${Number(r.n_elections || 0)}</td>
+            <td class="num">${Number(r.n_polls_2026 || 0)}</td>
             <td class="num"><strong>${Number(r.shrunk_mae).toFixed(2)}</strong></td>
             <td class="num">${Number(r.herding_ratio).toFixed(2)}</td>
             <td class="num">${fmtHouse(r.delta_PP)}</td>
@@ -4478,7 +4484,7 @@
             const c95nv = m.coverage_95_national_votes !== undefined ? m.coverage_95_national_votes : m.coverage_95_national_seats;
             return `
               <tr style="${k === "ensemble" ? "background:#f8f6f0;font-weight:600;" : ""}">
-                <td><strong>${labels[k] || k}</strong></td>
+                <td><strong>${esc(labels[k] || k)}</strong></td>
                 <td class="num">${Number(m.vote_mae_provincial || 0).toFixed(2)} / ${Number(m.vote_mae_national).toFixed(2)} pp</td>
                 <td class="num">${Number(m.seat_mae_provincial).toFixed(2)} / ${Number(m.seat_mae_national).toFixed(1)}</td>
                 <td class="num">${Number(m.brier_score).toFixed(4)} / ${Number(m.log_score).toFixed(3)}</td>
@@ -4492,7 +4498,7 @@
         const cp = bt.calibrated_parameters || {};
         const cov = cp.covariance || {};
         document.getElementById("bt-cal-params").innerHTML =
-          `<strong>Parámetros calibrados:</strong> Pesos K/EE = <strong>${cp.ensemble_weight_kernel} / ${cp.ensemble_weight_state_space}</strong> · Student-t df = <strong>${cov.student_t_df}</strong> · &sigma;<sub>nac</sub> = <strong>${cov.nat_scale}</strong> · &sigma;<sub>CCAA</sub> = <strong>${cov.ccaa_scale}</strong> · &sigma;<sub>prov</sub> = <strong>${cov.prov_scale}</strong>`;
+          `<strong>Parámetros calibrados:</strong> Pesos K/EE = <strong>${Number(cp.ensemble_weight_kernel || 0)} / ${Number(cp.ensemble_weight_state_space || 0)}</strong> · Student-t df = <strong>${Number(cov.student_t_df || 0)}</strong> · &sigma;<sub>nac</sub> = <strong>${Number(cov.nat_scale || 0)}</strong> · &sigma;<sub>CCAA</sub> = <strong>${Number(cov.ccaa_scale || 0)}</strong> · &sigma;<sub>prov</sub> = <strong>${Number(cov.prov_scale || 0)}</strong>`;
 
         const tierInfo = [
           ["seguro", "Seguro (≥99%)", "#15803d"],
@@ -4506,11 +4512,11 @@
           return `
             <div style="margin-bottom:8px;">
               <div style="display:flex;justify-content:space-between;font-size:12px;">
-                <span><strong>${lbl}</strong></span>
-                <span class="tabular"><strong>${pct.toFixed(1)}%</strong> empírico (${tb.hits} / ${tb.total})</span>
+                <span><strong>${esc(lbl)}</strong></span>
+                <span class="tabular"><strong>${pct.toFixed(1)}%</strong> empírico (${Number(tb.hits || 0)} / ${Number(tb.total || 0)})</span>
               </div>
               <div style="height:10px;background:#ece8df;border-radius:999px;overflow:hidden;margin-top:3px;">
-                <div style="width:${pct.toFixed(1)}%;height:100%;background:${col};border-radius:999px;"></div>
+                <div style="width:${pct.toFixed(1)}%;height:100%;background:${safeHex(col)};border-radius:999px;"></div>
               </div>
             </div>
           `;

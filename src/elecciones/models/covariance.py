@@ -19,7 +19,8 @@ import math
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Final
 
 import numpy as np
@@ -29,10 +30,11 @@ from elecciones.config import (
     DEFAULT_N_SIMS,
     SIMULATION_SEED,
     ModelHyperparameters,
+    get_outputs_dir,
 )
 from elecciones.models.kernel_aggregator import Stage1Result
 from elecciones.models.provincial import Stage2Projection
-from elecciones.schemas import PartiesCatalog
+from elecciones.schemas import BacktestSummary, PartiesCatalog
 
 _RIGHT_BLOC_PARTIES: Final[frozenset[str]] = frozenset(
     {"PP", "UPN_PP", "VOX", "SALF", "NA_SUMA", "UPN"}
@@ -562,3 +564,30 @@ def run_hierarchical_monte_carlo(
         prov_share_p2_5=prov_share_p2_5,
         prov_share_p97_5=prov_share_p97_5,
     )
+
+
+def load_calibrated_config(
+    backtest_summary_path: Path | None = None,
+    *,
+    base_hyperparams: ModelHyperparameters = DEFAULT_HYPERPARAMETERS,
+) -> tuple[ModelHyperparameters, HierarchicalCovarianceConfig]:
+    """Load backtest-calibrated hyperparameters & Stage 3 scales if JSON exists."""
+    target = backtest_summary_path or (get_outputs_dir() / "backtest_summary.json")
+    if not target.is_file():
+        return base_hyperparams, HierarchicalCovarianceConfig()
+
+    summary = BacktestSummary.load_json(target)
+    cp = summary.calibrated_parameters
+    wk = float(cp.get("ensemble_weight_kernel", base_hyperparams.ensemble_weight_kernel))
+    ws = float(
+        cp.get("ensemble_weight_state_space", base_hyperparams.ensemble_weight_state_space)
+    )
+    cov_raw = cp.get("covariance", {})
+    cov_cfg = HierarchicalCovarianceConfig.from_dict(cov_raw)
+    hp = replace(
+        base_hyperparams,
+        ensemble_weight_kernel=wk,
+        ensemble_weight_state_space=ws,
+        student_t_df=cov_cfg.student_t_df,
+    )
+    return hp, cov_cfg

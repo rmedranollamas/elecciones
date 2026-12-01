@@ -36,6 +36,7 @@ from elecciones.ingest.wikipedia import load_national_polls
 from elecciones.models.covariance import (
     HierarchicalCovarianceConfig,
     estimate_empirical_error_hierarchy,
+    load_calibrated_config,
     run_hierarchical_monte_carlo,
 )
 from elecciones.models.ensemble import combine_stage1_results, run_stage1
@@ -648,28 +649,4 @@ def run_backtest(
     return summary
 
 
-def load_calibrated_config(
-    backtest_summary_path: Path | None = None,
-    *,
-    base_hyperparams: ModelHyperparameters = DEFAULT_HYPERPARAMETERS,
-) -> tuple[ModelHyperparameters, HierarchicalCovarianceConfig]:
-    """Load backtest-calibrated hyperparameters & Stage 3 scales if JSON exists."""
-    target = backtest_summary_path or (get_outputs_dir() / "backtest_summary.json")
-    if not target.is_file():
-        return base_hyperparams, HierarchicalCovarianceConfig()
-
-    summary = BacktestSummary.load_json(target)
-    cp = summary.calibrated_parameters
-    wk = float(cp.get("ensemble_weight_kernel", base_hyperparams.ensemble_weight_kernel))
-    ws = float(
-        cp.get("ensemble_weight_state_space", base_hyperparams.ensemble_weight_state_space)
-    )
-    cov_raw = cp.get("covariance", {})
-    cov_cfg = HierarchicalCovarianceConfig.from_dict(cov_raw)
-    hp = replace(
-        base_hyperparams,
-        ensemble_weight_kernel=wk,
-        ensemble_weight_state_space=ws,
-        student_t_df=cov_cfg.student_t_df,
-    )
-    return hp, cov_cfg
+__all__ = ["load_calibrated_config", "run_backtest"]

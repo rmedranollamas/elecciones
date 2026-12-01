@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "feat/**"
+      - "fix/**"
   pull_request:
     branches:
       - main
@@ -17,10 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
@@ -39,6 +42,6 @@ jobs:
         run: |
           uv run elecciones allocate --help >/dev/null
           uv run elecciones fetch --offline --respect-blackout --now 2026-11-25T12:00:00+01:00 | grep -q "LOREG Art. 69.7 blackout window active"
-          uv run elecciones forecast --as-of 2026-11-16 --n-sims 2000 --output /tmp/smoke_fc.json
-          uv run elecciones dashboard --input /tmp/smoke_fc.json --output /tmp/smoke_dash.html
-          test -s /tmp/smoke_dash.html
+          uv run elecciones forecast --as-of 2026-11-16 --n-sims 2000 --output "${RUNNER_TEMP}/smoke_fc.json"
+          uv run elecciones dashboard --input "${RUNNER_TEMP}/smoke_fc.json" --output "${RUNNER_TEMP}/smoke_dash.html"
+          test -s "${RUNNER_TEMP}/smoke_dash.html"
