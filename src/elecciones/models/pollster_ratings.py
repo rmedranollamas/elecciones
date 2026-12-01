@@ -29,7 +29,7 @@ from elecciones.config import (
 )
 from elecciones.ingest.elections import load_congress_results
 from elecciones.ingest.wikipedia import load_national_polls
-from elecciones.schemas import PollRecord, PollsterRatingRecord
+from elecciones.schemas import PollRecord, PollsterRatingRecord, RegionalPollRecord
 
 POLLSTER_RATINGS_COLUMNS: Final[tuple[str, ...]] = (
     "pollster",
@@ -69,7 +69,6 @@ def _compute_actual_national_pct(
         for p, v in r.party_votes.items():
             party_totals[p] += v
     shares = {p: 100.0 * v / total_validos for p, v in party_totals.items()}
-    # Canonical left-of-PSOE coalition bloc across historical cycles
     if election_id == "2023-07":
         shares["LEFT"] = shares.get("SUMAR", 0.0)
     elif election_id == "2015-12":
@@ -88,7 +87,7 @@ def _extract_historical_bloc_pcts(
     p_pct = {k: v * 100.0 for k, v in poll.party_shares.items()}
     errs: dict[str, float] = {}
     for party in ("PP", "PSOE", "VOX", "CS"):
-        if party in p_pct and actual_pct.get(party, 0.0) >= 2.0:
+        if party in p_pct and max(actual_pct.get(party, 0.0), p_pct[party]) >= 2.0:
             errs[party] = p_pct[party] - actual_pct[party]
 
     if election_id == "2023-07" and "SUMAR" in p_pct:
@@ -96,7 +95,6 @@ def _extract_historical_bloc_pcts(
     elif election_id in {"2016-06", "2019-04", "2019-11"} and "UP" in p_pct:
         errs["LEFT"] = p_pct["UP"] - actual_pct.get("LEFT", 0.0)
     elif election_id == "2015-12" and "PODEMOS" in p_pct:
-        # In Dec 2015 polls, compare Podemos (or Podemos+IU if IU included)
         if "IU" in p_pct:
             errs["LEFT"] = (p_pct["PODEMOS"] + p_pct["IU"]) - actual_pct.get("LEFT", 0.0)
         else:
@@ -106,37 +104,63 @@ def _extract_historical_bloc_pcts(
     return errs, abs_errs
 
 
-def _overlap_weights_same_pollster(polls: Sequence[PollRecord]) -> list[float]:
-    """Compute within-pollster fieldwork overlap weights ``u_i = 1 / sum_j overlap(i, j)``."""
+def compute_wave_overlap_penalties(
+    polls: Sequence[PollRecord | RegionalPollRecord],
+) -> np.ndarray:
+    """Compute within-pollster fieldwork overlap discount ``u_i = 1 / sum_j overlap(i, j)``.
+
+    Nested flash/cumulative windows sharing ``(pollster, media)`` (either contained
+    inside the other or ending on the same ``fieldwork_end``) use ``ov / min(len_i, len_j)``
+    while non-nested rolling tracker windows use ``ov / max(len_i, len_j)``.
+    """
     n = len(polls)
     if n == 0:
-        return []
-    weights: list[float] = []
-    for i, pi in enumerate(polls):
-        si, ei = pi.fieldwork_start, pi.fieldwork_end
-        li = max(1, (ei - si).days + 1)
-        overlap_sum = 0.0
-        for j, pj in enumerate(polls):
-            if i == j:
-                overlap_sum += 1.0
-                continue
-            sj, ej = pj.fieldwork_start, pj.fieldwork_end
-            inter = min(ei, ej) - max(si, sj)
-            inter_days = inter.days + 1
-            if inter_days <= 0:
-                continue
-            lj = max(1, (ej - sj).days + 1)
-            overlap_sum += inter_days / float(max(li, lj))
-        weights.append(1.0 / max(1.0, overlap_sum))
-    return weights
+        return np.zeros(0, dtype=np.float64)
+
+    by_pollster: dict[str, list[int]] = defaultdict(list)
+    for idx, p in enumerate(polls):
+        by_pollster[p.pollster].append(idx)
+
+    penalties = np.ones(n, dtype=np.float64)
+    for idxs in by_pollster.values():
+        if len(idxs) <= 1:
+            continue
+        for i in idxs:
+            pi = polls[i]
+            si, ei = pi.fieldwork_start, pi.fieldwork_end
+            li = max(1, (ei - si).days + 1)
+            mi = (pi.media or "").strip().lower()
+            denom = 0.0
+            for j in idxs:
+                if i == j:
+                    denom += 1.0
+                    continue
+                pj = polls[j]
+                sj, ej = pj.fieldwork_start, pj.fieldwork_end
+                ov = (min(ei, ej) - max(si, sj)).days + 1
+                if ov <= 0:
+                    continue
+                lj = max(1, (ej - sj).days + 1)
+                mj = (pj.media or "").strip().lower()
+                is_nested_same_media = mi == mj and (
+                    (si >= sj and ei <= ej) or (sj >= si and ej <= ei) or (ei == ej)
+                )
+                base_len = min(li, lj) if is_nested_same_media else max(li, lj)
+                denom += ov / float(base_len)
+            penalties[i] = 1.0 / max(1.0, denom)
+    return penalties
+
+
+def _overlap_weights_same_pollster(polls: Sequence[PollRecord]) -> list[float]:
+    return [float(x) for x in compute_wave_overlap_penalties(polls)]
 
 
 def _estimate_contemporaneous_consensus_2026(
     polls: Sequence[PollRecord],
     reference_pollsters: set[str],
     parties: Sequence[str],
-) -> tuple[list[date], dict[str, np.ndarray]]:
-    """Build smoothed non-CIS reference consensus trajectory at unique 2026 dates."""
+) -> tuple[list[date], dict[str, np.ndarray], dict[str, dict[str, np.ndarray]]]:
+    """Build global and leave-one-pollster-out smoothed non-CIS reference trajectories."""
     ref_polls = [
         p
         for p in polls
@@ -148,32 +172,29 @@ def _estimate_contemporaneous_consensus_2026(
         ref_polls = [
             p
             for p in polls
-            if not p.is_cis and p.pollster not in _PARTISAN_INTERNAL_POLLSTERS
+            if not p.is_cis and not is_partisan_internal_pollster(p.pollster)
         ]
     if not ref_polls:
-        return [], {}
+        return [], {}, {}
 
-    ov_by_pol: dict[str, dict[int, float]] = {}
-    grouped: dict[str, list[tuple[int, PollRecord]]] = defaultdict(list)
-    for idx, p in enumerate(ref_polls):
-        grouped[p.pollster].append((idx, p))
-    for pol, items in grouped.items():
-        ws = _overlap_weights_same_pollster([x[1] for x in items])
-        ov_by_pol[pol] = {items[k][0]: ws[k] for k in range(len(items))}
+    ov_vals = compute_wave_overlap_penalties(ref_polls)
+    ov_by_idx = [float(ov_vals[i]) for i in range(len(ref_polls))]
 
     unique_dates = sorted({p.midpoint_date for p in polls})
     traj: dict[str, np.ndarray] = {p: np.full(len(unique_dates), np.nan) for p in parties}
+    ref_pollster_names = sorted({p.pollster for p in ref_polls})
+    loo_traj: dict[str, dict[str, np.ndarray]] = {
+        pol: {p: np.full(len(unique_dates), np.nan) for p in parties}
+        for pol in ref_pollster_names
+    }
 
     mid_days = np.array([p.midpoint_date.toordinal() for p in ref_polls], dtype=np.float64)
-    ov_w = np.array(
-        [ov_by_pol[p.pollster][idx] for idx, p in enumerate(ref_polls)], dtype=np.float64
-    )
+    ov_w = np.asarray(ov_by_idx, dtype=np.float64)
     n_w = np.array(
         [math.sqrt(min(p.sample_size or 1000, 4000) / 1000.0) for p in ref_polls],
         dtype=np.float64,
     )
 
-    # Empirical FA vs COMPROMIS_FV share if FA_FV appears in polls
     fa_sum = 0.0
     fv_sum = 0.0
     for p in ref_polls:
@@ -182,26 +203,41 @@ def _estimate_contemporaneous_consensus_2026(
             fv_sum += p.party_shares["COMPROMIS_FV"]
     fa_split = fa_sum / (fa_sum + fv_sum) if (fa_sum + fv_sum) > 0 else 0.83
 
-    for di, d in enumerate(unique_dates):
-        d_ord = float(d.toordinal())
-        dt = np.abs(mid_days - d_ord)
-        base_k = np.exp(-0.5 * (dt / 12.0) ** 2) * ov_w * n_w
-        for party in parties:
-            ys = []
-            ws = []
-            for pi, p in enumerate(ref_polls):
-                if base_k[pi] < 1e-6:
-                    continue
-                if party in p.party_shares:
-                    ys.append(p.party_shares[party] * 100.0)
-                    ws.append(base_k[pi])
-                elif party == "FA" and "FA_FV" in p.party_shares:
-                    ys.append(p.party_shares["FA_FV"] * 100.0 * fa_split)
-                    ws.append(base_k[pi] * 0.7)
-            if ys:
-                w_arr = np.asarray(ws, dtype=np.float64)
-                traj[party][di] = float(np.sum(np.asarray(ys) * w_arr) / np.sum(w_arr))
-    return unique_dates, traj
+    ref_pol_arr = [p.pollster for p in ref_polls]
+    for party in parties:
+        y_vals = np.full(len(ref_polls), np.nan, dtype=np.float64)
+        w_mult = np.ones(len(ref_polls), dtype=np.float64)
+        for pi, p in enumerate(ref_polls):
+            if party in p.party_shares:
+                y_vals[pi] = p.party_shares[party] * 100.0
+            elif party == "FA" and "FA_FV" in p.party_shares:
+                y_vals[pi] = p.party_shares["FA_FV"] * 100.0 * fa_split
+                w_mult[pi] = 0.7
+        obs = ~np.isnan(y_vals)
+        if not np.any(obs):
+            continue
+        for di, d in enumerate(unique_dates):
+            d_ord = float(d.toordinal())
+            dt = np.abs(mid_days - d_ord)
+            base_k = np.exp(-0.5 * (dt / 12.0) ** 2) * ov_w * n_w * w_mult
+            valid = obs & (base_k >= 1e-6)
+            if not np.any(valid):
+                continue
+            tot_num = float(np.sum(base_k[valid] * y_vals[valid]))
+            tot_den = float(np.sum(base_k[valid]))
+            if tot_den > 0.0:
+                traj[party][di] = tot_num / tot_den
+            for pol in ref_pollster_names:
+                loo_mask = valid & np.array([rp != pol for rp in ref_pol_arr], dtype=bool)
+                if np.any(loo_mask):
+                    l_den = float(np.sum(base_k[loo_mask]))
+                    if l_den > 0.0:
+                        loo_traj[pol][party][di] = (
+                            float(np.sum(base_k[loo_mask] * y_vals[loo_mask])) / l_den
+                        )
+                elif tot_den > 0.0:
+                    loo_traj[pol][party][di] = tot_num / tot_den
+    return unique_dates, traj, loo_traj
 
 
 def _nearest_consensus_value(
@@ -234,6 +270,14 @@ _BENCHMARK_NON_POLLSTER_RE: Final[re.Pattern[str]] = re.compile(
 _PARTISAN_INTERNAL_POLLSTERS: Final[frozenset[str]] = frozenset(
     {"PP", "PSOE", "Vox", "VOX", "Sumar", "Podemos", "Cs", "ERC"}
 )
+_PARTISAN_INTERNAL_KEYS: Final[frozenset[str]] = frozenset(
+    k.lower() for k in _PARTISAN_INTERNAL_POLLSTERS
+)
+
+
+def is_partisan_internal_pollster(pollster: str) -> bool:
+    """Case-insensitive check for internal party tracking pollsters."""
+    return pollster.strip().lower() in _PARTISAN_INTERNAL_KEYS
 
 
 def is_benchmark_or_excluded_pollster(pollster: str) -> bool:
@@ -274,12 +318,15 @@ def compute_pollster_ratings(
 
     p26_list = [p for p in p26_list if not is_benchmark_or_excluded_pollster(p.pollster)]
     if as_of is not None:
-        p26_list = [p for p in p26_list if p.fieldwork_end <= as_of]
+        p26_list = [
+            p
+            for p in p26_list
+            if p.fieldwork_end <= as_of and (p.pub_date is None or p.pub_date <= as_of)
+        ]
 
     excluded_set = set(exclude_election_ids or ())
     eval_elections = [eid for eid in HISTORICAL_ELECTION_DATES if eid not in excluded_set]
 
-    # Per-pollster per-election MAE & signed bias
     per_pol_el_mae: dict[str, dict[str, float]] = defaultdict(dict)
     per_pol_el_bias: dict[str, dict[str, dict[str, float]]] = defaultdict(
         lambda: defaultdict(dict)
@@ -307,14 +354,14 @@ def compute_pollster_ratings(
         for pol in set(late_by_pol) | set(ext_by_pol):
             plist = late_by_pol[pol] if late_by_pol[pol] else ext_by_pol[pol]
             plist.sort(key=lambda x: x.fieldwork_end)
-            ov_ws = _overlap_weights_same_pollster(plist)
+            ov_ws = compute_wave_overlap_penalties(plist)
             mae_num = 0.0
             mae_den = 0.0
             bias_num: dict[str, float] = defaultdict(float)
             bias_den: dict[str, float] = defaultdict(float)
             for idx, poll in enumerate(plist):
                 days_before = max(0, (edate - poll.fieldwork_end).days)
-                rec_w = math.exp(-days_before / 8.0) * ov_ws[idx]
+                rec_w = math.exp(-days_before / 8.0) * float(ov_ws[idx])
                 signed_errs, abs_errs = _extract_historical_bloc_pcts(poll, eid, actual_pct)
                 if not abs_errs:
                     continue
@@ -330,7 +377,6 @@ def compute_pollster_ratings(
                     if bias_den[k] > 0.0:
                         per_pol_el_bias[pol][eid][k] = num / bias_den[k]
 
-    # Compute initial shrunk MAE per pollster from historical elections
     shrunk_mae_map: dict[str, float] = {}
     n_elec_map: dict[str, int] = {}
     hist_bias_map: dict[str, dict[str, float]] = {}
@@ -350,16 +396,16 @@ def compute_pollster_ratings(
         tau_h = hyperparams.eb_house_tau
         for key in ("PP", "PSOE", "VOX", "LEFT", "PODEMOS"):
             vals = [per_pol_el_bias[pol][e][key] for e in el_maes if key in per_pol_el_bias[pol][e]]
-            hb[key] = sum(vals) / (len(vals) + tau_h) if vals else 0.0
+            if vals:
+                hb[key] = sum(vals) / (len(vals) + tau_h)
         hist_bias_map[pol] = hb
 
-    # Reference pollsters (multi-election non-partisan, non-CIS houses) for 2026 house consensus
     tracked_2026_parties = ("PP", "PSOE", "VOX", "FA", "PODEMOS")
     ref_pollsters = {
         pol
         for pol, mae in shrunk_mae_map.items()
         if pol != "CIS"
-        and pol not in _PARTISAN_INTERNAL_POLLSTERS
+        and not is_partisan_internal_pollster(pol)
         and n_elec_map.get(pol, 0) >= 2
         and mae <= 2.10
     }
@@ -367,7 +413,7 @@ def compute_pollster_ratings(
         ref_pollsters = {
             pol
             for pol in all_pollsters
-            if pol != "CIS" and pol not in _PARTISAN_INTERNAL_POLLSTERS
+            if pol != "CIS" and not is_partisan_internal_pollster(pol)
         }
 
     has_2026 = bool(p26_list)
@@ -378,18 +424,17 @@ def compute_pollster_ratings(
                 fa_n += p.party_shares["FA"]
                 fv_n += p.party_shares["COMPROMIS_FV"]
         fa_split_2026 = fa_n / (fa_n + fv_n) if (fa_n + fv_n) > 0 else 0.83
-        dates_grid, cons_traj = _estimate_contemporaneous_consensus_2026(
+        dates_grid, cons_traj, loo_traj = _estimate_contemporaneous_consensus_2026(
             p26_list, ref_pollsters, tracked_2026_parties
         )
     else:
         fa_split_2026 = 0.83
-        dates_grid, cons_traj = [], {}
+        dates_grid, cons_traj, loo_traj = [], {}, {}
 
     polls_2026_by_pol: dict[str, list[PollRecord]] = defaultdict(list)
     for p in p26_list:
         polls_2026_by_pol[p.pollster].append(p)
 
-    # First pass: raw 2026 consensus residuals + herding detection
     contemp_resids: dict[str, dict[str, float]] = {}
     herding_ratios: dict[str, float] = {}
     herding_penalties: dict[str, float] = {}
@@ -398,28 +443,30 @@ def compute_pollster_ratings(
     for pol in sorted(all_pollsters):
         plist_26 = sorted(polls_2026_by_pol.get(pol, []), key=lambda x: x.fieldwork_end)
         n_polls_2026_map[pol] = len(plist_26)
+        cons_for_pol = loo_traj.get(pol, cons_traj)
 
         resids_pol: dict[str, float] = {}
         if has_2026 and plist_26 and dates_grid:
             max_26 = max(p.fieldwork_end for p in p26_list)
-            ov_ws = _overlap_weights_same_pollster(plist_26)
+            ov_ws = compute_wave_overlap_penalties(plist_26)
             for party in tracked_2026_parties:
                 num = 0.0
                 den = 0.0
                 for idx, p in enumerate(plist_26):
                     pv = _extract_2026_poll_pct(p, party, fa_split=fa_split_2026)
-                    cv = _nearest_consensus_value(p.midpoint_date, dates_grid, cons_traj.get(party))
+                    cv = _nearest_consensus_value(
+                        p.midpoint_date, dates_grid, cons_for_pol.get(party)
+                    )
                     if pv is None or cv is None:
                         continue
                     age_days = max(0, (max_26 - p.fieldwork_end).days)
-                    rw = math.exp(-age_days / 21.0) * ov_ws[idx]
+                    rw = math.exp(-age_days / 21.0) * float(ov_ws[idx])
                     num += rw * (pv - cv)
                     den += rw
                 if den > 0.0:
                     resids_pol[party] = num / (den + 0.15)
         contemp_resids[pol] = resids_pol
 
-        # Herding test across temporally separated independent waves (>= 4 days between ends)
         indep_waves: list[PollRecord] = []
         for p in plist_26:
             if not indep_waves or (p.fieldwork_end - indep_waves[-1].fieldwork_end).days >= 4:
@@ -434,7 +481,7 @@ def compute_pollster_ratings(
                 for p in indep_waves:
                     pv = _extract_2026_poll_pct(p, party)
                     cv = _nearest_consensus_value(
-                        p.midpoint_date, dates_grid, cons_traj.get(party)
+                        p.midpoint_date, dates_grid, cons_for_pol.get(party)
                     )
                     if pv is None or cv is None:
                         continue
@@ -457,7 +504,6 @@ def compute_pollster_ratings(
             pen = 1.0
         herding_penalties[pol] = pen
 
-    # Combine historical + 2026 house-effect deltas & enforce zero-sum on reference pollsters
     raw_deltas: dict[str, dict[str, float]] = {}
     for pol in sorted(all_pollsters):
         hb = hist_bias_map[pol]
@@ -465,7 +511,10 @@ def compute_pollster_ratings(
         d_map: dict[str, float] = {}
         for party in tracked_2026_parties:
             hist_key = "LEFT" if party == "FA" else party
-            h_val = hb.get(hist_key, hb.get("LEFT", 0.0) if party == "PODEMOS" else 0.0)
+            if party == "PODEMOS":
+                h_val = hb.get("PODEMOS", hb.get("LEFT", 0.0))
+            else:
+                h_val = hb.get(hist_key, 0.0)
             c_val = cr.get(party)
             if c_val is not None:
                 d_map[party] = 0.20 * h_val + 0.80 * c_val if n_elec_map[pol] > 0 else c_val
@@ -489,7 +538,7 @@ def compute_pollster_ratings(
         max_bias_abs = max(abs(deltas["PP"]), abs(deltas["PSOE"]), abs(deltas["VOX"]))
 
         eff_mae = s_mae + max(0.0, (max_bias_abs - 2.0) * 0.45)
-        if pol == "CIS" or pol in _PARTISAN_INTERNAL_POLLSTERS:
+        if pol == "CIS" or is_partisan_internal_pollster(pol):
             grade = "C"
             eff_mae = max(eff_mae, 2.35)
         elif n_el >= 3 and eff_mae <= 1.66 and max_bias_abs < 2.2:
@@ -504,7 +553,7 @@ def compute_pollster_ratings(
         cis_factor = (
             0.55
             if pol == "CIS"
-            else (0.35 if pol in _PARTISAN_INTERNAL_POLLSTERS else 1.0)
+            else (0.35 if is_partisan_internal_pollster(pol) else 1.0)
         )
         g_weight = round(base_g * mae_scale * cis_factor, 4)
 

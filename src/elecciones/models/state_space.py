@@ -69,7 +69,7 @@ def _build_time_grid(
     lookback_days: int = 180,
 ) -> list[date]:
     """Build compact non-uniform grid: dense daily near campaign end + all poll midpoints."""
-    start = max(earliest_poll, as_of - timedelta(days=lookback_days))
+    start = min(earliest_poll, as_of - timedelta(days=lookback_days))
     dates_set: set[date] = {start, as_of, horizon_date}
     dense_start = max(start, as_of - timedelta(days=50))
     cur = start
@@ -103,7 +103,6 @@ def smooth_state_space(
 ) -> Stage1Result:
     """Run Stage 1B Iterated Extended RTS Kalman Smoother in ALR coordinates."""
     t_elec = target_election_date or resolve_target_election_date(election_id)
-    horizon_date = max(as_of, t_elec)
     active_polls = filter_polls_as_of(
         polls, as_of, exclude_cis_headline=exclude_cis_headline
     )
@@ -137,19 +136,24 @@ def smooth_state_space(
     if not ss_polls:
         ss_polls = active_polls[-min(25, len(active_polls)) :]
 
+    earliest_poll = min(p.midpoint_date for p in ss_polls)
+    eval_date = t_elec if t_elec >= earliest_poll else as_of
+    horizon_date = max(as_of, eval_date)
+
     overlap_u = compute_wave_overlap_penalties(ss_polls)
     grid = _build_time_grid(
-        ss_polls[0].midpoint_date,
+        earliest_poll,
         as_of,
         horizon_date,
         [p.midpoint_date for p in ss_polls],
         lookback_days=lookback_days,
     )
+    if eval_date not in grid:
+        grid = sorted({*grid, eval_date})
     grid_ord = [d.toordinal() for d in grid]
     ord_to_t = {o: idx for idx, o in enumerate(grid_ord)}
     n_t = len(grid)
-    as_of_idx = ord_to_t[as_of.toordinal()]
-    horizon_idx = ord_to_t[horizon_date.toordinal()]
+    eval_idx = ord_to_t[eval_date.toordinal()]
 
     # Build sparse measurement specs (C_i, y_i, delta_i, var_diag_i) per poll
     polls_at_t: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = (
@@ -171,7 +175,7 @@ def smooth_state_space(
         if rating is not None:
             qual = max(0.10, rating.grade_weight) * max(0.25, rating.herding_penalty)
         else:
-            qual = 0.45 if poll.is_cis else 1.0
+            qual = 0.45 if poll.is_cis else 0.78
         eff_weight = max(0.02, float(overlap_u[pi]) * qual)
 
         he = house_effects.get(poll.pollster, {})
@@ -210,17 +214,27 @@ def smooth_state_space(
                 if include_fv:
                     row[p_idx["COMPROMIS_FV"]] = 1.0
                 if poll.fieldwork_end < date(2024, 1, 1):
-                    c_rows.append(row)
-                    y_adj = raw_share * 0.80
-                    y_vals.append(y_adj)
-                    d_vals.append(
-                        he.get("FA", 0.0) + (he.get("COMPROMIS_FV", 0.0) if include_fv else 0.0)
+                    # Conserve 100% of pre-2024 Sumar coalition mass when Podemos/Adelante absent
+                    include_pod = "PODEMOS" in p_idx and "PODEMOS" not in poll.party_shares
+                    include_ad = "ADELANTE" in p_idx and "ADELANTE" not in poll.party_shares
+                    if include_pod:
+                        row[p_idx["PODEMOS"]] = 1.0
+                    if include_ad:
+                        row[p_idx["ADELANTE"]] = 1.0
+                    d_sum = he.get("FA", 0.0) + (
+                        he.get("COMPROMIS_FV", 0.0) if include_fv else 0.0
                     )
-                    p_safe = max(0.005, min(0.95, y_adj))
+                    if include_pod:
+                        d_sum += he.get("PODEMOS", 0.0)
+                    if include_ad:
+                        d_sum += he.get("ADELANTE", 0.0)
+                    c_rows.append(row)
+                    y_vals.append(raw_share)
+                    d_vals.append(d_sum)
+                    p_safe = max(0.005, min(0.95, raw_share))
                     srs = (p_safe * (1.0 - p_safe)) / max(100.0, n_eff)
                     var_vals.append((srs + obs_scale_sq * 0.25) / (0.65 * eff_weight))
                 else:
-                    # 2024–Oct 2026 polls report Podemos & Adelante separately -> SUMAR = FA + FV
                     c_rows.append(row)
                     y_vals.append(raw_share)
                     d_vals.append(
@@ -243,16 +257,46 @@ def smooth_state_space(
                 )
             )
 
-    # Initial ALR trajectory seeded from kernel_seed mean_shares
+    # Fixed initial ALR prior (mu_0) from earliest-window kernel seed kept invariant across IEKS
     otros_0 = max(1e-4, kernel_seed.mean_shares.get("OTROS", 0.02))
     x_init = np.array(
         [math.log(max(1e-4, kernel_seed.mean_shares[p]) / otros_0) for p in parties],
         dtype=np.float64,
     )
+    earliest_sub = ss_polls[: min(8, len(ss_polls))]
+    if earliest_sub:
+        early_sum = np.zeros(k, dtype=np.float64)
+        early_cnt = np.zeros(k, dtype=np.float64)
+        for ep in earliest_sub:
+            for col, p_name in enumerate(parties):
+                if p_name in ep.party_shares:
+                    early_sum[col] += ep.party_shares[p_name]
+                    early_cnt[col] += 1.0
+        early_tracked_sum = float(
+            np.sum(np.where(early_cnt > 0.0, early_sum / np.maximum(1.0, early_cnt), 0.0))
+        )
+        early_otros = max(1e-4, scale - early_tracked_sum)
+        mu0_vals = np.array(
+            [
+                math.log(
+                    max(
+                        1e-4,
+                        (early_sum[c] / early_cnt[c])
+                        if early_cnt[c] > 0.0
+                        else kernel_seed.mean_shares[parties[c]],
+                    )
+                    / early_otros
+                )
+                for c in range(k)
+            ],
+            dtype=np.float64,
+        )
+        x_prior_0 = 0.5 * x_init + 0.5 * mu0_vals
+    else:
+        x_prior_0 = x_init.copy()
     x_nom = np.tile(x_init, (n_t, 1))
 
     rw_var_day = hyperparams.state_space_rw_var_per_day
-    # Diffuse initial covariance around kernel mean at start_date
     p0 = np.eye(k, dtype=np.float64) * 0.25
     eye_k = np.eye(k, dtype=np.float64)
 
@@ -262,12 +306,10 @@ def smooth_state_space(
     p_pred = np.zeros((n_t, k, k), dtype=np.float64)
 
     for _it in range(n_iter):
-        x_cur = x_nom[0].copy()
-        p_cur = p0.copy()
         for t in range(n_t):
             if t == 0:
-                xp = x_cur
-                pp = p_cur
+                xp = x_prior_0
+                pp = p0
             else:
                 dt = max(1.0, float(grid_ord[t] - grid_ord[t - 1]))
                 xp = x_filt[t - 1]
@@ -276,10 +318,9 @@ def smooth_state_space(
             x_pred[t] = xp
             p_pred[t] = 0.5 * (pp + pp.T)
 
-            # Gauss-Newton / Information update at step t using linearization x_nom[t]
             x_lin = x_nom[t]
             s_full_lin = _alr_to_cand_probs(x_lin, scale)
-            j_top = _alr_jacobian_full(s_full_lin)[:-1, :]  # (K, K)
+            j_top = _alr_jacobian_full(s_full_lin)[:-1, :]
             pi_top_lin = s_full_lin[:-1]
 
             obs_list = polls_at_t.get(t)
@@ -288,14 +329,12 @@ def smooth_state_space(
                 p_filt[t] = p_pred[t]
                 continue
 
-            # Information form update: P_filt^-1 = P_pred^-1 + sum H^T R^-1 H
             pp_inv = np.linalg.inv(p_pred[t] + 1e-10 * eye_k)
             info_mat = pp_inv.copy()
             info_rhs = pp_inv @ xp
             for c_mat, y_obs, d_off, var_vec in obs_list:
                 h_mat = c_mat @ j_top
                 r_inv = 1.0 / np.maximum(1e-9, var_vec)
-                # y_adj = C*pi(x_lin) + delta_obs + H*(x - x_lin)
                 pred_y = c_mat @ pi_top_lin + d_off
                 y_eff = y_obs - pred_y + h_mat @ x_lin
                 hw = h_mat.T * r_inv[None, :]
@@ -321,19 +360,15 @@ def smooth_state_space(
             p_smooth[t] = 0.5 * (ps + ps.T)
 
         if _it < n_iter - 1:
-            # Damped step for guaranteed monotonic softmax convergence across outer iterations
             x_nom = 0.25 * x_nom + 0.75 * x_smooth
 
-    # Evaluate final state at horizon_date (incorporating blackout drift beyond as_of)
-    x_eval = x_smooth[horizon_idx]
-    p_eval_alr = p_smooth[horizon_idx]
-    # Add post-as_of horizon drift if target_election_date > grid[-1]
-    extra_days = max(0, (t_elec - grid[horizon_idx]).days)
+    # Evaluate at eval_date = min(t_elec, max(as_of, start)), preventing post-election diffusion
+    x_eval = x_smooth[eval_idx]
+    p_eval_alr = p_smooth[eval_idx]
+    extra_days = max(0, (eval_date - grid[eval_idx]).days)
     if extra_days > 0:
         p_eval_alr = p_eval_alr + float(extra_days) * rw_var_day * eye_k
 
-    # Guard against tiny non-poll drift when horizon == as_of vs > as_of:
-    _ = as_of_idx
     s_final = _alr_to_cand_probs(x_eval, scale)
     j_full = _alr_jacobian_full(s_final)
     cov_shares = j_full @ p_eval_alr @ j_full.T
@@ -350,7 +385,6 @@ def smooth_state_space(
     trend_start = as_of - timedelta(days=100)
     ribbon_parties = list(parties[: min(8, len(parties))])
     t_indices = [i for i, d in enumerate(grid) if trend_start <= d <= as_of]
-    # Subsample smoothly to <= 36 points matching kernel cadence
     if len(t_indices) > 36:
         step = max(1, len(t_indices) // 35)
         kept = t_indices[::step]
@@ -382,7 +416,7 @@ def smooth_state_space(
     decay_rate = math.log(2.0) / max(1.0, half_life)
     ss_w = np.array(
         [
-            math.exp(-decay_rate * min(240.0, max(0.0, float((as_of - p.midpoint_date).days))))
+            math.exp(-decay_rate * max(0.0, float((as_of - p.midpoint_date).days)))
             * _non_recency_poll_weight(p, float(overlap_u[pi]), ratings_map, hyperparams)
             for pi, p in enumerate(ss_polls)
         ],

@@ -1974,6 +1974,7 @@ class PartyNationalSeats:
     seguros: int
     probables: int
     en_juego: int
+    remotos: int = 0
 
     def __post_init__(self) -> None:
         if _require_float(self.mean, "mean") < 0.0:
@@ -1987,6 +1988,7 @@ class PartyNationalSeats:
             "seguros",
             "probables",
             "en_juego",
+            "remotos",
         ):
             if _require_int(getattr(self, attr), attr) < 0:
                 raise SchemaValidationError(f"{attr} must be >= 0")
@@ -2006,6 +2008,7 @@ class PartyNationalSeats:
             seguros=_require_int(d.get("seguros"), "seguros"),
             probables=_require_int(d.get("probables"), "probables"),
             en_juego=_require_int(d.get("en_juego"), "en_juego"),
+            remotos=_require_int(d.get("remotos", 0), "remotos"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2019,6 +2022,7 @@ class PartyNationalSeats:
             "seguros": self.seguros,
             "probables": self.probables,
             "en_juego": self.en_juego,
+            "remotos": self.remotos,
         }
 
 
@@ -2421,6 +2425,7 @@ class InvestitureSummary:
     deadlock_prob: float
     majority_histogram: dict[str, Any] | None = None
     scenario_simulations: dict[str, Any] | None = None
+    pact_presets: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         dp = _require_float(self.deadlock_prob, "deadlock_prob")
@@ -2442,6 +2447,8 @@ class InvestitureSummary:
                 raise SchemaValidationError("scenario_simulations.n_sims must be >= 1")
             _require_sequence_not_str(ss.get("scenarios"), "scenario_simulations.scenarios")
             _require_sequence_not_str(ss.get("bins"), "scenario_simulations.bins")
+        if self.pact_presets is not None:
+            _require_mapping(self.pact_presets, "pact_presets")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> InvestitureSummary:
@@ -2460,6 +2467,8 @@ class InvestitureSummary:
             if raw_ss is not None
             else None
         )
+        raw_pp = d.get("pact_presets")
+        pp = dict(_require_mapping(raw_pp, "pact_presets")) if raw_pp is not None else None
         return cls(
             first_ballot={str(k): PactProbability.from_dict(v) for k, v in fb.items()},
             second_ballot={
@@ -2468,6 +2477,7 @@ class InvestitureSummary:
             deadlock_prob=_require_float(d.get("deadlock_prob"), "deadlock_prob"),
             majority_histogram=mh,
             scenario_simulations=ss,
+            pact_presets=pp,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2480,6 +2490,8 @@ class InvestitureSummary:
             out["majority_histogram"] = dict(self.majority_histogram)
         if self.scenario_simulations is not None:
             out["scenario_simulations"] = dict(self.scenario_simulations)
+        if self.pact_presets is not None:
+            out["pact_presets"] = dict(self.pact_presets)
         return out
 
 

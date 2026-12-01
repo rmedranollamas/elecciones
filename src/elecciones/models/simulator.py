@@ -21,17 +21,23 @@ from elecciones.config import (
     get_polls_dir,
     is_in_blackout_window,
 )
+from elecciones.ingest.cis import load_cis_3584_provincial, load_coalition_transfers
 from elecciones.ingest.cross_check import apply_manual_poll_overlay, load_manual_overlays
-from elecciones.ingest.wikipedia import load_national_polls
+from elecciones.ingest.elections import load_congress_results
+from elecciones.ingest.wikipedia import load_regional_polls
 from elecciones.models.covariance import (
     HierarchicalCovarianceConfig,
     load_calibrated_config,
     run_hierarchical_monte_carlo,
 )
 from elecciones.models.dhondt import allocate_dhondt_loreg
-from elecciones.models.ensemble import run_stage1
+from elecciones.models.ensemble import combine_stage1_results, run_stage1
 from elecciones.models.investiture import compute_investiture_summary
-from elecciones.models.kernel_aggregator import summarize_latest_poll
+from elecciones.models.kernel_aggregator import (
+    Stage1Result,
+    load_effective_national_2026_polls,
+    summarize_latest_poll,
+)
 from elecciones.models.pollster_ratings import compute_pollster_ratings
 from elecciones.models.provincial import project_2026_provinces
 from elecciones.schemas import (
@@ -52,10 +58,11 @@ from elecciones.schemas import (
 )
 
 
-def _resolve_as_of_date(as_of: date | None) -> date:
+def _resolve_as_of_date(as_of: date | None, now: datetime | None = None) -> date:
     if as_of is not None:
         return as_of
-    today_madrid = datetime.now(MADRID_TZ).date()
+    ref_now = now if now is not None else datetime.now(MADRID_TZ)
+    today_madrid = ref_now.date()
     return min(today_madrid, BLACKOUT_CUTOFF_DATE_2026)
 
 
@@ -102,9 +109,12 @@ def run_forecast_simulation(
     metadata_dir: Path | None = None,
     cov_config_override: HierarchicalCovarianceConfig | None = None,
     write_output: bool = True,
+    now: datetime | None = None,
+    sorteo_rng: np.random.Generator | None = None,
 ) -> ForecastBundle:
     """Execute full Stages 1–4 pipeline across 52 constituencies and save ``forecast_29n.json``."""
-    eff_as_of = _resolve_as_of_date(as_of)
+    ref_now = now if now is not None else datetime.now(MADRID_TZ)
+    eff_as_of = _resolve_as_of_date(as_of, ref_now)
     polls_root = polls_dir or get_polls_dir()
     elec_root = elections_dir or get_elections_dir()
     meta_root = metadata_dir or get_metadata_dir()
@@ -119,11 +129,12 @@ def run_forecast_simulation(
     parties_cat = load_parties_catalog(meta_root / "parties_2026.json")
     consts_map = consts_cat.by_cpro()
 
-    base_polls_26 = load_national_polls(polls_root / "national_2026.csv")
-    overlays = load_manual_overlays(manual_polls_path or (polls_root / "manual_polls_2026.csv"))
-    polls_26 = (
-        apply_manual_poll_overlay(base_polls_26, overlays) if overlays else list(base_polls_26)
-    )
+    if manual_polls_path is not None:
+        base_polls_26 = load_effective_national_2026_polls(polls_root, include_manual=False)
+        overlays = load_manual_overlays(manual_polls_path)
+        polls_26 = apply_manual_poll_overlay(base_polls_26, overlays) if overlays else base_polls_26
+    else:
+        polls_26 = load_effective_national_2026_polls(polls_root, include_manual=True)
 
     ratings = compute_pollster_ratings(
         polls_2026=polls_26,
@@ -133,7 +144,7 @@ def run_forecast_simulation(
         as_of=eff_as_of,
     )
 
-    # Stage 1: National Latent Support
+    # Stage 1: National Latent Support (computes CIS sensitivity and comparison)
     s1 = run_stage1(
         polls_26,
         eff_as_of,
@@ -146,6 +157,14 @@ def run_forecast_simulation(
         compute_cis_sensitivity=True,
     )
 
+    # Preload shared Stage 2 datasets once for headline and 6 (engine x cis) counterfactuals
+    c23_list = load_congress_results("2023-07", elections_dir=elec_root)
+    transfers = load_coalition_transfers(meta_root / "coalition_transfers.json")
+    cis_csv = polls_root / "cis_3584_provincial.csv"
+    cis_prov_raw = load_cis_3584_provincial(cis_csv) if cis_csv.is_file() else {}
+    reg_csv = polls_root / "regional_2026.csv"
+    reg_polls_26 = load_regional_polls(reg_csv) if reg_csv.is_file() else []
+
     # Stage 2: Masked 52-Province Projection & Regional Poll Shrinkage
     s2 = project_2026_provinces(
         s1.mean_shares,
@@ -153,12 +172,91 @@ def run_forecast_simulation(
         blank_nat=s1.blank_share,
         constituencies=consts_cat,
         parties=parties_cat,
+        c23_results=c23_list,
+        cis_prov=cis_prov_raw,
+        regional_polls=reg_polls_26,
         ratings=ratings,
+        transfers=transfers,
         hyperparams=hyperparams,
         elections_dir=elec_root,
         polls_dir=polls_root,
         metadata_dir=meta_root,
+        exclude_cis_headline=exclude_cis_headline,
     )
+
+    # Precompute all 6 (engine x cis) Stage 1 targets & Stage 2 sparse matrices (~18 KB JSON)
+    counterfactual_stage2: dict[str, dict[str, dict[str, dict[str, float]]]] = {}
+    stage1_by_mode: dict[str, dict[str, dict[str, float]]] = {}
+    for cis_key, cis_ex in (("with_cis", False), ("without_cis", True)):
+        k_m = run_stage1(
+            polls_26,
+            eff_as_of,
+            engine="kernel",
+            election_id="2026-11",
+            target_election_date=ELECTION_DATE_2026,
+            ratings=ratings,
+            hyperparams=hyperparams,
+            exclude_cis_headline=cis_ex,
+            compute_cis_sensitivity=False,
+        )
+        ss_m = run_stage1(
+            polls_26,
+            eff_as_of,
+            engine="state_space",
+            election_id="2026-11",
+            target_election_date=ELECTION_DATE_2026,
+            ratings=ratings,
+            hyperparams=hyperparams,
+            exclude_cis_headline=cis_ex,
+            compute_cis_sensitivity=False,
+        )
+        en_m = combine_stage1_results(
+            k_m,
+            ss_m,
+            w_kernel=hyperparams.ensemble_weight_kernel,
+            w_state_space=hyperparams.ensemble_weight_state_space,
+        )
+        s1_modes: dict[str, Stage1Result] = {
+            "ensemble": en_m,
+            "kernel": k_m,
+            "state_space": ss_m,
+        }
+        stage1_by_mode[cis_key] = {
+            eng_k: {p: round(float(v), 5) for p, v in res_m.mean_shares.items()}
+            for eng_k, res_m in s1_modes.items()
+        }
+        counterfactual_stage2[cis_key] = {}
+        for eng_k, res_m in s1_modes.items():
+            if cis_ex == exclude_cis_headline and eng_k == engine:
+                proj_m = s2
+            else:
+                proj_m = project_2026_provinces(
+                    res_m.mean_shares,
+                    eff_as_of,
+                    blank_nat=res_m.blank_share,
+                    constituencies=consts_cat,
+                    parties=parties_cat,
+                    c23_results=c23_list,
+                    cis_prov=cis_prov_raw,
+                    regional_polls=reg_polls_26,
+                    ratings=ratings,
+                    transfers=transfers,
+                    hyperparams=hyperparams,
+                    elections_dir=elec_root,
+                    polls_dir=polls_root,
+                    metadata_dir=meta_root,
+                    exclude_cis_headline=cis_ex,
+                )
+            sparse_cpro: dict[str, dict[str, float]] = {}
+            for ci, cpro_c in enumerate(proj_m.cpros):
+                row_sparse = {
+                    proj_m.party_ids[j]: round(float(proj_m.final_matrix[ci, j]), 5)
+                    for j in range(len(proj_m.party_ids))
+                    if proj_m.active_mask[ci, j] and proj_m.final_matrix[ci, j] > 1e-6
+                }
+                row_sparse["_blank"] = round(float(proj_m.final_blank[ci]), 5)
+                sparse_cpro[cpro_c] = row_sparse
+            counterfactual_stage2[cis_key][eng_k] = sparse_cpro
 
     # Stage 3: Hierarchical Student-t Monte Carlo & Vectorized LOREG D'Hondt
     sim = run_hierarchical_monte_carlo(
@@ -169,6 +267,7 @@ def run_forecast_simulation(
         seed=seed,
         parties_catalog=parties_cat,
         hyperparams=hyperparams,
+        sorteo_rng=sorteo_rng,
     )
 
     # Stage 4: Art. 99 CE 1st-ballot & 2nd-ballot Investiture Probabilities + Majority Histogram
@@ -182,7 +281,8 @@ def run_forecast_simulation(
     party_ids = sim.party_ids
     n_p = len(party_ids)
     nat_tier_counts: dict[str, dict[str, int]] = {
-        pid: {"seguros": 0, "probables": 0, "en_juego": 0} for pid in party_ids
+        pid: {"seguros": 0, "probables": 0, "en_juego": 0, "remotos": 0}
+        for pid in party_ids
     }
     tier_totals = {"seguros": 0, "probables": 0, "en_juego": 0, "remotos": 0}
     const_forecasts: list[ConstituencyForecast] = []
@@ -207,11 +307,14 @@ def run_forecast_simulation(
             p_seg = 0
             p_prob = 0
             p_ej = 0
-            for k_idx, raw_p in enumerate(probs_k, start=1):
-                p_clean = min(1.0, max(0.0, round(float(raw_p), 6)))
-                tier = classify_seat_tier(p_clean)
+            for k_idx, raw_p_arr in enumerate(probs_k, start=1):
+                raw_p = min(1.0, max(0.0, float(raw_p_arr)))
+                tier = classify_seat_tier(raw_p)
                 if tier is None:
                     continue
+                p_clean = min(1.0, max(0.0, round(raw_p, 6)))
+                if classify_seat_tier(p_clean) != tier:
+                    p_clean = min(1.0, max(0.0, round(raw_p, 8)))
                 seat_slots.append(SeatSlot(party=pid, rank=k_idx, prob=p_clean, tier=tier))
                 if tier == "seguro":
                     p_seg += 1
@@ -227,6 +330,7 @@ def run_forecast_simulation(
                     nat_tier_counts[pid]["en_juego"] += 1
                     tier_totals["en_juego"] += 1
                 elif tier == "remoto":
+                    nat_tier_counts[pid]["remotos"] += 1
                     tier_totals["remotos"] += 1
 
             s_mean, s_med, s_p5, s_p10, s_p90, s_p95 = _ordered_quantiles_int(col_seats)
@@ -360,6 +464,7 @@ def run_forecast_simulation(
             seguros=int(t_counts["seguros"]),
             probables=int(t_counts["probables"]),
             en_juego=int(t_counts["en_juego"]),
+            remotos=int(t_counts["remotos"]),
         ).to_dict()
 
     party_meta = {
@@ -389,6 +494,8 @@ def run_forecast_simulation(
         "seats": seats_block,
         "stage1_comparison": dict(s1.stage1_comparison),
         "cis_sensitivity": dict(s1.cis_sensitivity),
+        "stage1_by_mode": stage1_by_mode,
+        "counterfactual_stage2": counterfactual_stage2,
         "party_meta": party_meta,
         "constituency_meta": constituency_meta,
         "covariance_config": cov_cfg.to_dict(),
@@ -420,14 +527,14 @@ def run_forecast_simulation(
     )
 
     metadata = ForecastMetadata(
-        generated_at=datetime.now(MADRID_TZ).isoformat(timespec="seconds"),
+        generated_at=ref_now.isoformat(timespec="seconds"),
         as_of_date=eff_as_of.isoformat(),
         election_date=ELECTION_DATE_2026.isoformat(),
         n_sims=int(n_sims),
         seed=int(seed),
         engine=engine,
         exclude_cis_headline=bool(exclude_cis_headline),
-        blackout_active=bool(is_in_blackout_window()),
+        blackout_active=bool(is_in_blackout_window(ref_now.isoformat())),
         simulation_runtime_ms=round(float(sim.runtime_ms), 2),
         latest_poll=latest_poll_info,
         n_polls_2026=n_polls_2026,

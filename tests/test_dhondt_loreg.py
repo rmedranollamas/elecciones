@@ -320,14 +320,39 @@ def test_tie_broken_by_total_votes_loreg_art_163_1_d() -> None:
 
 
 def test_exact_equal_votes_tie_uses_canonical_order_alternation() -> None:
-    # Identical vote totals alternate in canonical_order
+    # LOREG Art. 163.1.d: Tie #1 -> B (canonical first); Seat #2 -> A; Tie #2 -> A alternately
     res = allocate_dhondt_loreg(
         {"A": 50_000, "B": 50_000},
         seats=3,
         canonical_order=["B", "A"],
     )
-    assert res.seats == {"B": 2, "A": 1}
+    assert res.seats == {"B": 1, "A": 2}
     assert res.ties_broken == 2
+
+    res3 = allocate_dhondt_loreg(
+        {"A": 50_000, "B": 50_000, "C": 50_000},
+        seats=4,
+        canonical_order=["B", "A", "C"],
+    )
+    assert res3.seats == {"B": 1, "A": 1, "C": 2}
+    assert res3.ties_broken == 3
+
+    zero_city = allocate_batch_vectorized(
+        np.zeros((2, 1, 3), dtype=np.float64),
+        [1],
+        is_autonomous_city=[True],
+        blank_votes_or_shares=0.0,
+    )
+    assert zero_city.tolist() == [[[0, 0, 0]], [[0, 0, 0]]]
+
+    gap_res = allocate_dhondt_loreg(
+        {"PP": 10_000, "PSOE": 10_000},
+        seats=2,
+        threshold=0.05,
+        canonical_order=["PP", "PSOE"],
+    )
+    assert gap_res.last_seat_battle is not None
+    assert gap_res.last_seat_battle.runners_up[0].vote_gap_abs >= 1
 
 
 def test_non_cutoff_ties_above_seat_limit_do_not_increment_ties_broken() -> None:
@@ -440,7 +465,7 @@ def test_d1_extreme_float_overflow_and_underflow_safe() -> None:
         vec_hi = allocate_batch_vectorized(np.array([[[1e308, 1e308]]], dtype=np.float64), [3])[
             0, 0
         ].tolist()
-        assert [det_hi.seats["A"], det_hi.seats["B"]] == vec_hi == [2, 1]
+        assert [det_hi.seats["A"], det_hi.seats["B"]] == vec_hi == [1, 2]
 
         det_asym = allocate_dhondt_loreg({"A": 0.5e308, "B": 1e308}, seats=3)
         vec_asym = allocate_batch_vectorized(

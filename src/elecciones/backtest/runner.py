@@ -57,19 +57,12 @@ from elecciones.schemas import (
 class _CaseCache:
     election_id: str
     horizon_days: int
+    as_of: Any
     actual_by_cpro: dict[str, ConstituencyElectionResult]
     kernel_s1: Stage1Result
     ss_s1: Stage1Result
     kernel_s2: Stage2Projection
     ss_s2: Stage2Projection
-
-
-@dataclass(frozen=True, slots=True)
-class _EvalStats:
-    metrics: ModelBacktestMetrics
-    tier_counts: dict[str, list[int]]
-    nat_vote_abs_errs: list[float]
-    nat_seat_abs_errs: list[float]
 
 
 def _score_simulated_projection(
@@ -127,7 +120,7 @@ def _score_simulated_projection(
             act_share_mat[i, j] = v_ij / val_i
             act_votes_tot[j] += v_ij
 
-    # 1) National vote share MAE (pp) & continuous 80%/95% vote coverage over tracked parties
+    # 1) Uncensored National vote share MAE (pp) & continuous 80%/95% vote coverage
     vote_errs: list[float] = []
     cov80_nat_votes: list[int] = []
     cov95_nat_votes: list[int] = []
@@ -137,15 +130,15 @@ def _score_simulated_projection(
         j = party_ids.index(pid)
         act_share = act_votes_tot[j] / max(1.0, tot_valid)
         act_pct = act_share * 100.0
-        if act_pct < 0.8:
-            continue
         pred_pct = float(stage1_res.mean_shares.get(pid, 0.0)) * 100.0
+        if max(act_pct, pred_pct) < 0.8:
+            continue
         vote_errs.append(abs(pred_pct - act_pct))
         nq = np.percentile(sim.national_shares[:, j], [2.5, 10.0, 90.0, 97.5])
         cov80_nat_votes.append(1 if float(nq[1]) <= act_share <= float(nq[2]) else 0)
         cov95_nat_votes.append(1 if float(nq[0]) <= act_share <= float(nq[3]) else 0)
 
-    # 2) Provincial vote MAE/coverage, seat MAE/coverage, and slot Brier/LogScore/Tier calibration
+    # 2) Provincial vote MAE/coverage, seat MAE/coverage, and uncensored full-slot Brier/LogLoss
     briers: list[float] = []
     log_losses: list[float] = []
     prov_vote_errs: list[float] = []
@@ -170,17 +163,19 @@ def _score_simulated_projection(
             if not proj.active_mask[i, j]:
                 continue
             pid = party_ids[j]
-            if pid != "OTROS":
-                act_sv = float(act_share_mat[i, j])
-                pred_sv = float(sim.prov_share_mean[i, j])
-                if act_sv >= 0.008 or pred_sv >= 0.008:
-                    prov_vote_errs.append(abs(pred_sv - act_sv) * 100.0)
-                    p10_v = float(sim.prov_share_p10[i, j])
-                    p90_v = float(sim.prov_share_p90[i, j])
-                    p25_v = float(sim.prov_share_p2_5[i, j])
-                    p97_v = float(sim.prov_share_p97_5[i, j])
-                    cov80_prov_votes.append(1 if p10_v <= act_sv <= p90_v else 0)
-                    cov95_prov_votes.append(1 if p25_v <= act_sv <= p97_v else 0)
+            if pid == "OTROS":
+                continue
+
+            act_sv = float(act_share_mat[i, j])
+            pred_sv = float(sim.prov_share_mean[i, j])
+            if max(act_sv, pred_sv) >= 0.008:
+                prov_vote_errs.append(abs(pred_sv - act_sv) * 100.0)
+                p10_v = float(sim.prov_share_p10[i, j])
+                p90_v = float(sim.prov_share_p90[i, j])
+                p25_v = float(sim.prov_share_p2_5[i, j])
+                p97_v = float(sim.prov_share_p97_5[i, j])
+                cov80_prov_votes.append(1 if p10_v <= act_sv <= p90_v else 0)
+                cov95_prov_votes.append(1 if p25_v <= act_sv <= p97_v else 0)
 
             act_s = int(act_seats_mat[i, j])
             pred_m = float(prov_means[i, j])
@@ -189,18 +184,15 @@ def _score_simulated_projection(
             hi80 = int(prov_q[2, i, j])
             hi95 = int(prov_q[3, i, j])
 
-            # Only score competitive/relevant provincial slots so zero lists don't skew MAE/cov
             if act_s > 0 or hi95 > 0 or pred_m >= 0.08:
                 prov_seat_errs.append(abs(pred_m - float(act_s)))
                 cov80_prov.append(1 if lo80 <= act_s <= hi80 else 0)
                 cov95_prov.append(1 if lo95 <= act_s <= hi95 else 0)
 
-            # Seat-slot exceedance scoring (for slots with >= 1% chance or actually won)
+            # Uncensored strictly proper full-slot Brier & LogLoss over all k in 1..m_c
             col_draws = sim.prov_seats[:, i, j]
             for k in range(1, m_c + 1):
                 p_exc = float(np.mean(col_draws >= k))
-                if p_exc < 0.01 and act_s < k:
-                    continue
                 y = 1.0 if act_s >= k else 0.0
                 briers.append((p_exc - y) ** 2)
                 p_clip = max(1e-4, min(1.0 - 1e-4, p_exc))
@@ -287,79 +279,55 @@ def _aggregate_metrics(
     )
 
 
-def _evaluate_suite(
-    cases: Sequence[_CaseCache],
+def _prepare_model_pair(
+    c: _CaseCache,
     model_name: str,
-    cov_cfg: HierarchicalCovarianceConfig,
     hyperparams: ModelHyperparameters,
     *,
-    n_sims: int,
-    seed: int,
+    consts: Any,
+    elec_root: Path,
+    meta_root: Path,
+    ensemble_s2_cache: dict[tuple[str, int, float], Stage2Projection] | None = None,
+) -> tuple[Stage1Result, Stage2Projection]:
+    if model_name == "kernel":
+        return c.kernel_s1, c.kernel_s2
+    if model_name == "state_space":
+        return c.ss_s1, c.ss_s2
+    s1 = combine_stage1_results(
+        c.kernel_s1,
+        c.ss_s1,
+        w_kernel=hyperparams.ensemble_weight_kernel,
+        w_state_space=hyperparams.ensemble_weight_state_space,
+    )
+    cache_key = (c.election_id, c.horizon_days, float(hyperparams.ensemble_weight_kernel))
+    if ensemble_s2_cache is not None and cache_key in ensemble_s2_cache:
+        s2 = ensemble_s2_cache[cache_key]
+    else:
+        s2 = project_historical_provinces(
+            c.election_id,
+            s1.mean_shares,
+            c.as_of,
+            constituencies=consts,
+            hyperparams=hyperparams,
+            elections_dir=elec_root,
+            metadata_dir=meta_root,
+        )
+        if ensemble_s2_cache is not None:
+            ensemble_s2_cache[cache_key] = s2
+    return s1, s2
+
+
+def _finalize_suite_aggregates(
+    all_lists: tuple[list[Any], ...],
+    by_h: Mapping[int, tuple[list[Any], ...]],
+    by_e: Mapping[str, tuple[list[Any], ...]],
+    tier_tot: Mapping[str, Sequence[int]],
 ) -> tuple[
     ModelBacktestMetrics,
     dict[str, ModelBacktestMetrics],
     dict[str, TierCalibrationBucket],
     dict[str, dict[str, float]],
 ]:
-    """Evaluate a complete model across all ``(election, horizon)`` cached cases."""
-    n_metric_lists = 14
-    all_lists: tuple[list[Any], ...] = tuple([] for _ in range(n_metric_lists))
-    by_h: dict[int, tuple[list[Any], ...]] = {}
-    by_e: dict[str, tuple[list[Any], ...]] = {}
-    tier_tot: dict[str, list[int]] = {
-        "seguro": [0, 0],
-        "probable": [0, 0],
-        "en_juego": [0, 0],
-        "remoto": [0, 0],
-    }
-
-    for idx, c in enumerate(cases):
-        if model_name == "kernel":
-            s1, s2 = c.kernel_s1, c.kernel_s2
-        elif model_name == "state_space":
-            s1, s2 = c.ss_s1, c.ss_s2
-        else:
-            s1 = combine_stage1_results(
-                c.kernel_s1,
-                c.ss_s1,
-                w_kernel=hyperparams.ensemble_weight_kernel,
-                w_state_space=hyperparams.ensemble_weight_state_space,
-            )
-            # Linear convex combination on simplex preserves exact mask & sum
-            mixed_mat = (
-                hyperparams.ensemble_weight_kernel * c.kernel_s2.final_matrix
-                + hyperparams.ensemble_weight_state_space * c.ss_s2.final_matrix
-            )
-            mixed_pre = (
-                hyperparams.ensemble_weight_kernel * c.kernel_s2.pre_shrinkage_matrix
-                + hyperparams.ensemble_weight_state_space * c.ss_s2.pre_shrinkage_matrix
-            )
-            s2 = replace(
-                c.kernel_s2,
-                stage1_targets=s1.mean_shares,
-                pre_shrinkage_matrix=mixed_pre,
-                final_matrix=mixed_mat,
-            )
-
-        res = _score_simulated_projection(
-            s2,
-            s1,
-            c.actual_by_cpro,
-            cov_cfg,
-            n_sims=n_sims,
-            seed=seed + idx * 131 + (17 if model_name == "ensemble" else 0),
-            hyperparams=hyperparams,
-        )
-        h_lists = by_h.setdefault(c.horizon_days, tuple([] for _ in range(n_metric_lists)))
-        e_lists = by_e.setdefault(c.election_id, tuple([] for _ in range(n_metric_lists)))
-        for k in range(n_metric_lists):
-            all_lists[k].extend(res[k])
-            h_lists[k].extend(res[k])
-            e_lists[k].extend(res[k])
-        for tier_k, pair in res[14].items():
-            tier_tot[tier_k][0] += pair[0]
-            tier_tot[tier_k][1] += pair[1]
-
     overall = _aggregate_metrics(*all_lists)
     per_h = {f"T-{h}d": _aggregate_metrics(*lst) for h, lst in sorted(by_h.items(), reverse=True)}
     per_el: dict[str, dict[str, float]] = {}
@@ -381,13 +349,13 @@ def _evaluate_suite(
             "coverage_80_national_votes": m.coverage_80_national_votes,
             "coverage_95_national_votes": m.coverage_95_national_votes,
         }
-
     tier_buckets: dict[str, TierCalibrationBucket] = {}
-    for t_name, (tot, hits) in tier_tot.items():
+    for t_name, pair in tier_tot.items():
+        tot, hits = int(pair[0]), int(pair[1])
         hr = float(hits) / float(tot) if tot > 0 else 0.0
         tier_buckets[t_name] = TierCalibrationBucket(
-            total=int(tot),
-            hits=int(hits),
+            total=tot,
+            hits=hits,
             hit_rate=round(hr, 4),
         )
     return overall, per_h, tier_buckets, per_el
@@ -397,10 +365,14 @@ def _calibrate_ensemble_and_scales(
     cases: Sequence[_CaseCache],
     hyperparams: ModelHyperparameters,
     *,
+    consts: Any,
+    elec_root: Path,
+    meta_root: Path,
+    cal_sims: int,
     seed: int,
+    ensemble_s2_cache: dict[tuple[str, int, float], Stage2Projection] | None = None,
 ) -> tuple[ModelHyperparameters, HierarchicalCovarianceConfig, dict[str, float]]:
-    """Empirically calibrate ensemble weights and Student-t hierarchical scales via LOOCV."""
-    # Step 1: Select optimal Stage 1 ensemble blend weight from vote MSE on T-6d/T-1d
+    """Empirically calibrate ensemble weights and Student-t scales on training folds."""
     mid_late = [c for c in cases if c.horizon_days in {6, 1}] or list(cases)
 
     def _vote_mse(w_k: float) -> float:
@@ -415,11 +387,11 @@ def _calibrate_ensemble_and_scales(
                 act_s = sum(float(r.party_votes.get(p, 0)) for r in act_map.values()) / max(
                     1.0, tot_val
                 )
-                if act_s < 0.01:
-                    continue
                 pred_s = w_k * c.kernel_s1.mean_shares.get(
                     p, 0.0
                 ) + w_s * c.ss_s1.mean_shares.get(p, 0.0)
+                if max(act_s, pred_s) < 0.01:
+                    continue
                 errs.append((pred_s - act_s) ** 2)
         return float(sum(errs) / max(1, len(errs)))
 
@@ -436,18 +408,24 @@ def _calibrate_ensemble_and_scales(
         ensemble_weight_state_space=round(1.0 - best_wk, 2),
     )
 
-    # Step 2: Estimate raw empirical Nat / CCAA / Prov log-ratio residual hierarchy
-    t6_cases = [c for c in cases if c.horizon_days == min(c.horizon_days for c in cases)]
+    # Step 2: Estimate ANOVA-unbiased Nat / CCAA / Prov log-ratio residual hierarchy
+    min_h = min(c.horizon_days for c in cases)
+    t_low_cases = [c for c in cases if c.horizon_days == min_h]
     pairs: list[tuple[Stage2Projection, Mapping[str, Any]]] = []
-    for c in t6_cases:
-        mixed_mat = (
-            cal_hp.ensemble_weight_kernel * c.kernel_s2.final_matrix
-            + cal_hp.ensemble_weight_state_space * c.ss_s2.final_matrix
+    for c in t_low_cases:
+        _, en_s2 = _prepare_model_pair(
+            c,
+            "ensemble",
+            cal_hp,
+            consts=consts,
+            elec_root=elec_root,
+            meta_root=meta_root,
+            ensemble_s2_cache=ensemble_s2_cache,
         )
-        pairs.append((replace(c.kernel_s2, final_matrix=mixed_mat), c.actual_by_cpro))
+        pairs.append((en_s2, c.actual_by_cpro))
     emp_hier = estimate_empirical_error_hierarchy(pairs)
 
-    # Step 3: Search decoupled National vs Local Student-t scales targeting continuous coverage
+    # Step 3: Search decoupled National vs Local Student-t scales using CRN inner draws
     base_nat = max(0.06, min(0.14, float(emp_hier["nat_mad"]) * 0.90))
     base_ccaa = max(0.04, min(0.10, float(emp_hier["ccaa_mad"]) * 0.95))
     base_prov = max(0.035, min(0.08, float(emp_hier["prov_mad"]) * 0.95))
@@ -461,6 +439,19 @@ def _calibrate_ensemble_and_scales(
     )
 
     cal_cases = [c for c in cases if c.horizon_days in {6, 1}] or list(cases)
+    cal_prepped = [
+        _prepare_model_pair(
+            c,
+            "ensemble",
+            cal_hp,
+            consts=consts,
+            elec_root=elec_root,
+            meta_root=meta_root,
+            ensemble_s2_cache=ensemble_s2_cache,
+        )
+        for c in cal_cases
+    ]
+    n_metric_lists = 14
     for nu in (4.5, 5.5):
         for nat_mult in (0.70, 0.85, 1.00, 1.15):
             for local_mult in (0.65, 0.85, 1.05, 1.25):
@@ -472,15 +463,22 @@ def _calibrate_ensemble_and_scales(
                     bloc_right_scale=round(0.025 * nat_mult, 4),
                     bloc_left_scale=round(0.025 * nat_mult, 4),
                 )
-                m, _, _, _ = _evaluate_suite(
-                    cal_cases,
-                    "ensemble",
-                    cand,
-                    cal_hp,
-                    n_sims=140,
-                    seed=seed,
-                )
-                # Proper scoring + continuous 80%/95% vote & national seat coverage targets
+                acc: tuple[list[Any], ...] = tuple([] for _ in range(n_metric_lists))
+                for idx_c, c in enumerate(cal_cases):
+                    s1_c, s2_c = cal_prepped[idx_c]
+                    # Common Random Numbers (fixed seed per case across candidate grid)
+                    res = _score_simulated_projection(
+                        s2_c,
+                        s1_c,
+                        c.actual_by_cpro,
+                        cand,
+                        n_sims=cal_sims,
+                        seed=seed + idx_c * 131 + 17,
+                        hyperparams=cal_hp,
+                    )
+                    for k_m in range(n_metric_lists):
+                        acc[k_m].extend(res[k_m])
+                m = _aggregate_metrics(*acc)
                 cov_pen = (
                     3.0 * ((m.coverage_80_provincial_votes - 0.80) ** 2)
                     + 3.5 * ((m.coverage_95_provincial_votes - 0.95) ** 2)
@@ -509,7 +507,7 @@ def run_backtest(
     output_path: Path | None = None,
     write_output: bool = True,
 ) -> BacktestSummary:
-    """Execute strict LOOCV backtest across 2015-D .. 2023-J (260 races) and save summary."""
+    """Execute strict nested 5-fold outer LOOCV (2015-D .. 2023-J = 260 races) and save summary."""
     polls_root = polls_dir or get_polls_dir()
     elec_root = elections_dir or get_elections_dir()
     meta_root = metadata_dir or get_metadata_dir()
@@ -587,6 +585,7 @@ def run_backtest(
                 _CaseCache(
                     election_id=eid,
                     horizon_days=h,
+                    as_of=as_of,
                     actual_by_cpro=act_rows,
                     kernel_s1=k_s1,
                     ss_s1=ss_s1,
@@ -595,20 +594,104 @@ def run_backtest(
                 )
             )
 
-    cal_hp, cal_cov, emp_hier = _calibrate_ensemble_and_scales(
-        cached_cases,
-        hyperparams,
-        seed=seed,
+    inner_cal_sims = min(1000, n_sims)
+    en_s2_cache: dict[tuple[str, int, float], Stage2Projection] = {}
+    n_metric_lists = 14
+    model_names = ("kernel", "state_space", "ensemble")
+    seed_offsets = {"kernel": seed + 101, "state_space": seed + 202, "ensemble": seed + 303}
+
+    fold_all: dict[str, tuple[list[Any], ...]] = {
+        m: tuple([] for _ in range(n_metric_lists)) for m in model_names
+    }
+    fold_by_h: dict[str, dict[int, tuple[list[Any], ...]]] = {m: {} for m in model_names}
+    fold_by_e: dict[str, dict[str, tuple[list[Any], ...]]] = {m: {} for m in model_names}
+    fold_tiers: dict[str, dict[str, list[int]]] = {
+        m: {
+            "seguro": [0, 0],
+            "probable": [0, 0],
+            "en_juego": [0, 0],
+            "remoto": [0, 0],
+        }
+        for m in model_names
+    }
+
+    # Strict 5-fold outer LOOCV: fit inner (w_kernel, cov_cfg) on 4 training cycles, score 5th
+    for fold_idx, held_eid in enumerate(election_ids):
+        train_cases = [c for c in cached_cases if c.election_id != held_eid]
+        held_cases = [c for c in cached_cases if c.election_id == held_eid]
+        fold_hp, fold_cov, _ = _calibrate_ensemble_and_scales(
+            train_cases,
+            hyperparams,
+            consts=consts,
+            elec_root=elec_root,
+            meta_root=meta_root,
+            cal_sims=inner_cal_sims,
+            seed=seed + fold_idx * 997,
+            ensemble_s2_cache=en_s2_cache,
+        )
+        for m_name in model_names:
+            for c_idx, c in enumerate(held_cases):
+                s1_c, s2_c = _prepare_model_pair(
+                    c,
+                    m_name,
+                    fold_hp,
+                    consts=consts,
+                    elec_root=elec_root,
+                    meta_root=meta_root,
+                    ensemble_s2_cache=en_s2_cache,
+                )
+                global_c_idx = fold_idx * len(sorted_horizons) + c_idx
+                res = _score_simulated_projection(
+                    s2_c,
+                    s1_c,
+                    c.actual_by_cpro,
+                    fold_cov,
+                    n_sims=n_sims,
+                    seed=seed_offsets[m_name]
+                    + global_c_idx * 131
+                    + (17 if m_name == "ensemble" else 0),
+                    hyperparams=fold_hp,
+                )
+                h_lists = fold_by_h[m_name].setdefault(
+                    c.horizon_days, tuple([] for _ in range(n_metric_lists))
+                )
+                e_lists = fold_by_e[m_name].setdefault(
+                    c.election_id, tuple([] for _ in range(n_metric_lists))
+                )
+                for km in range(n_metric_lists):
+                    fold_all[m_name][km].extend(res[km])
+                    h_lists[km].extend(res[km])
+                    e_lists[km].extend(res[km])
+                for tier_k, pair in res[14].items():
+                    fold_tiers[m_name][tier_k][0] += pair[0]
+                    fold_tiers[m_name][tier_k][1] += pair[1]
+
+    k_all, k_h, _, _ = _finalize_suite_aggregates(
+        fold_all["kernel"], fold_by_h["kernel"], fold_by_e["kernel"], fold_tiers["kernel"]
+    )
+    ss_all, ss_h, _, _ = _finalize_suite_aggregates(
+        fold_all["state_space"],
+        fold_by_h["state_space"],
+        fold_by_e["state_space"],
+        fold_tiers["state_space"],
+    )
+    en_all, en_h, tier_cal, per_el = _finalize_suite_aggregates(
+        fold_all["ensemble"],
+        fold_by_h["ensemble"],
+        fold_by_e["ensemble"],
+        fold_tiers["ensemble"],
     )
 
-    k_all, k_h, _, _ = _evaluate_suite(
-        cached_cases, "kernel", cal_cov, cal_hp, n_sims=n_sims, seed=seed + 101
-    )
-    ss_all, ss_h, _, _ = _evaluate_suite(
-        cached_cases, "state_space", cal_cov, cal_hp, n_sims=n_sims, seed=seed + 202
-    )
-    en_all, en_h, tier_cal, per_el = _evaluate_suite(
-        cached_cases, "ensemble", cal_cov, cal_hp, n_sims=n_sims, seed=seed + 303
+    # Fit production 2026 parameters once across all 5 historical elections
+    prod_hp, prod_cov, emp_hier = _calibrate_ensemble_and_scales(
+        cached_cases,
+        hyperparams,
+        consts=consts,
+        elec_root=elec_root,
+        meta_root=meta_root,
+        cal_sims=inner_cal_sims,
+        seed=seed,
+        ensemble_s2_cache=en_s2_cache,
     )
 
     horizons_block: dict[str, Any] = {}
@@ -620,11 +703,12 @@ def run_backtest(
         }
 
     cal_params: dict[str, Any] = {
-        "ensemble_weight_kernel": float(cal_hp.ensemble_weight_kernel),
-        "ensemble_weight_state_space": float(cal_hp.ensemble_weight_state_space),
-        "covariance": cal_cov.to_dict(),
+        "ensemble_weight_kernel": float(prod_hp.ensemble_weight_kernel),
+        "ensemble_weight_state_space": float(prod_hp.ensemble_weight_state_space),
+        "covariance": prod_cov.to_dict(),
         "empirical_error_hierarchy": emp_hier,
         "n_sims_per_race": int(n_sims),
+        "calibration_scheme": "nested_5fold_loocv_outer_full5_prod",
     }
 
     summary = BacktestSummary(
