@@ -8,29 +8,38 @@ from typing import Any
 
 import numpy as np
 
-from elecciones.backtest.runner import load_calibrated_config
 from elecciones.config import (
     BLACKOUT_CUTOFF_DATE_2026,
+    CURRENT_BASELINE_ELECTION_ID,
+    CURRENT_TRACKER_CYCLE_ID,
     DEFAULT_HYPERPARAMETERS,
     DEFAULT_N_SIMS,
     ELECTION_DATE_2026,
+    HISTORICAL_ELECTION_DATES,
     MADRID_TZ,
     SIMULATION_SEED,
     get_elections_dir,
+    get_forecast_output_path,
     get_metadata_dir,
-    get_outputs_dir,
     get_polls_dir,
     is_in_blackout_window,
+    resolve_cycle_id,
 )
 from elecciones.ingest.cross_check import apply_manual_poll_overlay, load_manual_overlays
+from elecciones.ingest.elections import load_congress_results
 from elecciones.ingest.wikipedia import load_national_polls
 from elecciones.models.covariance import HierarchicalCovarianceConfig, run_hierarchical_monte_carlo
 from elecciones.models.dhondt import allocate_dhondt_loreg
 from elecciones.models.ensemble import run_stage1
 from elecciones.models.investiture import compute_investiture_summary
-from elecciones.models.kernel_aggregator import summarize_latest_poll
+from elecciones.models.kernel_aggregator import (
+    DEFAULT_NATIONAL_BLANK_SHARE,
+    build_29n_baseline_poll,
+    resolve_target_election_date,
+    summarize_latest_poll,
+)
 from elecciones.models.pollster_ratings import compute_pollster_ratings
-from elecciones.models.provincial import project_2026_provinces
+from elecciones.models.provincial import project_2026_provinces, project_tracker_provinces
 from elecciones.schemas import (
     AUTONOMOUS_CITY_CPROS,
     AllocationInput,
@@ -49,11 +58,18 @@ from elecciones.schemas import (
 )
 
 
-def _resolve_as_of_date(as_of: date | None) -> date:
+def _resolve_as_of_date(
+    as_of: date | None,
+    *,
+    cycle: str = CURRENT_TRACKER_CYCLE_ID,
+) -> date:
+    eff_cycle = resolve_cycle_id(cycle)
     if as_of is not None:
         return as_of
     today_madrid = datetime.now(MADRID_TZ).date()
-    return min(today_madrid, BLACKOUT_CUTOFF_DATE_2026)
+    if eff_cycle == "2026-11":
+        return min(today_madrid, BLACKOUT_CUTOFF_DATE_2026)
+    return today_madrid
 
 
 def _ordered_quantiles_float(arr: np.ndarray) -> tuple[float, float, float, float, float, float]:
@@ -87,6 +103,7 @@ def _ordered_quantiles_int(arr: np.ndarray) -> tuple[float, int, int, int, int, 
 def run_forecast_simulation(
     as_of: date | None = None,
     *,
+    cycle: str | None = None,
     engine: ForecastEngine = "ensemble",
     exclude_cis_headline: bool = False,
     n_sims: int = DEFAULT_N_SIMS,
@@ -100,11 +117,23 @@ def run_forecast_simulation(
     cov_config_override: HierarchicalCovarianceConfig | None = None,
     write_output: bool = True,
 ) -> ForecastBundle:
-    """Execute full Stages 1–4 pipeline across 52 constituencies and save ``forecast_29n.json``."""
-    eff_as_of = _resolve_as_of_date(as_of)
+    """Execute full Stages 1–4 pipeline across 52 constituencies and save forecast JSON."""
+    if cycle is None and as_of is not None and as_of <= ELECTION_DATE_2026:
+        eff_cycle = "2026-11"
+    else:
+        eff_cycle = resolve_cycle_id(cycle)
+    eff_as_of = _resolve_as_of_date(as_of, cycle=eff_cycle)
+    target_elec_date = resolve_target_election_date(eff_cycle, as_of=eff_as_of)
+    base_election_id = (
+        CURRENT_BASELINE_ELECTION_ID if eff_cycle == CURRENT_TRACKER_CYCLE_ID else "2023-07"
+    )
+    base_election_date = HISTORICAL_ELECTION_DATES[base_election_id].isoformat()
+
     polls_root = polls_dir or get_polls_dir()
     elec_root = elections_dir or get_elections_dir()
     meta_root = metadata_dir or get_metadata_dir()
+
+    from elecciones.backtest.runner import load_calibrated_config
 
     hyperparams, cal_cov = load_calibrated_config(
         backtest_summary_path,
@@ -117,10 +146,51 @@ def run_forecast_simulation(
     consts_map = consts_cat.by_cpro()
 
     base_polls_26 = load_national_polls(polls_root / "national_2026.csv")
-    overlays = load_manual_overlays(manual_polls_path or (polls_root / "manual_polls_2026.csv"))
-    polls_26 = (
-        apply_manual_poll_overlay(base_polls_26, overlays) if overlays else list(base_polls_26)
+    manual_26_path = (
+        manual_polls_path
+        if (eff_cycle == "2026-11" and manual_polls_path is not None)
+        else (polls_root / "manual_polls_2026.csv")
     )
+    overlays_26 = load_manual_overlays(manual_26_path) if manual_26_path.is_file() else []
+    polls_26 = (
+        apply_manual_poll_overlay(base_polls_26, overlays_26)
+        if overlays_26
+        else list(base_polls_26)
+    )
+
+    stage1_blank_share = DEFAULT_NATIONAL_BLANK_SHARE
+    if eff_cycle == CURRENT_TRACKER_CYCLE_ID:
+        tracker_csv = polls_root / "national_tracker.csv"
+        base_tracker = load_national_polls(tracker_csv) if tracker_csv.is_file() else []
+        manual_next_path = (
+            manual_polls_path
+            if manual_polls_path is not None
+            else (polls_root / "manual_polls_next.csv")
+        )
+        overlays_next = (
+            load_manual_overlays(manual_next_path) if manual_next_path.is_file() else []
+        )
+        cycle_polls = (
+            apply_manual_poll_overlay(base_tracker, overlays_next)
+            if overlays_next
+            else list(base_tracker)
+        )
+        anchor_elec_dir = (
+            elec_root
+            if (elec_root / "congress_2026_11.csv").is_file()
+            else get_elections_dir()
+        )
+        anchor_rows = load_congress_results(
+            CURRENT_BASELINE_ELECTION_ID, elections_dir=anchor_elec_dir
+        )
+        anchor_valid = sum(r.validos for r in anchor_rows)
+        anchor_blanks = sum(r.blancos for r in anchor_rows)
+        if anchor_valid > 0:
+            stage1_blank_share = anchor_blanks / anchor_valid
+        stage1_polls = [build_29n_baseline_poll(elections_dir=anchor_elec_dir), *cycle_polls]
+    else:
+        cycle_polls = list(polls_26)
+        stage1_polls = list(polls_26)
 
     ratings = compute_pollster_ratings(
         polls_2026=polls_26,
@@ -132,30 +202,45 @@ def run_forecast_simulation(
 
     # Stage 1: National Latent Support
     s1 = run_stage1(
-        polls_26,
+        stage1_polls,
         eff_as_of,
         engine=engine,
-        election_id="2026-11",
-        target_election_date=ELECTION_DATE_2026,
+        election_id=eff_cycle,
+        target_election_date=target_elec_date,
         ratings=ratings,
         hyperparams=hyperparams,
         exclude_cis_headline=exclude_cis_headline,
+        blank_share=stage1_blank_share,
         compute_cis_sensitivity=True,
     )
 
     # Stage 2: Masked 52-Province Projection & Regional Poll Shrinkage
-    s2 = project_2026_provinces(
-        s1.mean_shares,
-        eff_as_of,
-        blank_nat=s1.blank_share,
-        constituencies=consts_cat,
-        parties=parties_cat,
-        ratings=ratings,
-        hyperparams=hyperparams,
-        elections_dir=elec_root,
-        polls_dir=polls_root,
-        metadata_dir=meta_root,
-    )
+    if eff_cycle == CURRENT_TRACKER_CYCLE_ID:
+        s2 = project_tracker_provinces(
+            s1.mean_shares,
+            eff_as_of,
+            blank_nat=s1.blank_share,
+            constituencies=consts_cat,
+            parties=parties_cat,
+            ratings=ratings,
+            hyperparams=hyperparams,
+            elections_dir=elec_root,
+            polls_dir=polls_root,
+            metadata_dir=meta_root,
+        )
+    else:
+        s2 = project_2026_provinces(
+            s1.mean_shares,
+            eff_as_of,
+            blank_nat=s1.blank_share,
+            constituencies=consts_cat,
+            parties=parties_cat,
+            ratings=ratings,
+            hyperparams=hyperparams,
+            elections_dir=elec_root,
+            polls_dir=polls_root,
+            metadata_dir=meta_root,
+        )
 
     # Stage 3: Hierarchical Student-t Monte Carlo & Vectorized LOREG D'Hondt
     sim = run_hierarchical_monte_carlo(
@@ -381,6 +466,42 @@ def run_forecast_simulation(
         for c in consts_cat.constituencies
     }
 
+    baseline_summary: dict[str, Any] = {}
+    base_elec_dir = (
+        elec_root
+        if (elec_root / f"congress_{base_election_id.replace('-', '_')}.csv").is_file()
+        else get_elections_dir()
+    )
+    base_rows = load_congress_results(base_election_id, elections_dir=base_elec_dir)
+    base_nat_seats: dict[str, int] = {}
+    base_nat_votes: dict[str, int] = {}
+    base_val_sum = sum(r.validos for r in base_rows)
+    for r in base_rows:
+        for pid, sv in r.party_seats.items():
+            base_nat_seats[pid] = base_nat_seats.get(pid, 0) + int(sv)
+        for pid, vv in r.party_votes.items():
+            base_nat_votes[pid] = base_nat_votes.get(pid, 0) + int(vv)
+    baseline_summary = {
+        "election_id": base_election_id,
+        "election_date": base_election_date,
+        "national_seats": base_nat_seats,
+        "national_shares": (
+            {pid: round(vv / base_val_sum, 6) for pid, vv in base_nat_votes.items()}
+            if base_val_sum > 0
+            else {}
+        ),
+        "by_cpro": {
+            r.cpro: {
+                "seats": dict(r.party_seats),
+                "shares": {
+                    pid: round(vv / max(1, r.validos), 6)
+                    for pid, vv in r.party_votes.items()
+                },
+            }
+            for r in base_rows
+        },
+    }
+
     national_block: dict[str, Any] = {
         "vote_shares": vote_shares_block,
         "seats": seats_block,
@@ -389,6 +510,7 @@ def run_forecast_simulation(
         "party_meta": party_meta,
         "constituency_meta": constituency_meta,
         "covariance_config": cov_cfg.to_dict(),
+        "baseline_results": baseline_summary,
     }
 
     # Strided 200-draw Monte Carlo sample for client-side live "what-if" swing & Art. 99 calculator
@@ -410,7 +532,12 @@ def run_forecast_simulation(
             }
         )
 
-    latest_poll_info, n_polls_2026 = summarize_latest_poll(
+    latest_poll_info, n_polls_cycle = summarize_latest_poll(
+        cycle_polls,
+        eff_as_of,
+        exclude_cis_headline=exclude_cis_headline,
+    )
+    _, n_polls_2026_count = summarize_latest_poll(
         polls_26,
         eff_as_of,
         exclude_cis_headline=exclude_cis_headline,
@@ -419,15 +546,20 @@ def run_forecast_simulation(
     metadata = ForecastMetadata(
         generated_at=datetime.now(MADRID_TZ).isoformat(timespec="seconds"),
         as_of_date=eff_as_of.isoformat(),
-        election_date=ELECTION_DATE_2026.isoformat(),
+        election_date=target_elec_date.isoformat(),
         n_sims=int(n_sims),
         seed=int(seed),
         engine=engine,
         exclude_cis_headline=bool(exclude_cis_headline),
-        blackout_active=bool(is_in_blackout_window()),
+        blackout_active=bool(is_in_blackout_window(cycle=eff_cycle)),
         simulation_runtime_ms=round(float(sim.runtime_ms), 2),
         latest_poll=latest_poll_info,
-        n_polls_2026=n_polls_2026,
+        n_polls_2026=n_polls_2026_count,
+        cycle_id=eff_cycle,
+        tracker_mode=(eff_cycle == CURRENT_TRACKER_CYCLE_ID),
+        baseline_election_id=base_election_id,
+        baseline_election_date=base_election_date,
+        n_polls_cycle=n_polls_cycle,
     )
 
     bundle = ForecastBundle(
@@ -443,7 +575,7 @@ def run_forecast_simulation(
     )
 
     if write_output:
-        target = output_path or (get_outputs_dir() / "forecast_29n.json")
+        target = output_path or get_forecast_output_path(eff_cycle)
         bundle.save_json(target)
 
     return bundle

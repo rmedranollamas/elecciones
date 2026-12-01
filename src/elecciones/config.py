@@ -42,6 +42,24 @@ HISTORICAL_ELECTION_DATES: Final[dict[str, date]] = {
     "2019-04": date(2019, 4, 28),
     "2019-11": date(2019, 11, 10),
     "2023-07": date(2023, 7, 23),
+    "2026-11": ELECTION_DATE_2026,
+}
+
+# Generalized ongoing tracker configuration (post-29-N XVI Legislature)
+CURRENT_TRACKER_CYCLE_ID: Final[str] = "next"
+CURRENT_BASELINE_ELECTION_ID: Final[str] = "2026-11"
+TRACKER_CYCLE_START_DATE: Final[date] = date(2026, 11, 30)
+DEFAULT_NEXT_ELECTION_STATUTORY_DATE: Final[date] = date(2030, 11, 29)
+SUPPORTED_CYCLES: Final[frozenset[str]] = frozenset({"next", "2026-11"})
+
+# Recency-weighted pollster calibration weights (29-N carries ~64.5% of max 6-election total)
+ELECTION_CALIBRATION_WEIGHTS: Final[dict[str, float]] = {
+    "2026-11": 1.00,
+    "2023-07": 0.30,
+    "2019-11": 0.12,
+    "2019-04": 0.07,
+    "2016-06": 0.04,
+    "2015-12": 0.02,
 }
 
 SEAT_TIER_THRESHOLDS: Final[dict[str, float]] = {
@@ -124,12 +142,53 @@ def get_docs_dir() -> Path:
     return get_repo_root() / "docs"
 
 
-def is_in_blackout_window(now: str | datetime | None = None) -> bool:
+def resolve_cycle_id(cycle: str | None = None) -> str:
+    """Resolve CLI/pipeline election cycle identifier (defaults to ongoing ``next`` tracker)."""
+    if cycle is None or not str(cycle).strip():
+        return CURRENT_TRACKER_CYCLE_ID
+    raw = str(cycle).strip().lower()
+    aliases = {
+        "next": CURRENT_TRACKER_CYCLE_ID,
+        "tracker": CURRENT_TRACKER_CYCLE_ID,
+        "latest": CURRENT_TRACKER_CYCLE_ID,
+        "post-2026": CURRENT_TRACKER_CYCLE_ID,
+        "29n": "2026-11",
+        "2026": "2026-11",
+        "2026-11": "2026-11",
+    }
+    resolved = aliases.get(raw, raw)
+    if resolved not in SUPPORTED_CYCLES:
+        raise ValueError(
+            f"Unsupported cycle {cycle!r}; expected one of {sorted(SUPPORTED_CYCLES)}"
+        )
+    return resolved
+
+
+def get_forecast_output_path(
+    cycle: str | None = None,
+    outputs_dir: Path | None = None,
+) -> Path:
+    """Return canonical output JSON path for the requested forecast cycle."""
+    resolved = resolve_cycle_id(cycle)
+    out = outputs_dir or get_outputs_dir()
+    if resolved == "2026-11":
+        return out / "forecast_29n.json"
+    return out / "forecast_tracker.json"
+
+
+def is_in_blackout_window(
+    now: str | datetime | None = None,
+    *,
+    cycle: str | None = None,
+) -> bool:
     """Return True if ``now`` falls inside LOREG Art. 69.7 blackout window (Europe/Madrid).
 
-    The prohibition runs from ``2026-11-24 00:00 CET`` until polls close at
-    ``2026-11-29 20:00 CET``.
+    The prohibition for 29-N ran from ``2026-11-24 00:00 CET`` until polls closed at
+    ``2026-11-29 20:00 CET``. Post-29-N ongoing tracking (``cycle='next'``) has no
+    active blackout window unless explicitly pinned to a called future election.
     """
+    if cycle is not None and resolve_cycle_id(cycle) != "2026-11":
+        return False
     if now is None:
         dt = datetime.now(MADRID_TZ)
     elif isinstance(now, str):

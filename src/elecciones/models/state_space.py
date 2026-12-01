@@ -20,8 +20,14 @@ from datetime import date, timedelta
 
 import numpy as np
 
-from elecciones.config import DEFAULT_HYPERPARAMETERS, ModelHyperparameters
+from elecciones.config import (
+    CURRENT_TRACKER_CYCLE_ID,
+    DEFAULT_HYPERPARAMETERS,
+    ELECTION_DATE_2026,
+    ModelHyperparameters,
+)
 from elecciones.models.kernel_aggregator import (
+    BASELINE_ANCHOR_POLLSTER,
     DEFAULT_NATIONAL_BLANK_SHARE,
     Stage1Result,
     _infer_tracked_parties,
@@ -102,7 +108,7 @@ def smooth_state_space(
     n_iter: int = 5,
 ) -> Stage1Result:
     """Run Stage 1B Iterated Extended RTS Kalman Smoother in ALR coordinates."""
-    t_elec = target_election_date or resolve_target_election_date(election_id)
+    t_elec = target_election_date or resolve_target_election_date(election_id, as_of=as_of)
     horizon_date = max(as_of, t_elec)
     active_polls = filter_polls_as_of(
         polls, as_of, exclude_cis_headline=exclude_cis_headline
@@ -161,20 +167,23 @@ def smooth_state_space(
         t_step = ord_to_t.get(poll.midpoint_date.toordinal())
         if t_step is None:
             continue
+        is_anchor = poll.pollster == BASELINE_ANCHOR_POLLSTER
         cap = (
             hyperparams.sample_size_cap_cis
             if poll.is_cis
-            else hyperparams.sample_size_cap_general
+            else (20_000 if is_anchor else hyperparams.sample_size_cap_general)
         )
         n_eff = float(min(poll.sample_size or 1000, cap))
         rating = ratings_map.get(poll.pollster)
-        if rating is not None:
+        if is_anchor:
+            qual = 1.6
+        elif rating is not None:
             qual = max(0.10, rating.grade_weight) * max(0.25, rating.herding_penalty)
         else:
             qual = 0.45 if poll.is_cis else 1.0
         eff_weight = max(0.02, float(overlap_u[pi]) * qual)
 
-        he = house_effects.get(poll.pollster, {})
+        he = {} if is_anchor else house_effects.get(poll.pollster, {})
         c_rows: list[np.ndarray] = []
         y_vals: list[float] = []
         d_vals: list[float] = []
@@ -191,7 +200,11 @@ def smooth_state_space(
                 d_vals.append(he.get(party, 0.0))
                 p_safe = max(0.004, min(0.95, raw_share))
                 srs = (p_safe * (1.0 - p_safe)) / max(100.0, n_eff)
-                var_vals.append((srs + obs_scale_sq * (p_safe + 0.03) ** 1.1) / eff_weight)
+                var_vals.append(
+                    (srs / eff_weight)
+                    if is_anchor
+                    else ((srs + obs_scale_sq * (p_safe + 0.03) ** 1.1) / eff_weight)
+                )
             elif party == "FA_FV" and "FA" in p_idx and "COMPROMIS_FV" in p_idx:
                 if "FA" not in poll.party_shares and "COMPROMIS_FV" not in poll.party_shares:
                     row = np.zeros(k, dtype=np.float64)
@@ -346,8 +359,13 @@ def smooth_state_space(
         for i in range(len(full_parties))
     }
 
-    # Trend series from smoothed trajectory over trailing 100 days
-    trend_start = as_of - timedelta(days=100)
+    # Trend series over trailing 100 days (clamped to >= 29-N in tracker mode)
+    raw_trend_start = as_of - timedelta(days=100)
+    trend_start = (
+        max(raw_trend_start, ELECTION_DATE_2026)
+        if election_id == CURRENT_TRACKER_CYCLE_ID and as_of >= ELECTION_DATE_2026
+        else raw_trend_start
+    )
     ribbon_parties = list(parties[: min(8, len(parties))])
     t_indices = [i for i, d in enumerate(grid) if trend_start <= d <= as_of]
     # Subsample smoothly to <= 36 points matching kernel cadence
@@ -375,9 +393,9 @@ def smooth_state_space(
 
     days_to_elec = (t_elec - as_of).days
     half_life = (
-        hyperparams.half_life_campaign_days
-        if days_to_elec <= 60
-        else hyperparams.half_life_quiet_days
+        hyperparams.half_life_quiet_days
+        if election_id == CURRENT_TRACKER_CYCLE_ID or days_to_elec > 60
+        else hyperparams.half_life_campaign_days
     )
     decay_rate = math.log(2.0) / max(1.0, half_life)
     ss_w = np.array(
@@ -391,6 +409,7 @@ def smooth_state_space(
     w_sum_ss = float(ss_w.sum())
     w_sq_ss = float(np.sum(ss_w**2))
     n_eff = float((w_sum_ss * w_sum_ss) / max(1e-12, w_sq_ss)) if w_sum_ss > 0.0 else 1.0
+    n_real_ss = sum(1 for p in ss_polls if p.pollster != BASELINE_ANCHOR_POLLSTER)
 
     return Stage1Result(
         as_of_date=as_of,
@@ -403,7 +422,7 @@ def smooth_state_space(
         cov_shares=cov_shares,
         house_effects=house_effects,
         reference_pollsters=kernel_seed.reference_pollsters,
-        n_polls_used=len(ss_polls),
+        n_polls_used=n_real_ss,
         n_effective_polls=n_eff,
         exclude_cis_headline=exclude_cis_headline,
         poll_diagnostics=kernel_seed.poll_diagnostics,

@@ -18,7 +18,10 @@ from elecciones.viz import generate_dashboard
 
 def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) -> None:
     out_html = tmp_path / "index.html"
-    generated = generate_dashboard(output_path=out_html)
+    generated = generate_dashboard(
+        forecast_path=get_outputs_dir() / "forecast_29n.json",
+        output_path=out_html,
+    )
     assert generated == out_html
     assert out_html.is_file()
 
@@ -431,8 +434,9 @@ def test_dashboard_blackout_phases_server_side(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(dash_mod, "datetime", _FrozenDateTime)
 
     # 1. Blackout week (25-N) while forecast snapshot as_of is 23-N -> Veda badge & 4 days left
+    fc_29n = get_outputs_dir() / "forecast_29n.json"
     out_blk = tmp_path / "blk.html"
-    generate_dashboard(output_path=out_blk)
+    generate_dashboard(forecast_path=fc_29n, output_path=out_blk)
     txt_blk = out_blk.read_text(encoding="utf-8")
     head_blk = txt_blk.split("<script>", 1)[0]
     assert 'id="blackout-badge">Veda Electoral Art. 69.7 LOREG activa</span>' in head_blk
@@ -442,7 +446,7 @@ def test_dashboard_blackout_phases_server_side(tmp_path: Path, monkeypatch) -> N
     # 2. Post-blackout (29-N 20:30 CET) -> Veda finalizada & Hoy es jornada electoral
     _FrozenDateTime.current = real_datetime(2026, 11, 29, 20, 30, tzinfo=MADRID_TZ)
     out_post = tmp_path / "post.html"
-    generate_dashboard(output_path=out_post)
+    generate_dashboard(forecast_path=fc_29n, output_path=out_post)
     head_post = out_post.read_text(encoding="utf-8").split("<script>", 1)[0]
     expected_post = 'id="blackout-badge">Veda finalizada · Urnas cerradas (29-N 20:00 CET)</span>'
     assert expected_post in head_post
@@ -451,7 +455,7 @@ def test_dashboard_blackout_phases_server_side(tmp_path: Path, monkeypatch) -> N
     # 3. Pre-blackout (23-N 18:00 CET) -> Ventana pre-veda & 6 days left
     _FrozenDateTime.current = real_datetime(2026, 11, 23, 18, 0, tzinfo=MADRID_TZ)
     out_pre = tmp_path / "pre.html"
-    generate_dashboard(output_path=out_pre)
+    generate_dashboard(forecast_path=fc_29n, output_path=out_pre)
     head_pre = out_pre.read_text(encoding="utf-8").split("<script>", 1)[0]
     assert 'id="blackout-badge">Ventana pre-veda activa (hasta 23-N)</span>' in head_pre
     assert 'id="countdown-badge">Faltan 6 días</span>' in head_pre
@@ -500,28 +504,84 @@ def test_cli_dashboard_and_run_all_and_blackout_guard(tmp_path: Path, monkeypatc
     )
     monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(iso_root))
 
-    res_all = runner.invoke(
+    # 3. Full isolated `run-all --offline` (default ongoing `--cycle next` tracker)
+    res_next = runner.invoke(
         app,
         [
             "run-all",
             "--offline",
-            "--no-respect-blackout",
+            "--cycle",
+            "next",
             "--n-sims",
             "500",
             "--backtest-sims",
             "40",
-            "--as-of",
-            "2026-11-16",
         ],
     )
-    assert res_all.exit_code == 0, res_all.output
-    assert "Pipeline complete" in res_all.output
+    assert res_next.exit_code == 0, res_next.output
+    assert "Pipeline complete" in res_next.output
     assert (iso_root / "data" / "outputs" / "pollster_ratings.csv").is_file()
     assert (iso_root / "data" / "outputs" / "backtest_summary.json").is_file()
+    tr_json = iso_root / "data" / "outputs" / "forecast_tracker.json"
+    assert tr_json.is_file()
+    tr_payload = json.loads(tr_json.read_text(encoding="utf-8"))
+    assert tr_payload["metadata"]["cycle_id"] == "next"
+    assert tr_payload["metadata"]["tracker_mode"] is True
+    assert tr_payload["metadata"]["baseline_election_id"] == "2026-11"
+    assert tr_payload["metadata"]["blackout_active"] is False
+
+    tr_html = (iso_root / "docs" / "index.html").read_text(encoding="utf-8")
+    assert "Tracker electoral del Congreso" in tr_html
+    assert "Si hubiera elecciones hoy · Calibración 29-N" in tr_html
+    assert "Nowcast continuo · Base 29-N" in tr_html
+    assert "vs 29-N" in tr_html
+    assert "312 carreras provinciales" in tr_html
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        js_match = re.search(r"<script>(.*?)</script>\s*</body>", tr_html, re.DOTALL)
+        assert js_match is not None
+        js_file = tmp_path / "tracker_dash.js"
+        js_file.write_text(js_match.group(1), encoding="utf-8")
+        proc = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+    # 4. 29-N historical replay (`forecast --cycle 2026-11` + `dashboard`)
+    res_29n = runner.invoke(
+        app,
+        [
+            "forecast",
+            "--cycle",
+            "2026-11",
+            "--as-of",
+            "2026-11-16",
+            "--n-sims",
+            "500",
+        ],
+    )
+    assert res_29n.exit_code == 0, res_29n.output
     fc_json = iso_root / "data" / "outputs" / "forecast_29n.json"
     assert fc_json.is_file()
     fc_payload = json.loads(fc_json.read_text(encoding="utf-8"))
+    assert fc_payload["metadata"]["cycle_id"] == "2026-11"
+    assert not fc_payload["metadata"].get("tracker_mode", False)
     assert fc_payload["metadata"]["latest_poll"] is not None
     assert fc_payload["metadata"]["latest_poll"]["fieldwork_end"] <= "2026-11-16"
     assert fc_payload["metadata"]["n_polls_2026"] > 0
-    assert (iso_root / "docs" / "index.html").is_file()
+
+    dash_29n = tmp_path / "dash_29n.html"
+    res_d29 = runner.invoke(
+        app,
+        ["dashboard", "--cycle", "2026-11", "--output", str(dash_29n)],
+    )
+    assert res_d29.exit_code == 0, res_d29.output
+    assert dash_29n.is_file()
+
+    # 5. Invalid --cycle fails cleanly with exit code 1 before any blackout early exit
+    for cmd in (
+        ["fetch", "--offline", "--cycle", "badcycle"],
+        ["run-all", "--offline", "--cycle", "badcycle"],
+    ):
+        res_bad = runner.invoke(app, cmd)
+        assert res_bad.exit_code == 1
+        assert "Error:" in res_bad.output
+

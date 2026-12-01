@@ -3,9 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  {% if metadata.tracker_mode %}
+  <meta name="description" content="Tracker estadístico continuo para el Congreso de los Diputados (España, XVI Legislatura): 50.000 simulaciones Monte Carlo ancladas en el 29-N, desagregación provincial IPF y D'Hondt LOREG Art. 163." />
+  <title>Tracker Electoral Congreso · XVI Legislatura · LOREG Art. 163</title>
+  {% else %}
   <meta name="description" content="Predictor estadístico probabilístico para las Elecciones Generales de España 29-N (2026): 50.000 simulaciones Monte Carlo, desagregación provincial IPF, D'Hondt LOREG Art. 163 e investidura Art. 99 CE." />
-  <meta name="theme-color" content="#faf9f5" />
   <title>Elecciones 29-N 2026 · Predictor Estadístico LOREG Art. 163</title>
+  {% endif %}
+  <meta name="theme-color" content="#faf9f5" />
   <style>
     :root {
       --bg-paper: #faf9f5;
@@ -1357,16 +1362,20 @@
     <div class="masthead-inner">
       <div class="masthead-top">
         <div class="masthead-badges">
-          <span class="masthead-edition">ESPAÑA · ELECCIONES GENERALES 29-N (2026)</span>
+          <span class="masthead-edition">{% if metadata.tracker_mode %}ESPAÑA · XVI LEGISLATURA · TRACKER ELECTORAL{% else %}ESPAÑA · ELECCIONES GENERALES 29-N (2026){% endif %}</span>
           <span class="badge hide-sm">52 circunscripciones · 350 escaños</span>
-          {% if freshness.days_to_election is not none %}
+          {% if metadata.tracker_mode %}
+          <span class="badge tabular" id="countdown-badge">Nowcast continuo · Base 29-N</span>
+          {% elif freshness.days_to_election is not none %}
           <span class="badge tabular" id="countdown-badge"{% if freshness.days_to_election < 0 %} style="display:none;"{% endif %}>{% if freshness.days_to_election == 0 %}Hoy es jornada electoral (29-N){% elif freshness.days_to_election == 1 %}Falta 1 día{% else %}Faltan {{ freshness.days_to_election }} días{% endif %}</span>
           {% else %}
           <span class="badge tabular" id="countdown-badge" style="display:none;"></span>
           {% endif %}
         </div>
         <div class="masthead-badges">
-          {% if metadata.blackout_phase == "blackout" %}
+          {% if metadata.blackout_phase == "tracker" %}
+          <span class="badge badge-ok" id="blackout-badge">Si hubiera elecciones hoy · Calibración 29-N</span>
+          {% elif metadata.blackout_phase == "blackout" %}
           <span class="badge badge-blackout" id="blackout-badge">Veda Electoral Art. 69.7 LOREG activa</span>
           {% elif metadata.blackout_phase == "post" %}
           <span class="badge" id="blackout-badge">Veda finalizada · Urnas cerradas (29-N 20:00 CET)</span>
@@ -1378,9 +1387,9 @@
 
       <div class="masthead-main">
         <div class="masthead-headline">
-          <h1>Radiografía probabilística del Congreso 29-N</h1>
+          <h1>{% if metadata.tracker_mode %}Tracker electoral del Congreso · Si hoy hubiera elecciones{% else %}Radiografía probabilística del Congreso 29-N{% endif %}</h1>
           <p class="masthead-sub">
-            Modelo jerárquico bayesiano-frecuentista calibrado fuera de muestra (2015–2023) con desagregación provincial IPF bajo candidatura oficial del BOE, D'Hondt exacto LOREG Art. 163 y simulación de investidura Art. 99 CE.
+            Modelo jerárquico bayesiano-frecuentista calibrado fuera de muestra ({% if backtest_meta %}{{ backtest_meta.first_election[:4] }}–{{ backtest_meta.last_election[:4] }}{% else %}2015–2026{% endif %}) con {% if metadata.tracker_mode %}base provincial oficial del 29-N, sesgos de encuestadoras ponderados tras el 29-N{% else %}desagregación provincial IPF bajo candidatura oficial del BOE{% endif %}, D'Hondt exacto LOREG Art. 163 y simulación de investidura Art. 99 CE.
           </p>
         </div>
         <div class="control-bar" aria-label="Controles de modelo">
@@ -1423,8 +1432,13 @@
           <div class="freshness-meta tabular">
             {% if freshness.latest_poll.sample_size %}n = {{ "{:,}".format(freshness.latest_poll.sample_size).replace(",", ".") }} · {% endif %}
             {% if freshness.latest_poll.same_day_others %}También el {{ freshness.latest_poll.date_label }}: {{ freshness.latest_poll.same_day_others | join(", ") }} · {% endif %}
-            {% if freshness.n_polls_2026 %}{{ freshness.n_polls_2026 }} sondeos 29-N acumulados{% else %}Serie demoscópica 29-N actualizada{% endif %}
+            {% if freshness.tracker_mode %}{{ freshness.n_polls_cycle or 0 }} sondeos post-29N · {{ freshness.n_polls_2026 or 0 }} sondeos 29-N de calibración{% elif freshness.n_polls_2026 %}{{ freshness.n_polls_2026 }} sondeos 29-N acumulados{% else %}Serie demoscópica 29-N actualizada{% endif %}
           </div>
+          {% elif freshness.tracker_mode %}
+          <div class="freshness-value">
+            <span id="freshness-latest-poll">Base 29-N (sin nuevas encuestas aún)</span>
+          </div>
+          <div class="freshness-meta tabular">Anclado en resultados oficiales del 29-N · {{ freshness.n_polls_2026 or 0 }} sondeos 29-N calibrando sesgos de casa.</div>
           {% else %}
           <div class="freshness-value">
             <span id="freshness-latest-poll">Corte {{ freshness.as_of_human }}</span>
@@ -1502,6 +1516,7 @@
                     <th>Partido</th>
                     <th class="num">Voto % (P10–P90)</th>
                     <th class="num">Media</th>
+                    <th class="num" id="nat-delta-hdr">{% if metadata.tracker_mode %}vs 29-N{% else %}vs 23-J{% endif %}</th>
                     <th class="num">Rango 80%</th>
                     <th class="num">Seg</th>
                     <th class="num">Prob</th>
@@ -1578,7 +1593,7 @@
                 </div>
                 <div class="hist-footer">
                   <span>Toca o pasa el cursor por las barras para ver el desglose exacto · Pulsa una etiqueta para resaltar</span>
-                  <span class="tabular">Modelo electoral 29-N · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
+                  <span class="tabular">{% if metadata.tracker_mode %}Tracker XVI Legislatura{% else %}Modelo electoral 29-N{% endif %} · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
                 </div>
               </div>
 
@@ -1757,8 +1772,8 @@
     <div class="tab-panel" id="panel-encuestas" role="tabpanel" aria-labelledby="tab-encuestas" data-tab-panel="encuestas">
       <section id="sec-tendencia">
         <div class="section-head">
-          <h2>Evolución de Encuestas Nacionales (últimos 100 días)</h2>
-          <p>Bandas smoothed (P10–P90) y sondeos individuales (rombos = CIS, círculos = resto de casas)</p>
+          <h2>{% if metadata.tracker_mode %}Evolución de Encuestas Nacionales{% else %}Evolución de Encuestas Nacionales (últimos 100 días){% endif %}</h2>
+          <p>Bandas smoothed (P10–P90) y sondeos individuales (rombos = CIS, círculos = resto de casas{% if metadata.tracker_mode %}, origen anclado en 29-N{% endif %})</p>
         </div>
         <div class="card">
           <div class="chip-toggles" id="trend-toggles"></div>
@@ -1770,7 +1785,10 @@
 
       <section id="sec-encuestadoras">
         <div class="section-head">
-          <h2>Índice de Precisión y Sesgos de Casa ("House Effects")</h2>
+          <div>
+            <h2>Índice de Precisión y Sesgos de Casa ("House Effects")</h2>
+            <p>Calibración ponderada por recencia con mayor peso en 29-N, preservando sesgos direccionales reales</p>
+          </div>
           <input class="search-box" id="pollster-search" type="search" placeholder="Filtrar encuestadora…" aria-label="Filtrar encuestadora" />
         </div>
         <div class="card">
@@ -1782,7 +1800,7 @@
                   <th class="sortable" data-sort="pollster">Encuestadora ↕</th>
                   <th class="sortable" data-sort="grade">Grado ↕</th>
                   <th class="num sortable" data-sort="n_elections">Elecc. ↕</th>
-                  <th class="num sortable" data-sort="n_polls_2026">2026 ↕</th>
+                  <th class="num sortable" data-sort="n_polls_2026" title="Sondeos evaluados en el ciclo 29-N">29-N ↕</th>
                   <th class="num sortable" data-sort="shrunk_mae">MAE enc. ↕</th>
                   <th class="num sortable" data-sort="herding_ratio">Herding ↕</th>
                   <th class="num sortable" data-sort="delta_PP">&Delta;PP ↕</th>
@@ -1800,7 +1818,7 @@
 
       <section id="sec-backtest">
         <div class="section-head">
-          <h2>Validación Fuera de Muestra LOOCV (2015-D a 2023-J)</h2>
+          <h2>Validación Fuera de Muestra LOOCV ({% if backtest_meta %}{{ backtest_meta.first_election }} a {{ backtest_meta.last_election }}{% else %}2015-12 a 2026-11{% endif %})</h2>
           <div class="seg-group" id="bt-horizon-toggle">
             <button class="seg-btn active" data-hor="global">Global</button>
             <button class="seg-btn" data-hor="T-15d">T-15d</button>
@@ -1815,7 +1833,7 @@
           {% else %}
           <div class="grid-2-eq">
             <div class="card">
-              <h3 class="card-title">Comparativa de Motores (260 carreras provinciales · 1.750 escaños)</h3>
+              <h3 class="card-title">Comparativa de Motores ({% if backtest_meta %}{{ backtest_meta.total_races }} carreras provinciales · {{ "{:,}".format(backtest_meta.total_seats).replace(",", ".") }} escaños{% else %}312 carreras provinciales · 2.100 escaños{% endif %})</h3>
               <div class="table-scroll-hint">Desliza horizontalmente para ver coberturas →</div>
               <div class="table-wrap">
                 <table id="bt-models-table" class="sticky-col-table">
@@ -1869,8 +1887,8 @@
   <footer>
     <div class="masthead-inner footer-inner">
       <div>
-        <strong>elecciones 29-N</strong> · Generado sin dependencias externas el {{ freshness.generated_at_human }} (corte de datos {{ metadata.as_of_date }}).
-        Regla LOREG Art. 163 (barrera 3% incluyendo voto en blanco; Ceuta y Melilla mayoría simple) &amp; Art. 69.7 veda demoscópica (24–29 nov 2026 CET).
+        <strong>elecciones{% if not metadata.tracker_mode %} 29-N{% endif %}</strong> · Generado sin dependencias externas el {{ freshness.generated_at_human }} (corte de datos {{ metadata.as_of_date }}).
+        Regla LOREG Art. 163 (barrera 3% incluyendo voto en blanco; Ceuta y Melilla mayoría simple){% if metadata.tracker_mode %} · Base XVI Legislatura 29-N{% else %} &amp; Art. 69.7 veda demoscópica (24–29 nov 2026 CET){% endif %}.
       </div>
       <div class="mono">Seed: {{ metadata.seed }} · Engine: {{ metadata.engine }}</div>
     </div>
@@ -2272,6 +2290,13 @@
         document.getElementById("t-juego").textContent = tierSums.jue;
 
         // National table body
+        const baseRes = DATA.national.baseline_results || {};
+        const baseSeatsMap = baseRes.national_seats || {};
+        const hasBaseSeats = Object.keys(baseSeatsMap).length > 0;
+        const deltaHdr = document.getElementById("nat-delta-hdr");
+        if (deltaHdr && baseRes.election_id) {
+          deltaHdr.textContent = baseRes.election_id === "2026-11" ? "vs 29-N" : "vs 23-J";
+        }
         const tbody = document.querySelector("#national-table tbody");
         const maxVs = Math.max(0.35, ...displayRows.map(r => r.vsP90));
         tbody.innerHTML = displayRows.map(r => {
@@ -2279,6 +2304,15 @@
           const lPct = Math.min(100, (r.vsP10 / maxVs) * 100);
           const wPct = Math.max(3, Math.min(100 - lPct, ((r.vsP90 - r.vsP10) / maxVs) * 100));
           const mPct = Math.min(98, (r.vsMean / maxVs) * 100);
+          let deltaHtml = "—";
+          if (hasBaseSeats) {
+            const baseS = Number(baseSeatsMap[r.pid] || 0);
+            const curS = cf ? r.sMed : r.sMean;
+            const diffS = curS - baseS;
+            const dCol = diffS >= 0.45 ? "#15803d" : diffS <= -0.45 ? "#b91c1c" : "#57534e";
+            const dStr = Math.abs(diffS) < 0.05 ? "=" : (diffS > 0 ? `+${cf ? Math.round(diffS) : fmtNum(diffS, 1)}` : (cf ? String(Math.round(diffS)) : fmtNum(diffS, 1)));
+            deltaHtml = `<span style="color:${dCol};font-weight:${Math.abs(diffS) >= 0.45 ? 700 : 500};" title="Base: ${baseS} escaños">${dStr}</span>`;
+          }
           return `
             <tr>
               <td><span class="party-chip"><span class="dot" style="background:${col}"></span>${esc(pShort(r.pid))}</span></td>
@@ -2291,6 +2325,7 @@
                 </span>
               </td>
               <td class="num"><strong>${cf ? r.sMed : fmtNum(r.sMean, 1)}</strong></td>
+              <td class="num">${deltaHtml}</td>
               <td class="num">${r.sP10 === r.sP90 ? r.sMed : `${r.sP10}–${r.sP90}`}</td>
               <td class="num">${r.seg}</td>
               <td class="num">${cf ? "—" : r.prob}</td>
@@ -2310,7 +2345,10 @@
         if (wPctCis !== null || Object.keys(heCis).length > 0) {
           const wTxt = wPctCis !== null ? `Peso efectivo CIS en Etapa 1: <strong>${wPctCis.toFixed(2)}%</strong>` : "";
           const heTxt = ["PP", "PSOE", "VOX"].filter(p => p in heCis).map(p => `${esc(pShort(p))} ${heCis[p] >= 0 ? "+" : ""}${Number(heCis[p]).toFixed(2)} pp`).join(", ");
-          heNote = `<div class="muted" style="margin-top:5px;font-size:11px;">${wTxt}${wTxt && heTxt ? " · " : ""}${heTxt ? `Sesgo de casa Jackman descontado al CIS: ${heTxt}` : ""}${DATA.metadata.as_of_date ? " (el barómetro #3584 aporta principalmente estructura geográfica en Etapa 2)." : ""}</div>`;
+          const stage2CisNote = DATA.metadata.tracker_mode
+            ? " (en Etapa 2 se parte directamente de los resultados provinciales del 29-N)."
+            : (DATA.metadata.as_of_date ? " (el barómetro #3584 aporta principalmente estructura geográfica en Etapa 2)." : "");
+          heNote = `<div class="muted" style="margin-top:5px;font-size:11px;">${wTxt}${wTxt && heTxt ? " · " : ""}${heTxt ? `Sesgo de casa Jackman descontado al CIS: ${heTxt}` : ""}${stage2CisNote}</div>`;
         }
         const cisChipsHtml = keyP.filter(p => p in wCis && p in woCis).map(p => {
           const diff = (wCis[p] - woCis[p]) * 100;
@@ -2427,8 +2465,9 @@
         }
 
         const totalShown = seatTokens.length;
+        const chamberLbl = (DATA.metadata && DATA.metadata.tracker_mode) ? "escaños · Congreso (Hoy)" : "escaños · Congreso 29-N";
         html += `<text x="380" y="340" text-anchor="middle" font-family="Georgia,serif" font-size="30" font-weight="700" fill="#121212">${totalShown}</text>`;
-        html += `<text x="380" y="362" text-anchor="middle" font-size="12" fill="#57534e">escaños · Congreso 29-N</text>`;
+        html += `<text x="380" y="362" text-anchor="middle" font-size="12" fill="#57534e">${chamberLbl}</text>`;
         svg.innerHTML = html;
 
         svg.querySelectorAll(".seat-dot").forEach(el => {
@@ -4818,6 +4857,19 @@
       function renderLiveStatusBadges(nowMs) {
         const ts = typeof nowMs === "number" ? nowMs : Date.now();
         const badge = document.getElementById("blackout-badge");
+        const cdBadge = document.getElementById("countdown-badge");
+        if (DATA.metadata && (DATA.metadata.tracker_mode || DATA.metadata.cycle_id === "next")) {
+          if (badge) {
+            badge.classList.remove("badge-blackout");
+            badge.classList.add("badge-ok");
+            badge.textContent = "Si hubiera elecciones hoy · Calibración 29-N";
+          }
+          if (cdBadge) {
+            cdBadge.textContent = "Nowcast continuo · Base 29-N";
+            cdBadge.style.display = "";
+          }
+          return;
+        }
         if (badge) {
           const startIso = (DATA.metadata && DATA.metadata.blackout_start_cet) || "2026-11-24T00:00:00+01:00";
           const endIso = (DATA.metadata && DATA.metadata.blackout_end_cet) || "2026-11-29T20:00:00+01:00";
@@ -4838,7 +4890,6 @@
           }
         }
 
-        const cdBadge = document.getElementById("countdown-badge");
         const elecIso = (DATA.metadata && DATA.metadata.election_date) || "2026-11-29";
         const elecMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(elecIso);
         if (cdBadge && elecMatch) {
