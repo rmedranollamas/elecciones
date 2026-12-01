@@ -24,9 +24,9 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Final, Literal, TypeAlias
+from typing import Any, Final, Literal, Self, TypeAlias
 
 DistrictType: TypeAlias = Literal["province", "autonomous_city"]
 NationalGroup: TypeAlias = Literal["PP", "PSOE", "VOX", "IZQUIERDAS", "OTROS"]
@@ -51,6 +51,12 @@ NATIONAL_GROUPS: Final[frozenset[str]] = frozenset(
 )
 SEAT_TIERS: Final[frozenset[str]] = frozenset(
     {"seguro", "probable", "en_juego", "remoto"}
+)
+SEAT_TIER_THRESHOLDS: Final[tuple[tuple[SeatTier, float], ...]] = (
+    ("seguro", 0.99),
+    ("probable", 0.75),
+    ("en_juego", 0.25),
+    ("remoto", 0.05),
 )
 FORECAST_ENGINES: Final[frozenset[str]] = frozenset(
     {"ensemble", "kernel", "state_space"}
@@ -171,6 +177,10 @@ def normalize_codauto(value: str | int) -> str:
 
 def parse_iso_date(value: str | date) -> date:
     """Parse an ISO ``YYYY-MM-DD`` string or return an existing ``date`` object."""
+    if isinstance(value, datetime):
+        raise SchemaValidationError(
+            f"Expected ISO date (not datetime), got {value.isoformat()!r}"
+        )
     if isinstance(value, date):
         return value
     if not isinstance(value, str):
@@ -196,6 +206,34 @@ def parse_bool_token(value: Any, field_name: str = "bool") -> bool:
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
     raise SchemaValidationError(f"Invalid boolean token for {field_name}: {value!r}")
+
+
+def _parse_csv_int(raw: Any, field_name: str, *, allow_float_token: bool = False) -> int:
+    try:
+        if allow_float_token:
+            val_f = float(str(raw).strip())
+            if not math.isfinite(val_f):
+                raise ValueError("non-finite")
+            return int(val_f)
+        return int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise SchemaValidationError(
+            f"Invalid integer cell for {field_name}: {raw!r}"
+        ) from exc
+
+
+def _parse_csv_float(raw: Any, field_name: str) -> float:
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise SchemaValidationError(
+            f"Invalid float cell for {field_name}: {raw!r}"
+        ) from exc
+    if not math.isfinite(val):
+        raise SchemaValidationError(
+            f"Non-finite float cell for {field_name}: {raw!r}"
+        )
+    return val
 
 
 def pct_to_share(pct: float) -> float:
@@ -227,14 +265,9 @@ def classify_seat_tier(prob: float) -> SeatTier | None:
     p = _require_float(prob, "prob")
     if p < 0.0 or p > 1.0:
         raise SchemaValidationError(f"Seat probability must be in [0, 1], got {p}")
-    if p >= 0.99:
-        return "seguro"
-    if p >= 0.75:
-        return "probable"
-    if p >= 0.25:
-        return "en_juego"
-    if p >= 0.05:
-        return "remoto"
+    for tier, min_prob in SEAT_TIER_THRESHOLDS:
+        if p >= min_prob:
+            return tier
     return None
 
 
@@ -247,6 +280,111 @@ def district_simplex_sum(
     return (
         total if has_blank_key else total + _require_float(blank_share, "blank_share")
     )
+
+
+class SchemaModel:
+    """Base mixin for strictly-typed stdlib schema dataclasses."""
+
+    __slots__ = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        raise NotImplementedError
+
+    def to_dict(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class JsonArtifactMixin(SchemaModel):
+    """Shared JSON artifact read/write helpers for catalogs and output bundles."""
+
+    __slots__ = ()
+
+    @classmethod
+    def load_json(cls, path: Path) -> Self:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SchemaValidationError(
+                f"Failed to load JSON artifact {path}: {exc}"
+            ) from exc
+        return cls.from_dict(raw)
+
+    def save_json(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+
+class _PollRecordBase(SchemaModel):
+    """Shared lifecycle helpers and invariants for national/regional poll records."""
+
+    __slots__ = ()
+
+    pollster: str
+    fieldwork_start: date
+    fieldwork_end: date
+    pub_date: date | None
+    sample_size: int | None
+    media: str
+    is_cis: bool
+    party_shares: dict[str, float]
+
+    @property
+    def fieldwork_days(self) -> int:
+        return (self.fieldwork_end - self.fieldwork_start).days + 1
+
+    @property
+    def midpoint_date(self) -> date:
+        return self.fieldwork_start + timedelta(
+            days=(self.fieldwork_end - self.fieldwork_start).days // 2
+        )
+
+    @property
+    def effective_pub_date(self) -> date:
+        return self.pub_date if self.pub_date is not None else self.fieldwork_end
+
+    def _validate_common_poll_fields(self, *, allow_empty_shares: bool = False) -> None:
+        _require_non_empty_str(self.pollster, "pollster")
+        start = parse_iso_date(self.fieldwork_start)
+        end = parse_iso_date(self.fieldwork_end)
+        object.__setattr__(self, "fieldwork_start", start)
+        object.__setattr__(self, "fieldwork_end", end)
+        if end < start:
+            raise SchemaValidationError(
+                f"fieldwork_end ({end}) precedes fieldwork_start ({start})"
+            )
+        if self.pub_date is not None:
+            object.__setattr__(self, "pub_date", parse_iso_date(self.pub_date))
+        if (
+            self.sample_size is not None
+            and _require_int(self.sample_size, "sample_size") <= 0
+        ):
+            raise SchemaValidationError(
+                f"sample_size must be > 0, got {self.sample_size}"
+            )
+        _require_bool(self.is_cis, "is_cis")
+
+        cleaned: dict[str, float] = {}
+        for p, v in _require_mapping(self.party_shares, "party_shares").items():
+            pid = _require_non_empty_str(p, "party_id")
+            sv = _require_float(v, f"party_shares[{pid}]")
+            if sv < 0.0 or sv > 1.0:
+                raise SchemaValidationError(
+                    f"party_shares[{pid}] must be unit share in [0, 1], got {sv}"
+                )
+            cleaned[pid] = sv
+        if not cleaned and not allow_empty_shares:
+            raise SchemaValidationError(
+                "party_shares must contain at least one observed party"
+            )
+        if sum(cleaned.values()) > 1.05:
+            raise SchemaValidationError(
+                f"Observed party_shares sum ({sum(cleaned.values()):.4f}) > 1.05"
+            )
+        object.__setattr__(self, "party_shares", cleaned)
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,17 +581,6 @@ class Constituency:
     def is_autonomous_city(self) -> bool:
         return self.district_type == "autonomous_city"
 
-    def seats_for_election(self, election_id: str) -> int:
-        if election_id.startswith("2019"):
-            return self.seats_2019
-        if election_id.startswith("2023"):
-            return self.seats_2023
-        if election_id.startswith("2026"):
-            return self.seats_2026
-        raise SchemaValidationError(
-            f"No static seat vector on Constituency for {election_id!r}"
-        )
-
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Constituency:
         d = _require_mapping(data, "Constituency")
@@ -509,7 +636,7 @@ class Constituency:
 
 
 @dataclass(frozen=True, slots=True)
-class ConstituenciesCatalog:
+class ConstituenciesCatalog(JsonArtifactMixin):
     """Validated 52-district catalog for ``data/metadata/constituencies_2026.json``."""
 
     constituencies: tuple[Constituency, ...]
@@ -633,17 +760,6 @@ class ConstituenciesCatalog:
         out["constituencies"] = [c.to_dict() for c in self.constituencies]
         return out
 
-    @classmethod
-    def load_json(cls, path: Path) -> ConstituenciesCatalog:
-        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
-
-    def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class PartySpec:
@@ -741,7 +857,7 @@ class PartySpec:
 
 
 @dataclass(frozen=True, slots=True)
-class PartiesCatalog:
+class PartiesCatalog(JsonArtifactMixin):
     """Validated party registry backing ``data/metadata/parties_2026.json``."""
 
     parties: tuple[PartySpec, ...]
@@ -798,17 +914,6 @@ class PartiesCatalog:
             "parties": [p.to_dict() for p in self.parties],
         }
 
-    @classmethod
-    def load_json(cls, path: Path) -> PartiesCatalog:
-        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
-
-    def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
 
 def _parse_csv_party_shares(
     row: Mapping[str, Any], party_columns: Sequence[str] | None = None
@@ -825,7 +930,7 @@ def _parse_csv_party_shares(
         if _is_missing_cell(raw):
             continue
         pct = (
-            float(str(raw).strip())
+            _parse_csv_float(raw, col)
             if isinstance(raw, str)
             else _require_float(raw, col)
         )
@@ -834,7 +939,7 @@ def _parse_csv_party_shares(
 
 
 @dataclass(frozen=True, slots=True)
-class PollRecord:
+class PollRecord(_PollRecordBase):
     """Normalized national opinion poll with reported shares on ``[0.0, 1.0]``."""
 
     election_id: str
@@ -851,62 +956,11 @@ class PollRecord:
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.election_id, "election_id")
-        _require_non_empty_str(self.pollster, "pollster")
-        start = parse_iso_date(self.fieldwork_start)
-        end = parse_iso_date(self.fieldwork_end)
-        object.__setattr__(self, "fieldwork_start", start)
-        object.__setattr__(self, "fieldwork_end", end)
-        if end < start:
-            raise SchemaValidationError(
-                f"fieldwork_end ({end}) precedes fieldwork_start ({start})"
-            )
-        if self.pub_date is not None:
-            object.__setattr__(self, "pub_date", parse_iso_date(self.pub_date))
-        if (
-            self.sample_size is not None
-            and _require_int(self.sample_size, "sample_size") <= 0
-        ):
-            raise SchemaValidationError(
-                f"sample_size must be > 0, got {self.sample_size}"
-            )
         if self.turnout is not None:
             t = _require_float(self.turnout, "turnout")
             if t < 0.0 or t > 1.0:
                 raise SchemaValidationError(f"turnout share must be in [0, 1], got {t}")
-        _require_bool(self.is_cis, "is_cis")
-
-        cleaned: dict[str, float] = {}
-        for p, v in _require_mapping(self.party_shares, "party_shares").items():
-            pid = _require_non_empty_str(p, "party_id")
-            sv = _require_float(v, f"party_shares[{pid}]")
-            if sv < 0.0 or sv > 1.0:
-                raise SchemaValidationError(
-                    f"party_shares[{pid}] must be unit share in [0, 1], got {sv}"
-                )
-            cleaned[pid] = sv
-        if not cleaned and not self.allow_empty_shares:
-            raise SchemaValidationError(
-                "party_shares must contain at least one observed party"
-            )
-        if sum(cleaned.values()) > 1.05:
-            raise SchemaValidationError(
-                f"Observed party_shares sum ({sum(cleaned.values()):.4f}) > 1.05"
-            )
-        object.__setattr__(self, "party_shares", cleaned)
-
-    @property
-    def fieldwork_days(self) -> int:
-        return (self.fieldwork_end - self.fieldwork_start).days + 1
-
-    @property
-    def midpoint_date(self) -> date:
-        return self.fieldwork_start + timedelta(
-            days=(self.fieldwork_end - self.fieldwork_start).days // 2
-        )
-
-    @property
-    def effective_pub_date(self) -> date:
-        return self.pub_date if self.pub_date is not None else self.fieldwork_end
+        self._validate_common_poll_fields(allow_empty_shares=self.allow_empty_shares)
 
     def party_percentages(self) -> dict[str, float]:
         return {p: share_to_pct(v) for p, v in self.party_shares.items()}
@@ -921,11 +975,15 @@ class PollRecord:
     ) -> PollRecord:
         r = _require_mapping(row, "PollRecord CSV row")
         raw_n = r.get("sample_size")
-        sample_n = None if _is_missing_cell(raw_n) else int(float(str(raw_n).strip()))
+        sample_n = (
+            None
+            if _is_missing_cell(raw_n)
+            else _parse_csv_int(raw_n, "sample_size", allow_float_token=True)
+        )
         raw_turnout = r.get("turnout")
         turnout_share: float | None = None
         if not _is_missing_cell(raw_turnout):
-            tv = float(str(raw_turnout).strip())
+            tv = _parse_csv_float(raw_turnout, "turnout")
             turnout_share = tv / 100.0 if tv > 1.0 else tv
         raw_pub = r.get("pub_date")
         pub = None if _is_missing_cell(raw_pub) else parse_iso_date(str(raw_pub))
@@ -1011,7 +1069,7 @@ class PollRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class RegionalPollRecord:
+class RegionalPollRecord(_PollRecordBase):
     """Sub-national CCAA or provincial opinion poll with shares on ``[0.0, 1.0]``."""
 
     scope_type: PollScopeType
@@ -1032,57 +1090,7 @@ class RegionalPollRecord:
             object.__setattr__(self, "scope_code", normalize_cpro(self.scope_code))
         else:
             raise SchemaValidationError(f"Invalid scope_type: {self.scope_type!r}")
-
-        _require_non_empty_str(self.pollster, "pollster")
-        start = parse_iso_date(self.fieldwork_start)
-        end = parse_iso_date(self.fieldwork_end)
-        object.__setattr__(self, "fieldwork_start", start)
-        object.__setattr__(self, "fieldwork_end", end)
-        if end < start:
-            raise SchemaValidationError(
-                f"fieldwork_end ({end}) precedes fieldwork_start ({start})"
-            )
-        if self.pub_date is not None:
-            object.__setattr__(self, "pub_date", parse_iso_date(self.pub_date))
-        if (
-            self.sample_size is not None
-            and _require_int(self.sample_size, "sample_size") <= 0
-        ):
-            raise SchemaValidationError(
-                f"sample_size must be > 0, got {self.sample_size}"
-            )
-        _require_bool(self.is_cis, "is_cis")
-
-        cleaned: dict[str, float] = {}
-        for p, v in _require_mapping(self.party_shares, "party_shares").items():
-            pid = _require_non_empty_str(p, "party_id")
-            sv = _require_float(v, f"party_shares[{pid}]")
-            if sv < 0.0 or sv > 1.0:
-                raise SchemaValidationError(f"party_shares[{pid}] out of [0, 1]: {sv}")
-            cleaned[pid] = sv
-        if not cleaned:
-            raise SchemaValidationError(
-                "RegionalPollRecord.party_shares must not be empty"
-            )
-        if sum(cleaned.values()) > 1.05:
-            raise SchemaValidationError(
-                "Sum of regional poll party_shares exceeds 1.05"
-            )
-        object.__setattr__(self, "party_shares", cleaned)
-
-    @property
-    def fieldwork_days(self) -> int:
-        return (self.fieldwork_end - self.fieldwork_start).days + 1
-
-    @property
-    def midpoint_date(self) -> date:
-        return self.fieldwork_start + timedelta(
-            days=(self.fieldwork_end - self.fieldwork_start).days // 2
-        )
-
-    @property
-    def effective_pub_date(self) -> date:
-        return self.pub_date if self.pub_date is not None else self.fieldwork_end
+        self._validate_common_poll_fields(allow_empty_shares=False)
 
     @classmethod
     def from_csv_row(
@@ -1097,7 +1105,11 @@ class RegionalPollRecord:
         else:
             raise SchemaValidationError(f"Invalid scope_type: {st!r}")
         raw_n = r.get("sample_size")
-        sample_n = None if _is_missing_cell(raw_n) else int(float(str(raw_n).strip()))
+        sample_n = (
+            None
+            if _is_missing_cell(raw_n)
+            else _parse_csv_int(raw_n, "sample_size", allow_float_token=True)
+        )
         raw_pub = r.get("pub_date")
         pub = None if _is_missing_cell(raw_pub) else parse_iso_date(str(raw_pub))
         return cls(
@@ -1120,12 +1132,14 @@ class RegionalPollRecord:
             "scope_type": self.scope_type,
             "scope_code": self.scope_code,
             "pollster": self.pollster,
+            "media": self.media,
             "fieldwork_start": self.fieldwork_start.isoformat(),
             "fieldwork_end": self.fieldwork_end.isoformat(),
             "pub_date": self.pub_date.isoformat() if self.pub_date is not None else "",
             "sample_size": str(self.sample_size)
             if self.sample_size is not None
             else "",
+            "is_cis": "true" if self.is_cis else "false",
         }
         for col in party_columns:
             val = self.party_shares.get(col)
@@ -1246,11 +1260,12 @@ class AllocationInput:
     is_autonomous_city: bool = False
     cpro: str | None = None
     threshold: float | None = None
+    null_votes: int | float = 0
 
     def __post_init__(self) -> None:
         s = _require_int(self.seats, "seats")
-        if s < 1:
-            raise SchemaValidationError(f"seats must be >= 1, got {s}")
+        if s < 1 or s > 10_000:
+            raise SchemaValidationError(f"seats must be in [1, 10000], got {s}")
         _require_bool(self.is_autonomous_city, "is_autonomous_city")
 
         if self.cpro is not None:
@@ -1259,6 +1274,9 @@ class AllocationInput:
         bv = _require_number(self.blank_votes, "blank_votes")
         if bv < 0:
             raise SchemaValidationError(f"blank_votes must be >= 0, got {bv}")
+        nv_null = _require_number(self.null_votes, "null_votes")
+        if nv_null < 0:
+            raise SchemaValidationError(f"null_votes must be >= 0, got {nv_null}")
 
         pv_map = _require_mapping(self.party_votes, "party_votes")
         if not pv_map:
@@ -1296,12 +1314,30 @@ class AllocationInput:
             )
         object.__setattr__(self, "threshold", eff_thresh)
 
+    def with_otros_as_blank(self) -> AllocationInput:
+        """Fold residual synthetic ``OTROS`` mass into ``blank_votes`` (non-seat-winning)."""
+        if "OTROS" not in self.party_votes:
+            return self
+        otros_v = self.party_votes["OTROS"]
+        rem = {k: v for k, v in self.party_votes.items() if k != "OTROS"}
+        return AllocationInput(
+            seats=self.seats,
+            party_votes=rem,
+            blank_votes=self.blank_votes + otros_v,
+            is_autonomous_city=self.is_autonomous_city,
+            cpro=self.cpro,
+            threshold=self.threshold,
+            null_votes=self.null_votes,
+        )
+
     @property
     def is_integer_mode(self) -> bool:
         """True when all party votes and blank votes are exact Python integers."""
         return (
             isinstance(self.blank_votes, int)
             and not isinstance(self.blank_votes, bool)
+            and isinstance(self.null_votes, int)
+            and not isinstance(self.null_votes, bool)
             and all(
                 isinstance(v, int) and not isinstance(v, bool)
                 for v in self.party_votes.values()
@@ -1352,6 +1388,7 @@ class AllocationInput:
             else 0.0
         )
         raw_blank = d.get("blank_votes", default_blank)
+        raw_null = d.get("null_votes", default_blank)
         raw_thresh = d.get("threshold")
         return cls(
             seats=_require_int(d.get("seats"), "seats"),
@@ -1364,6 +1401,7 @@ class AllocationInput:
                 if raw_thresh is not None
                 else None
             ),
+            null_votes=_require_number(raw_null, "null_votes"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1373,6 +1411,8 @@ class AllocationInput:
             "blank_votes": self.blank_votes,
             "party_votes": dict(self.party_votes),
         }
+        if self.null_votes:
+            out["null_votes"] = self.null_votes
         if self.cpro is not None:
             out["cpro"] = self.cpro
         if self.threshold is not None:
@@ -1573,6 +1613,39 @@ class BatchAllocationResult:
     national_seats: dict[str, int]
     total_ties_broken: int = 0
 
+    def __post_init__(self) -> None:
+        if not self.constituencies:
+            raise SchemaValidationError(
+                "BatchAllocationResult requires at least 1 constituency"
+            )
+        expected_total_seats = sum(sum(r.seats.values()) for r in self.constituencies)
+        if _require_int(self.total_seats, "total_seats") != expected_total_seats:
+            raise SchemaValidationError(
+                f"BatchAllocationResult total_seats={self.total_seats} != {expected_total_seats}"
+            )
+        expected_nat: dict[str, int] = {}
+        for r in self.constituencies:
+            for p, s in r.seats.items():
+                if s > 0:
+                    expected_nat[p] = expected_nat.get(p, 0) + s
+        nat_m = {
+            _require_non_empty_str(k, "party_id"): _require_int(v, f"national_seats[{k}]")
+            for k, v in _require_mapping(self.national_seats, "national_seats").items()
+        }
+        if any(v < 0 for v in nat_m.values()):
+            raise SchemaValidationError("national_seats values must be >= 0")
+        pos_nat = {k: v for k, v in nat_m.items() if v > 0}
+        if pos_nat != expected_nat:
+            raise SchemaValidationError(
+                f"BatchAllocationResult national_seats mismatch: {pos_nat} != {expected_nat}"
+            )
+        expected_ties = sum(r.ties_broken for r in self.constituencies)
+        if _require_int(self.total_ties_broken, "total_ties_broken") != expected_ties:
+            raise SchemaValidationError(
+                f"BatchAllocationResult total_ties_broken="
+                f"{self.total_ties_broken} != {expected_ties}"
+            )
+
     @classmethod
     def from_results(cls, results: Sequence[AllocationResult]) -> BatchAllocationResult:
         if not results:
@@ -1710,23 +1783,23 @@ class ConstituencyElectionResult:
             if col.startswith("votes_"):
                 party = col[len("votes_") :]
                 pv[party] = (
-                    0 if _is_missing_cell(raw_val) else int(str(raw_val).strip())
+                    0 if _is_missing_cell(raw_val) else _parse_csv_int(raw_val, col)
                 )
             elif col.startswith("seats_"):
                 party = col[len("seats_") :]
                 ps[party] = (
-                    0 if _is_missing_cell(raw_val) else int(str(raw_val).strip())
+                    0 if _is_missing_cell(raw_val) else _parse_csv_int(raw_val, col)
                 )
         return cls(
             election_id=_require_non_empty_str(r.get("election_id"), "election_id"),
             cpro=normalize_cpro(str(r.get("cpro", ""))),
             constituency=_require_non_empty_str(r.get("constituency"), "constituency"),
-            seats=int(str(r.get("seats", "0")).strip()),
-            censo=int(str(r.get("censo", "0")).strip()),
-            votantes=int(str(r.get("votantes", "0")).strip()),
-            nulos=int(str(r.get("nulos", "0")).strip()),
-            validos=int(str(r.get("validos", "0")).strip()),
-            blancos=int(str(r.get("blancos", "0")).strip()),
+            seats=_parse_csv_int(r.get("seats", "0"), "seats"),
+            censo=_parse_csv_int(r.get("censo", "0"), "censo"),
+            votantes=_parse_csv_int(r.get("votantes", "0"), "votantes"),
+            nulos=_parse_csv_int(r.get("nulos", "0"), "nulos"),
+            validos=_parse_csv_int(r.get("validos", "0"), "validos"),
+            blancos=_parse_csv_int(r.get("blancos", "0"), "blancos"),
             party_votes=pv,
             party_seats=ps,
         )
@@ -1840,7 +1913,13 @@ class ForecastMetadata:
     n_polls_2026: int | None = None
 
     def __post_init__(self) -> None:
-        _require_non_empty_str(self.generated_at, "generated_at")
+        gen_s = _require_non_empty_str(self.generated_at, "generated_at")
+        try:
+            datetime.fromisoformat(gen_s)
+        except ValueError as exc:
+            raise SchemaValidationError(
+                f"Invalid ISO-8601 generated_at timestamp: {gen_s!r}"
+            ) from exc
         parse_iso_date(self.as_of_date)
         parse_iso_date(self.election_date)
         if _require_int(self.n_sims, "n_sims") < 1:
@@ -2142,6 +2221,20 @@ class PartyConstituencyProjection:
         ):
             if _require_int(getattr(self, attr), attr) < 0:
                 raise SchemaValidationError(f"{attr} must be >= 0")
+        if self.vote_share_p10 > self.vote_share_p90 + 1e-12:
+            raise SchemaValidationError(
+                "PartyConstituencyProjection vote_share_p10 > vote_share_p90"
+            )
+        if not (
+            self.seats_p5
+            <= self.seats_p10
+            <= self.seats_median
+            <= self.seats_p90
+            <= self.seats_p95
+        ):
+            raise SchemaValidationError(
+                "PartyConstituencyProjection seat quantile order violated"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PartyConstituencyProjection:
@@ -2220,6 +2313,12 @@ class ConstituencyForecast:
                 self.pre_shrinkage_blank_share, "pre_shrinkage_blank_share"
             )
         )
+        if pre_bs < 0.0 or pre_bs >= 1.0:
+            raise SchemaValidationError(
+                f"pre_shrinkage_blank_share must be in [0, 1), got {pre_bs}"
+            )
+        if not _require_mapping(self.party_projections, "party_projections"):
+            raise SchemaValidationError("party_projections must not be empty")
         for label, shares, b_val in (
             ("pre_shrinkage_ipf_shares", self.pre_shrinkage_ipf_shares, pre_bs),
             ("final_shares", self.final_shares, bs),
@@ -2496,7 +2595,7 @@ class InvestitureSummary:
 
 
 @dataclass(frozen=True, slots=True)
-class ForecastBundle:
+class ForecastBundle(JsonArtifactMixin):
     """Complete forecast output contract backing ``data/outputs/forecast_29n.json``."""
 
     metadata: ForecastMetadata
@@ -2572,17 +2671,6 @@ class ForecastBundle:
             "pollster_scorecard": list(self.pollster_scorecard),
             "sim_sample": list(self.sim_sample),
         }
-
-    @classmethod
-    def load_json(cls, path: Path) -> ForecastBundle:
-        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
-
-    def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2728,7 +2816,7 @@ class TierCalibrationBucket:
 
 
 @dataclass(frozen=True, slots=True)
-class BacktestSummary:
+class BacktestSummary(JsonArtifactMixin):
     """Complete out-of-sample backtest summary backing ``data/outputs/backtest_summary.json``."""
 
     elections: tuple[str, ...]
@@ -2801,20 +2889,9 @@ class BacktestSummary:
             "per_election": dict(self.per_election),
         }
 
-    @classmethod
-    def load_json(cls, path: Path) -> BacktestSummary:
-        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
-
-    def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
 
 @dataclass(frozen=True, slots=True)
-class PollsterRatingRecord:
+class PollsterRatingRecord(SchemaModel):
     """Typed row for ``data/outputs/pollster_ratings.csv``."""
 
     pollster: str
@@ -2830,6 +2907,45 @@ class PollsterRatingRecord:
     delta_VOX: float
     delta_FA: float
     delta_PODEMOS: float
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.pollster, "pollster")
+        if _require_int(self.n_elections, "n_elections") < 0:
+            raise SchemaValidationError("n_elections must be >= 0")
+        if _require_int(self.n_polls_2026, "n_polls_2026") < 0:
+            raise SchemaValidationError("n_polls_2026 must be >= 0")
+        if _require_float(self.shrunk_mae, "shrunk_mae") < 0.0:
+            raise SchemaValidationError("shrunk_mae must be >= 0.0")
+        g = _require_non_empty_str(self.grade, "grade")
+        if g not in {"A", "B", "C"}:
+            raise SchemaValidationError(f"Pollster grade must be in {{'A','B','C'}}, got {g!r}")
+        if _require_float(self.grade_weight, "grade_weight") <= 0.0:
+            raise SchemaValidationError("grade_weight must be > 0.0")
+        if _require_float(self.herding_ratio, "herding_ratio") < 0.0:
+            raise SchemaValidationError("herding_ratio must be >= 0.0")
+        if _require_float(self.herding_penalty, "herding_penalty") <= 0.0:
+            raise SchemaValidationError("herding_penalty must be > 0.0")
+        for attr in ("delta_PP", "delta_PSOE", "delta_VOX", "delta_FA", "delta_PODEMOS"):
+            _require_float(getattr(self, attr), attr)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PollsterRatingRecord:
+        d = _require_mapping(data, "PollsterRatingRecord")
+        return cls(
+            pollster=_require_non_empty_str(d.get("pollster"), "pollster"),
+            n_elections=_require_int(d.get("n_elections"), "n_elections"),
+            n_polls_2026=_require_int(d.get("n_polls_2026"), "n_polls_2026"),
+            shrunk_mae=_require_float(d.get("shrunk_mae"), "shrunk_mae"),
+            grade=_require_non_empty_str(d.get("grade"), "grade"),
+            grade_weight=_require_float(d.get("grade_weight"), "grade_weight"),
+            herding_ratio=_require_float(d.get("herding_ratio"), "herding_ratio"),
+            herding_penalty=_require_float(d.get("herding_penalty"), "herding_penalty"),
+            delta_PP=_require_float(d.get("delta_PP"), "delta_PP"),
+            delta_PSOE=_require_float(d.get("delta_PSOE"), "delta_PSOE"),
+            delta_VOX=_require_float(d.get("delta_VOX"), "delta_VOX"),
+            delta_FA=_require_float(d.get("delta_FA"), "delta_FA"),
+            delta_PODEMOS=_require_float(d.get("delta_PODEMOS"), "delta_PODEMOS"),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

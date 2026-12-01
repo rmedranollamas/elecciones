@@ -1,0 +1,111 @@
+    <!-- TAB 5: ENCUESTAS Y VALIDACIÓN -->
+    <div class="tab-panel" id="panel-encuestas" role="tabpanel" aria-labelledby="tab-encuestas" data-tab-panel="encuestas">
+      <section id="sec-tendencia">
+        <div class="section-head">
+          <h2>Evolución de Encuestas Nacionales (últimos 100 días)</h2>
+          <p>Bandas smoothed (P10–P90) y sondeos individuales (rombos = CIS, círculos = resto de casas)</p>
+        </div>
+        <div class="card">
+          <div class="chip-toggles" id="trend-toggles"></div>
+          <div class="svg-box">
+            <svg id="trend-svg" viewBox="0 0 920 330" role="img" aria-label="Gráfico de tendencia electoral"></svg>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-encuestadoras">
+        <div class="section-head">
+          <h2>Índice de Precisión y Sesgos de Casa ("House Effects")</h2>
+          <input class="search-box" id="pollster-search" type="search" placeholder="Filtrar encuestadora…" aria-label="Filtrar encuestadora" />
+        </div>
+        <div class="card">
+          <div class="table-scroll-hint">Desliza horizontalmente para ver los sesgos de casa →</div>
+          <div class="table-wrap">
+            <table id="pollster-table" class="sticky-col-table">
+              <thead>
+                <tr>
+                  <th class="sortable" data-sort="pollster" role="button" tabindex="0">Encuestadora ↕</th>
+                  <th class="sortable" data-sort="grade" role="button" tabindex="0">Grado ↕</th>
+                  <th class="num sortable" data-sort="n_elections" role="button" tabindex="0">Elecc. ↕</th>
+                  <th class="num sortable" data-sort="n_polls_2026" role="button" tabindex="0">2026 ↕</th>
+                  <th class="num sortable" data-sort="shrunk_mae" role="button" tabindex="0">MAE enc. ↕</th>
+                  <th class="num sortable" data-sort="herding_ratio" role="button" tabindex="0">Herding ↕</th>
+                  <th class="num sortable" data-sort="delta_PP" role="button" tabindex="0">&Delta;PP ↕</th>
+                  <th class="num sortable" data-sort="delta_PSOE" role="button" tabindex="0">&Delta;PSOE ↕</th>
+                  <th class="num sortable" data-sort="delta_VOX" role="button" tabindex="0">&Delta;VOX ↕</th>
+                  <th class="num sortable" data-sort="delta_FA" role="button" tabindex="0">&Delta;FA ↕</th>
+                  <th class="num sortable" data-sort="delta_PODEMOS" role="button" tabindex="0">&Delta;PODEMOS ↕</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-backtest">
+        <div class="section-head">
+          <h2>Validación Fuera de Muestra LOOCV (2015-D a 2023-J)</h2>
+          <div class="seg-group" id="bt-horizon-toggle">
+            <button type="button" class="seg-btn active" data-hor="global">Global</button>
+            <button type="button" class="seg-btn" data-hor="T-15d">T-15d</button>
+            <button type="button" class="seg-btn" data-hor="T-6d">T-6d</button>
+            <button type="button" class="seg-btn" data-hor="T-1d">T-1d</button>
+          </div>
+        </div>
+
+        <div id="backtest-container">
+          {% if not has_backtest %}
+          <div class="card"><p class="muted" style="margin:0;">No se encontró <code>backtest_summary.json</code>. Ejecuta <code>elecciones backtest</code> para generar métricas de calibración.</p></div>
+          {% else %}
+          <div class="grid-2-eq">
+            <div class="card">
+              <h3 class="card-title">Comparativa de Motores (260 carreras provinciales · 1.750 escaños)</h3>
+              <div class="table-scroll-hint">Desliza horizontalmente para ver coberturas →</div>
+              <div class="table-wrap">
+                <table id="bt-models-table" class="sticky-col-table">
+                  <thead>
+                    <tr>
+                      <th>Motor</th>
+                      <th class="num">MAE Voto P/N</th>
+                      <th class="num">MAE Esc. P/N</th>
+                      <th class="num">Brier / Log</th>
+                      <th class="num">Cov Voto 80/95 (P)</th>
+                      <th class="num">Cov Voto 80/95 (N)</th>
+                      <th class="num">Cov Esc. 80/95 (N)</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+              <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;" id="bt-cal-params"></div>
+            </div>
+
+            <div class="card">
+              <h3 class="card-title">Calibración Empírica por Niveles de Certidumbre</h3>
+              <div id="bt-tiers-bars"></div>
+              <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
+                <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Error fuera de muestra por convocatoria histórica</h4>
+                <div class="table-scroll-hint">Desliza horizontalmente para ver métricas →</div>
+                <div class="table-wrap">
+                  <table id="bt-elections-table" class="sticky-col-table">
+                    <thead>
+                      <tr>
+                        <th>Elección</th>
+                        <th class="num">MAE Voto P/N</th>
+                        <th class="num">MAE Esc. P/N</th>
+                        <th class="num">Brier</th>
+                        <th class="num">Cov Voto 80/95 (P)</th>
+                        <th class="num">Cov Esc. 80/95 (N)</th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+          {% endif %}
+        </div>
+      </section>
+    </div>

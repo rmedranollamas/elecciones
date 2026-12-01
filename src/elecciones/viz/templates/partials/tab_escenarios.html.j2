@@ -1,0 +1,89 @@
+    <!-- TAB 2: ESCENARIOS Y MAYORÍAS -->
+    <div class="tab-panel" id="panel-escenarios" role="tabpanel" aria-labelledby="tab-escenarios" data-tab-panel="escenarios">
+      <section id="sec-escenarios">
+        <div class="section-head">
+          <div>
+            <h2>Escaños de PP y Vox en las {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} Simulaciones del Modelo</h2>
+            <p>Distribución completa de escenarios políticos y probabilidad de mayorías parlamentarias</p>
+          </div>
+          <div class="seg-group" id="hist-mode-toggle" aria-label="Vista del histograma">
+            <button type="button" class="seg-btn active" data-histmode="scenarios">Por escaños (5 escenarios)</button>
+            <button type="button" class="seg-btn" data-histmode="vote">Por voto PP+Vox (%)</button>
+          </div>
+        </div>
+
+        <!-- SUB-VIEW A: SEAT-BINNED 5-SCENARIO HISTOGRAM -->
+        <div class="hist-view-panel active" id="hist-view-scenarios">
+          <div class="grid-2-hist">
+            <div class="card hist-card">
+              <div class="hist-header">
+                <div>
+                  <h3 class="hist-title">Escaños de PP y Vox en las simulaciones del modelo</h3>
+                  <p class="hist-sub">Cada barra agrupa las simulaciones por escaños de PP (+UPN-PP) y Vox; el color indica el escenario político.</p>
+                </div>
+                <button type="button" class="btn-outline hist-focus-btn" id="btn-scen-clear-focus">Mostrar los 5 escenarios</button>
+              </div>
+              <div class="svg-box hist-svg-wrap">
+                <svg id="scenario-hist-svg" viewBox="0 0 680 435" role="img" aria-label="Histograma de escaños de PP y Vox clasificado en cinco escenarios políticos"></svg>
+              </div>
+              <div class="hist-footer">
+                <span>Pasa el cursor por las barras para ver cada tramo · Pulsa una etiqueta para resaltar y filtrar</span>
+                <span class="tabular">Corte {{ freshness.as_of_human }} · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
+              </div>
+            </div>
+
+            <div class="card maj-breakdown-card">
+              <div>
+                <h3 class="card-title">Los cinco escenarios (mutuamente excluyentes)</h3>
+                <div class="maj-list" id="scenario-breakdown"></div>
+              </div>
+              <div class="maj-insight-box" id="scenario-insight"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-VIEW B: VOTE-SHARE MAJORITY HISTOGRAM -->
+        <div class="hist-view-panel" id="hist-view-vote">
+          <div id="sec-mayorias">
+            <div class="grid-2-hist">
+              <div class="card hist-card">
+                <div class="hist-header">
+                  <div>
+                    <h3 class="hist-title">Probabilidad de cada mayoría</h3>
+                    <p class="hist-sub">Simulaciones según el voto de PP y Vox; el color indica qué bloque suma mayoría.</p>
+                  </div>
+                  <button type="button" class="btn-outline hist-focus-btn" id="btn-hist-clear-focus">Mostrar todos los bloques</button>
+                </div>
+                <div class="svg-box hist-svg-wrap">
+                  <svg id="majority-hist-svg" viewBox="0 0 680 435" role="img" aria-label="Histograma de simulaciones de mayoría según el voto de PP y Vox"></svg>
+                </div>
+                <div class="hist-footer">
+                  <span>Toca o pasa el cursor por las barras para ver el desglose exacto · Pulsa una etiqueta para resaltar</span>
+                  <span class="tabular">Modelo electoral 29-N · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
+                </div>
+              </div>
+
+              <div class="card maj-breakdown-card">
+                <div>
+                  <h3 class="card-title">Desglose de las cinco mayorías (mutuamente excluyentes)</h3>
+                  <div class="maj-list" id="majority-breakdown"></div>
+                </div>
+                <div class="maj-insight-box" id="majority-insight"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- REPRESENTATIVE SCENARIO SIMULATION CARDS -->
+      <section id="sec-escenarios-cards">
+        <div class="section-head">
+          <div>
+            <h2>Simulaciones Representativas por Escenario</h2>
+            <p>Resultados reales extraídos del modelo Monte Carlo (medoide típico + 4 tiradas alternativas por escenario)</p>
+          </div>
+        </div>
+        <div class="scenario-filter-bar" id="scenario-filter-bar" role="group" aria-label="Filtrar escenario"></div>
+        <div class="scenario-cards-grid" id="scenario-cards-grid"></div>
+      </section>
+    </div>

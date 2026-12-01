@@ -10,7 +10,7 @@ import math
 import re
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
@@ -253,11 +253,24 @@ def _load_ratings_csv(
     return rows if rows else list(fallback_scorecard)
 
 
+_ALLOWED_NATIONAL_KEYS: Final[tuple[str, ...]] = (
+    "vote_shares",
+    "seats",
+    "stage1_comparison",
+    "stage1_by_mode",
+    "counterfactual_stage2",
+    "cis_sensitivity",
+    "party_meta",
+    "constituency_meta",
+    "covariance_config",
+)
+
+
 def _compact_constituency_dict(
     con_dict: dict[str, Any],
     validos_prior: int,
 ) -> dict[str, Any]:
-    """Keep full active-party constituency data while omitting inactive zeros cleanly."""
+    """Keep active-party constituency data while pruning client-recomputable arrays."""
     pp = dict(con_dict.get("party_projections", {}))
     fs_raw = dict(con_dict.get("final_shares", {}))
     active_fs = {
@@ -265,11 +278,11 @@ def _compact_constituency_dict(
         for k, v in fs_raw.items()
         if (k in pp) or float(v) > 0.0
     }
-    slots = [
-        s
+    en_juego_count = sum(
+        1
         for s in con_dict.get("seat_slots", [])
-        if float(s.get("prob", 0.0)) >= 0.05
-    ]
+        if str(s.get("tier", "")) == "en_juego"
+    )
     return {
         "cpro": con_dict["cpro"],
         "name": con_dict["name"],
@@ -280,8 +293,7 @@ def _compact_constituency_dict(
         "validos_prior": int(validos_prior),
         "final_shares": active_fs,
         "party_projections": pp,
-        "seat_slots": slots,
-        "dhondt_quotients": dict(con_dict.get("dhondt_quotients", {})),
+        "en_juego_count": en_juego_count,
         "last_seat_battle": dict(con_dict.get("last_seat_battle", {})),
     }
 
@@ -339,12 +351,19 @@ def build_dashboard_payload(
     else:
         blackout_phase = "pre"
     meta_dict["blackout_phase"] = blackout_phase
+    meta_dict["post_election_archival"] = blackout_phase == "post"
     meta_dict["blackout_start_cet"] = BLACKOUT_START_CET.isoformat()
     meta_dict["blackout_end_cet"] = BLACKOUT_END_CET.isoformat()
 
+    compact_national = {
+        k: bundle.national[k]
+        for k in _ALLOWED_NATIONAL_KEYS
+        if k in bundle.national
+    }
+
     return {
         "metadata": meta_dict,
-        "national": dict(bundle.national),
+        "national": compact_national,
         "tier_totals": dict(bundle.tier_totals),
         "trend_series": dict(bundle.trend_series),
         "constituencies": compact_consts,
@@ -385,8 +404,11 @@ def generate_dashboard(
         except (json.JSONDecodeError, SchemaValidationError):
             backtest = None
 
-    resolved_ratings = ratings_path or (get_outputs_dir() / "pollster_ratings.csv")
-    ratings_rows = _load_ratings_csv(resolved_ratings, bundle.pollster_scorecard)
+    ratings_rows = (
+        _load_ratings_csv(ratings_path, bundle.pollster_scorecard)
+        if ratings_path is not None
+        else None
+    )
 
     payload = build_dashboard_payload(
         bundle,
