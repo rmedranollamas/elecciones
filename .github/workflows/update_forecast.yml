@@ -1,4 +1,4 @@
-name: Update 29-N Forecast & Pages
+name: Update Poll Tracker & Pages
 
 on:
   schedule:
@@ -7,12 +7,16 @@ on:
     - cron: "17 19 * * *"
   workflow_dispatch:
     inputs:
+      cycle:
+        description: "Electoral cycle ('next' continuous tracker or '2026-11' replay)"
+        type: string
+        default: "next"
       offline:
         description: "Run using cached/committed CSV snapshots instead of live HTTP"
         type: boolean
         default: false
       force_during_blackout:
-        description: "Bypass LOREG Art. 69.7 blackout guard (manual local debugging only)"
+        description: "Bypass LOREG Art. 69.7 blackout guard when running 2026-11 replay"
         type: boolean
         default: false
 
@@ -34,16 +38,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check LOREG Art. 69.7 blackout window (2026-11-24 00:00 CET to 2026-11-29 20:00 CET)
+      - name: Check cycle blackout guard
         id: blackout
         run: |
+          CYCLE="${{ inputs.cycle || 'next' }}"
           NOW_CET=$(TZ=Europe/Madrid date +"%Y-%m-%dT%H:%M:%S")
-          echo "Madrid timestamp: $NOW_CET"
-          if [[ "${{ inputs.force_during_blackout }}" != "true" ]] && \
+          echo "Target cycle: $CYCLE | Madrid timestamp: $NOW_CET"
+          if [[ "$CYCLE" == "2026-11" ]] && \
+             [[ "${{ inputs.force_during_blackout }}" != "true" ]] && \
              [[ "$NOW_CET" > "2026-11-23T23:59:59" ]] && \
              [[ "$NOW_CET" < "2026-11-29T20:00:00" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "LOREG Art. 69.7 blackout active — skipping automated poll fetch & publication."
+            echo "LOREG Art. 69.7 blackout active for 2026-11 — skipping publication."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -60,13 +66,14 @@ jobs:
           uv python install 3.11
           uv sync --frozen
 
-      - name: Run full 29-N pipeline
+      - name: Run full tracker pipeline
         if: steps.blackout.outputs.skip != 'true'
         run: |
+          CYCLE="${{ inputs.cycle || 'next' }}"
           if [[ "${{ inputs.offline }}" == "true" ]]; then
-            uv run elecciones run-all --offline
+            uv run elecciones run-all --cycle "$CYCLE" --offline
           else
-            uv run elecciones run-all
+            uv run elecciones run-all --cycle "$CYCLE"
           fi
 
       - name: Commit updated data snapshots and docs dashboard
@@ -74,9 +81,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/polls data/metadata/coalition_transfers.json data/outputs docs/index.html
+          git add data/polls data/elections/congress_2026_11.csv data/metadata/coalition_transfers.json data/outputs docs/index.html
           if ! git diff --cached --quiet; then
-            git commit -m "chore(data): update 29-N polls, forecast & dashboard [skip ci]"
+            git commit -m "chore(data): update poll tracker, ratings & dashboard [skip ci]"
             git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           else

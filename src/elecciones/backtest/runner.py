@@ -22,6 +22,7 @@ import numpy as np
 
 from elecciones.config import (
     BACKTEST_DEFAULT_N_SIMS,
+    BLACKOUT_CUTOFF_DATE_2026,
     DEFAULT_HYPERPARAMETERS,
     HISTORICAL_ELECTION_DATES,
     SIMULATION_SEED,
@@ -508,39 +509,51 @@ def run_backtest(
     output_path: Path | None = None,
     write_output: bool = True,
 ) -> BacktestSummary:
-    """Execute strict LOOCV backtest across 2015-D .. 2023-J (260 races) and save summary."""
+    """Execute strict LOOCV backtest across 2015-D .. 2026-N and save summary."""
     polls_root = polls_dir or get_polls_dir()
     elec_root = elections_dir or get_elections_dir()
     meta_root = metadata_dir or get_metadata_dir()
     consts = load_constituencies_catalog(meta_root / "constituencies_2026.json")
 
     hist_polls = load_national_polls(polls_root / "national_2015_2023.csv")
+    p26_csv = polls_root / "national_2026.csv"
+    polls_2026_all = load_national_polls(p26_csv) if p26_csv.is_file() else []
     sorted_horizons = sorted({int(h) for h in horizons if int(h) >= 0}, reverse=True)
     if not sorted_horizons:
         raise ValueError("horizons must contain at least one non-negative integer")
 
     cached_cases: list[_CaseCache] = []
-    election_ids = tuple(HISTORICAL_ELECTION_DATES.keys())
+    election_ids = tuple(
+        eid
+        for eid in HISTORICAL_ELECTION_DATES
+        if eid != "2026-11"
+        or (polls_2026_all and (elec_root / "congress_2026_11.csv").is_file())
+    )
 
     for eid in election_ids:
         edate = HISTORICAL_ELECTION_DATES[eid]
-        # Strictly causal ratings: exclude held-out eid, all future elections, and 2026 polls
+        # Strictly causal ratings: exclude held-out eid and all future elections
         causal_excluded = [e for e, d in HISTORICAL_ELECTION_DATES.items() if d >= edate]
-        ratings_eid = compute_pollster_ratings(
-            historical_polls=hist_polls,
-            polls_2026=[],
-            elections_dir=elec_root,
-            polls_dir=polls_root,
-            hyperparams=hyperparams,
-            exclude_election_ids=causal_excluded,
-        )
-        epolls = [p for p in hist_polls if p.election_id == eid]
         act_rows = {
             r.cpro: r for r in load_congress_results(eid, elections_dir=elec_root)
         }
+        epolls = (
+            [p for p in polls_2026_all if p.fieldwork_end <= BLACKOUT_CUTOFF_DATE_2026]
+            if eid == "2026-11"
+            else [p for p in hist_polls if p.election_id == eid]
+        )
 
         for h in sorted_horizons:
             as_of = edate - timedelta(days=h)
+            ratings_eid = compute_pollster_ratings(
+                historical_polls=hist_polls,
+                polls_2026=epolls if eid == "2026-11" else [],
+                elections_dir=elec_root,
+                polls_dir=polls_root,
+                hyperparams=hyperparams,
+                exclude_election_ids=causal_excluded,
+                as_of=as_of if eid == "2026-11" else None,
+            )
             k_s1 = run_stage1(
                 epolls,
                 as_of,

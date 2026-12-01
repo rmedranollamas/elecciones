@@ -357,3 +357,101 @@ def test_post_2023_sumar_split_causal_trend_series_and_kish_ess() -> None:
     ss = smooth_state_space(polls_26, BLACKOUT_CUTOFF_DATE_2026)
     assert 8.0 < ss.n_effective_polls < float(ss.n_polls_used)
 
+
+def test_pollster_ratings_2026_weighting_and_signed_bias_preservation() -> None:
+    from statistics import fmean
+
+    post_ratings = compute_pollster_ratings(as_of=date(2026, 12, 1))
+    pre_ratings = compute_pollster_ratings(as_of=date(2026, 11, 23))
+
+    by_post = {r.pollster: r for r in post_ratings}
+    by_pre = {r.pollster: r for r in pre_ratings}
+
+    # Post-29N includes 6th election for firms covered in 2026-11 while pre-29N excludes it
+    assert by_post["40dB"].n_polls_2026 > 0
+    assert by_post["40dB"].n_elections == by_pre["40dB"].n_elections + 1
+    assert by_post["CIS"].n_elections == 6
+    assert by_pre["CIS"].n_elections == 5
+
+    # Systematic signed bias across active houses is preserved (not zero-sum centered away)
+    active_non_cis = [
+        r
+        for r in post_ratings
+        if r.n_polls_2026 > 0 and r.pollster != "CIS" and r.grade in {"A", "B"}
+    ]
+    assert len(active_non_cis) >= 8
+    assert fmean(r.delta_VOX for r in active_non_cis) > 0.5
+    assert fmean(r.delta_PP for r in active_non_cis) < -0.3
+
+    # 1-poll newcomers must stay shrunk toward anchor below Grade-A multi-election houses
+    assert by_post["40dB"].grade == "A"
+    if "Convergent Opinion" in by_post:
+        co = by_post["Convergent Opinion"]
+        assert co.grade in {"B", "C"}
+        assert co.shrunk_mae > 1.35
+        assert co.grade_weight < by_post["40dB"].grade_weight
+
+
+def test_tracker_next_cycle_nowcast_with_anchor_and_dec_poll() -> None:
+    from elecciones.ingest import load_congress_results
+    from elecciones.models.kernel_aggregator import build_29n_baseline_poll
+    from elecciones.models.simulator import run_forecast_simulation
+
+    ratings = compute_pollster_ratings(as_of=date(2026, 12, 1))
+    anchor = build_29n_baseline_poll()
+    assert abs(sum(anchor.party_shares.values()) - 0.9765) < 0.03
+
+    # Day-0: pure baseline anchor, target_election_date == as_of (rolling nowcast)
+    s1_day0 = run_stage1(
+        [anchor],
+        date(2026, 12, 1),
+        engine="ensemble",
+        election_id="next",
+        ratings=ratings,
+        compute_cis_sensitivity=False,
+    )
+    assert s1_day0.target_election_date == date(2026, 12, 1)
+    assert s1_day0.n_polls_used == 0
+    assert abs(s1_day0.mean_shares["PP"] - anchor.party_shares["PP"]) < 0.005
+    assert abs(s1_day0.mean_shares["VOX"] - anchor.party_shares["VOX"]) < 0.005
+    assert s1_day0.trend_series["dates"][0] >= "2026-11-29"
+
+    # Adding a synthetic Dec poll with exact 29-N raw shares nudges Vox down due to +1.1pp Vox bias
+    dec_poll = PollRecord(
+        election_id="next",
+        pollster="40dB",
+        media="El País",
+        fieldwork_start=date(2026, 12, 2),
+        fieldwork_end=date(2026, 12, 4),
+        sample_size=2000,
+        turnout=None,
+        is_cis=False,
+        party_shares=dict(anchor.party_shares),
+    )
+    s1_dec = run_stage1(
+        [anchor, dec_poll],
+        date(2026, 12, 5),
+        engine="ensemble",
+        election_id="next",
+        ratings=ratings,
+        compute_cis_sensitivity=False,
+    )
+    assert s1_dec.n_polls_used == 1
+    assert s1_dec.mean_shares["VOX"] < anchor.party_shares["VOX"]
+    assert s1_dec.trend_series["dates"][0] >= "2026-11-29"
+
+    # End-to-end tracker simulation inherits exact 29-N blank_share and post-29N trend bounds
+    c26 = load_congress_results("2026-11")
+    expected_blank = sum(r.blancos for r in c26) / sum(r.validos for r in c26)
+    bundle = run_forecast_simulation(
+        as_of=date(2026, 12, 1),
+        cycle="next",
+        engine="ensemble",
+        n_sims=400,
+        write_output=False,
+    )
+    assert bundle.trend_series["dates"][0] >= "2026-11-29"
+    ens_blank = bundle.national["stage1_comparison"]["ensemble"]["blank_share"]
+    assert abs(ens_blank - expected_blank) < 0.001
+
+

@@ -25,7 +25,10 @@ from typing import Any, Final
 import numpy as np
 
 from elecciones.config import (
+    CURRENT_BASELINE_ELECTION_ID,
+    CURRENT_TRACKER_CYCLE_ID,
     DEFAULT_HYPERPARAMETERS,
+    TRACKER_CYCLE_START_DATE,
     ModelHyperparameters,
     get_elections_dir,
     get_metadata_dir,
@@ -555,8 +558,9 @@ def build_ipf_national_targets(
 
     tracked_set: set[int] = set()
     if (
-        election_id == "2026-11"
+        election_id in {"2026-11", CURRENT_TRACKER_CYCLE_ID}
         and "PP" in stage1_mean
+        and "UPN_PP" not in stage1_mean
         and "PP" in p_idx
         and "UPN_PP" in p_idx
         and nat_prior[p_idx["UPN_PP"]] > 0.0
@@ -569,10 +573,32 @@ def build_ipf_national_targets(
         target[j_upn] = float(stage1_mean["PP"]) * (1.0 - share_pp)
         tracked_set.update((j_pp, j_upn))
 
+    if (
+        election_id == CURRENT_TRACKER_CYCLE_ID
+        and "FA" in stage1_mean
+        and "FA" in p_idx
+        and nat_prior[p_idx["FA"]] > 0.0
+    ):
+        split_members = [
+            p
+            for p in ("FA", "ARA_MES", "UPC")
+            if p in p_idx and nat_prior[p_idx[p]] > 0.0 and (p == "FA" or p not in stage1_mean)
+        ]
+        if len(split_members) > 1:
+            group_sum = sum(float(nat_prior[p_idx[p]]) for p in split_members)
+            if group_sum > 1e-12:
+                fa_tot = float(stage1_mean["FA"])
+                for p in split_members:
+                    jp = p_idx[p]
+                    target[jp] = fa_tot * (float(nat_prior[jp]) / group_sum)
+                    tracked_set.add(jp)
+
     for party, val in stage1_mean.items():
         if party == "OTROS":
             continue
         if party == "PP" and "PP" in p_idx and p_idx["PP"] in tracked_set:
+            continue
+        if party == "FA" and "FA" in p_idx and p_idx["FA"] in tracked_set:
             continue
         j = p_idx.get(party)
         if j is not None and nat_prior[j] > 0.0 and val > 0.0:
@@ -1138,6 +1164,195 @@ def project_2026_provinces(
     )
 
 
+def project_tracker_provinces(
+    stage1_mean: Mapping[str, float],
+    as_of: date,
+    *,
+    blank_nat: float = 0.0127,
+    constituencies: ConstituenciesCatalog | None = None,
+    parties: PartiesCatalog | None = None,
+    baseline_results: Sequence[ConstituencyElectionResult] | None = None,
+    regional_polls: Sequence[RegionalPollRecord] | None = None,
+    ratings: Sequence[PollsterRatingRecord] | None = None,
+    hyperparams: ModelHyperparameters = DEFAULT_HYPERPARAMETERS,
+    elections_dir: Path | None = None,
+    polls_dir: Path | None = None,
+    metadata_dir: Path | None = None,
+    apply_shrinkage: bool = True,
+) -> Stage2Projection:
+    """Project post-29-N ongoing tracker Stage 1 support across all 52 provinces.
+
+    Uses verified 29-N provincial results (``congress_2026_11.csv``) directly as the
+    52-district baseline (avoiding stale pre-29N CIS #3584 shrinkage), rakes onto
+    ``stage1_mean`` via masked IPF, and optionally incorporates post-29N regional
+    or provincial polls (``fieldwork_end >= 2026-11-30``).
+    """
+    meta_root = metadata_dir or get_metadata_dir()
+    elec_root = elections_dir or get_elections_dir()
+    polls_root = polls_dir or get_polls_dir()
+
+    consts = constituencies or load_constituencies_catalog(meta_root / "constituencies_2026.json")
+    party_cat = parties or load_parties_catalog(meta_root / "parties_2026.json")
+    party_ids = party_cat.party_ids()
+    cpros = ALL_CPROS
+
+    base_list = baseline_results or load_congress_results(
+        CURRENT_BASELINE_ELECTION_ID,
+        elections_dir=elec_root,
+    )
+    base_by_cpro = {r.cpro: r for r in base_list}
+
+    n_c, n_p = len(cpros), len(party_ids)
+    active_mask = np.array(party_cat.mask_matrix(cpros), dtype=bool)
+    prior_mat = np.zeros((n_c, n_p), dtype=np.float64)
+    blank_vec = np.zeros(n_c, dtype=np.float64)
+    turnout_mean = np.zeros(n_c, dtype=np.float64)
+    censo_vec = np.zeros(n_c, dtype=np.float64)
+
+    for i, cpro in enumerate(cpros):
+        rb = base_by_cpro[cpro]
+        val = max(1.0, float(rb.validos))
+        censo_vec[i] = float(rb.censo)
+        turnout_mean[i] = min(0.95, max(0.35, val / max(1.0, float(rb.censo))))
+        blank_vec[i] = min(0.04, max(0.002, float(rb.blancos) / val))
+        pv = rb.party_votes
+
+        row = np.zeros(n_p, dtype=np.float64)
+        for j, p in enumerate(party_ids):
+            if not active_mask[i, j]:
+                continue
+            row[j] = max(1e-5, float(pv.get(p, 0)) / val)
+        prior_mat[i] = _exact_normalize_row(row, active_mask[i], float(blank_vec[i]))
+
+    exp_valid = censo_vec * turnout_mean
+    turnout_weights = exp_valid / float(exp_valid.sum())
+
+    cur_blank_nat = float(turnout_weights @ blank_vec)
+    if cur_blank_nat > 0.0:
+        blank_vec = np.clip(blank_vec * (blank_nat / cur_blank_nat), 0.002, 0.04)
+    eff_blank_nat = float(turnout_weights @ blank_vec)
+    prior_mat = _exact_normalize_matrix(prior_mat, active_mask, blank_vec)
+
+    target_nat_dict, _ = build_ipf_national_targets(
+        party_ids,
+        prior_mat,
+        turnout_weights,
+        stage1_mean,
+        eff_blank_nat,
+        election_id=CURRENT_TRACKER_CYCLE_ID,
+    )
+    target_vec = np.array([target_nat_dict[p] for p in party_ids], dtype=np.float64)
+
+    pre_mat, max_err = rake_provincial_ipf(
+        prior_mat,
+        active_mask,
+        blank_vec,
+        turnout_weights,
+        target_vec,
+        tracked_indices=None,
+        n_iters=hyperparams.stage2_ipf_iters,
+    )
+
+    if regional_polls is None and apply_shrinkage:
+        reg_csv = polls_root / "regional_tracker.csv"
+        regional_polls = load_regional_polls(reg_csv) if reg_csv.is_file() else []
+
+    eligible_reg = (
+        [
+            rp
+            for rp in regional_polls
+            if rp.fieldwork_end >= TRACKER_CYCLE_START_DATE
+            and rp.fieldwork_end <= as_of
+            and (rp.pub_date is None or rp.pub_date <= as_of)
+        ]
+        if (apply_shrinkage and regional_polls)
+        else []
+    )
+
+    if eligible_reg:
+        ratings_map = {r.pollster: r for r in ratings} if ratings else {}
+        final_mat, cis_ws, reg_ws = shrink_provinces_with_cis_and_regional_polls(
+            pre_mat,
+            active_mask,
+            blank_vec,
+            turnout_weights,
+            party_ids,
+            consts,
+            as_of,
+            cis_prov=None,
+            regional_polls=eligible_reg,
+            ratings_map=ratings_map,
+            hyperparams=hyperparams,
+        )
+    else:
+        final_mat = pre_mat.copy()
+        cis_ws = np.zeros(n_c, dtype=np.float64)
+        reg_ws = np.zeros(n_c, dtype=np.float64)
+
+    pre_nat = turnout_weights @ pre_mat
+    post_nat = turnout_weights @ final_mat
+
+    consts_map = consts.by_cpro()
+    districts: dict[str, Stage2DistrictResult] = {}
+    codautos = tuple(consts_map[c].codauto for c in cpros)
+    seats_vec = np.array([consts_map[c].seats_2026 for c in cpros], dtype=np.int32)
+    city_vec = np.array([c in AUTONOMOUS_CITY_CPROS for c in cpros], dtype=bool)
+
+    for i, cpro in enumerate(cpros):
+        con = consts_map[cpro]
+        b_i = float(blank_vec[i])
+        prior_d = {party_ids[j]: float(prior_mat[i, j]) for j in range(n_p)}
+        pre_d = {party_ids[j]: float(pre_mat[i, j]) for j in range(n_p)}
+        fin_d = {party_ids[j]: float(final_mat[i, j]) for j in range(n_p)}
+        if abs(district_simplex_sum(pre_d, b_i) - 1.0) > SIMPLEX_TOL:
+            raise SchemaValidationError(f"cpro={cpro} pre_shrinkage simplex violation")
+        if abs(district_simplex_sum(fin_d, b_i) - 1.0) > SIMPLEX_TOL:
+            raise SchemaValidationError(f"cpro={cpro} final simplex violation")
+
+        districts[cpro] = Stage2DistrictResult(
+            cpro=cpro,
+            name=con.name,
+            codauto=con.codauto,
+            seats=con.seats_2026,
+            censo=int(round(float(censo_vec[i]))),
+            validos_prior=int(round(float(exp_valid[i]))),
+            turnout_mean=float(turnout_mean[i]),
+            turnout_weight=float(turnout_weights[i]),
+            prior_shares=prior_d,
+            pre_shrinkage_ipf_shares=pre_d,
+            pre_shrinkage_blank_share=b_i,
+            final_shares=fin_d,
+            blank_share=b_i,
+            cis_weight=float(cis_ws[i]),
+            regional_poll_weight=float(reg_ws[i]),
+        )
+
+    return Stage2Projection(
+        as_of_date=as_of,
+        election_id=CURRENT_TRACKER_CYCLE_ID,
+        party_ids=party_ids,
+        cpros=cpros,
+        codautos=codautos,
+        districts=districts,
+        stage1_targets={k: float(v) for k, v in stage1_mean.items()},
+        target_national=target_nat_dict,
+        pre_shrinkage_national={party_ids[j]: float(pre_nat[j]) for j in range(n_p)},
+        post_shrinkage_national={party_ids[j]: float(post_nat[j]) for j in range(n_p)},
+        ipf_max_marginal_err=max_err,
+        active_mask=active_mask,
+        turnout_weights=turnout_weights,
+        prior_matrix=prior_mat,
+        pre_shrinkage_matrix=pre_mat,
+        pre_shrinkage_blank=blank_vec,
+        final_matrix=final_mat,
+        final_blank=blank_vec.copy(),
+        censo_vec=censo_vec,
+        turnout_mean_vec=turnout_mean,
+        seats_vec=seats_vec,
+        city_vec=city_vec,
+    )
+
+
 def project_historical_provinces(
     election_id: str,
     stage1_mean: Mapping[str, float],
@@ -1165,6 +1380,7 @@ def project_historical_provinces(
         "2019-04": "2016-06",
         "2019-11": "2019-04",
         "2023-07": "2019-11",
+        "2026-11": "2023-07",
     }
     prev_eid = prev_map.get(election_id)
     prev_rows = (
@@ -1243,6 +1459,10 @@ def project_historical_provinces(
                     base = 0.45 * (pv.get("NA_SUMA", 0) / p_val)
                 elif p == "TERUEL_EXISTE" and pv.get(p, 0) == 0:
                     base = 0.02 if cpro != "44" else 0.15
+                elif p == "UPN_PP" and election_id == "2026-11" and cpro == "31":
+                    base = (pv.get("PP", 0) + pv.get("UPN", 0)) / p_val
+                elif p in {"FA", "ARA_MES", "UPC", "COMPROMIS_FV"} and election_id == "2026-11":
+                    base = pv.get("SUMAR", 0) / p_val
                 else:
                     base = pv.get(p, 0) / p_val
                 row[j] = max(0.004 if p in stage1_mean else 0.001, base)

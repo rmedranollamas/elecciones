@@ -74,7 +74,7 @@ _BRUJULA_PARTY_MAP: Final[dict[str, str]] = {
     "PNV": "PNV",
     "BNG": "BNG",
     "CC": "CCA",
-    "UPN": "UPN",
+    "UPN": "UPN_PP",
 }
 
 
@@ -87,7 +87,10 @@ def ensure_brujula_js(
     """Return local cached path for Brújula 29N data JS, fetching live when enabled."""
     cache_dir = raw_cache_dir or get_raw_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cached_files = sorted(cache_dir.glob("brujula29n_datos.*.js"))
+    cached_files = sorted(
+        cache_dir.glob("brujula29n_datos.*.js"),
+        key=lambda p: p.stat().st_mtime,
+    )
     if cached_files and (offline or not refresh_live):
         return cached_files[-1]
     if offline:
@@ -107,11 +110,19 @@ def ensure_brujula_js(
                     "Could not find datos.*.js reference in Brújula HTML"
                 )
             js_name = m.group(1)
-            js_url = f"https://brujula29n.com/en/polls/{js_name}"
-            js_resp = client.get(js_url)
-            if js_resp.status_code >= 400:
-                js_resp = client.get(f"https://brujula29n.com/{js_name}")
-            js_resp.raise_for_status()
+            js_resp = None
+            for cand_url in (
+                f"https://brujula29n.com/assets/{js_name}",
+                f"https://brujula29n.com/en/polls/{js_name}",
+                f"https://brujula29n.com/{js_name}",
+            ):
+                resp_try = client.get(cand_url)
+                if resp_try.status_code < 400:
+                    js_resp = resp_try
+                    break
+            if js_resp is None:
+                resp_try.raise_for_status()
+                raise SchemaValidationError(f"Failed fetching {js_name}")
             target = cache_dir / f"brujula29n_{js_name}"
             target.write_bytes(js_resp.content)
             return target

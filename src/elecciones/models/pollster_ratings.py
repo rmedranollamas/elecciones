@@ -21,6 +21,7 @@ import numpy as np
 
 from elecciones.config import (
     DEFAULT_HYPERPARAMETERS,
+    ELECTION_CALIBRATION_WEIGHTS,
     HISTORICAL_ELECTION_DATES,
     ModelHyperparameters,
     get_elections_dir,
@@ -69,8 +70,17 @@ def _compute_actual_national_pct(
         for p, v in r.party_votes.items():
             party_totals[p] += v
     shares = {p: 100.0 * v / total_validos for p, v in party_totals.items()}
-    # Canonical left-of-PSOE coalition bloc across historical cycles
-    if election_id == "2023-07":
+    # Canonical left-of-PSOE coalition bloc across historical cycles & 2026 alignment
+    if election_id == "2026-11":
+        # National poll tables aggregate Navarre UPN-PP into PP unless UPN_PP is split out
+        shares["PP_WITH_UPN"] = shares.get("PP", 0.0) + shares.get("UPN_PP", 0.0)
+        # Wikipedia FA column spans mainland FA + Balears Ara Més + Canarias UPC
+        shares["FA_WIKI"] = (
+            shares.get("FA", 0.0) + shares.get("ARA_MES", 0.0) + shares.get("UPC", 0.0)
+        )
+        shares["FA_FV_WIKI"] = shares["FA_WIKI"] + shares.get("COMPROMIS_FV", 0.0)
+        shares["LEFT"] = shares["FA_WIKI"]
+    elif election_id == "2023-07":
         shares["LEFT"] = shares.get("SUMAR", 0.0)
     elif election_id == "2015-12":
         shares["LEFT"] = shares.get("PODEMOS", 0.0) + shares.get("IU", 0.0)
@@ -87,6 +97,43 @@ def _extract_historical_bloc_pcts(
     """Align historical poll shares to actual national blocs for error calculation."""
     p_pct = {k: v * 100.0 for k, v in poll.party_shares.items()}
     errs: dict[str, float] = {}
+    mae_errs: dict[str, float] = {}
+
+    if election_id == "2026-11":
+        if "PP" in p_pct:
+            target_pp = (
+                actual_pct.get("PP", 0.0)
+                if "UPN_PP" in p_pct
+                else actual_pct.get("PP_WITH_UPN", actual_pct.get("PP", 0.0))
+            )
+            errs["PP"] = p_pct["PP"] - target_pp
+            mae_errs["PP"] = abs(errs["PP"])
+        for party in ("PSOE", "VOX"):
+            if party in p_pct and actual_pct.get(party, 0.0) >= 2.0:
+                errs[party] = p_pct[party] - actual_pct[party]
+                mae_errs[party] = abs(errs[party])
+
+        fa_wiki = actual_pct.get("FA_WIKI", actual_pct.get("FA", 0.0))
+        fa_fv_wiki = actual_pct.get("FA_FV_WIKI", fa_wiki + actual_pct.get("COMPROMIS_FV", 0.0))
+        if "FA" in p_pct:
+            err_fa = p_pct["FA"] - fa_wiki
+            errs["FA"] = err_fa
+            errs["LEFT"] = err_fa
+            mae_errs["FA"] = abs(err_fa)
+        elif "FA_FV" in p_pct and fa_fv_wiki > 0.0:
+            err_fafv = p_pct["FA_FV"] - fa_fv_wiki
+            err_fa_scaled = err_fafv * (fa_wiki / fa_fv_wiki)
+            errs["FA"] = err_fa_scaled
+            errs["LEFT"] = err_fa_scaled
+            mae_errs["FA_FV"] = abs(err_fafv)
+
+        # Record signed biases for Podemos and SALF without skewing >=2% major-bloc MAE denominator
+        if "PODEMOS" in p_pct:
+            errs["PODEMOS"] = p_pct["PODEMOS"] - actual_pct.get("PODEMOS", 0.0)
+        if "SALF" in p_pct:
+            errs["SALF"] = p_pct["SALF"] - actual_pct.get("SALF", 0.0)
+        return errs, mae_errs
+
     for party in ("PP", "PSOE", "VOX", "CS"):
         if party in p_pct and actual_pct.get(party, 0.0) >= 2.0:
             errs[party] = p_pct[party] - actual_pct[party]
@@ -256,6 +303,10 @@ def compute_pollster_ratings(
 
     ``shrunk_mae`` and all ``delta_*`` house-effect offsets are expressed in
     **percentage points** (``0.0..100.0`` scale) matching ``PollsterRatingRecord``.
+    When ``2026-11`` results are included (post-election / tracker mode), recency
+    weights give ``2026-11`` the dominant share (~65% for 6-cycle firms) and
+    signed absolute biases vs. election outcomes are preserved without zero-sum
+    centering away industry-wide systematic errors.
     """
     polls_root = polls_dir or get_polls_dir()
     elec_root = elections_dir or get_elections_dir()
@@ -277,23 +328,34 @@ def compute_pollster_ratings(
         p26_list = [p for p in p26_list if p.fieldwork_end <= as_of]
 
     excluded_set = set(exclude_election_ids or ())
-    eval_elections = [eid for eid in HISTORICAL_ELECTION_DATES if eid not in excluded_set]
+    eval_elections = [
+        eid
+        for eid, edate in HISTORICAL_ELECTION_DATES.items()
+        if eid not in excluded_set and (as_of is None or edate <= as_of)
+    ]
 
-    # Per-pollster per-election MAE & signed bias
+    # Per-pollster per-election MAE, evaluated poll counts & signed bias
     per_pol_el_mae: dict[str, dict[str, float]] = defaultdict(dict)
+    per_pol_el_npolls: dict[str, dict[str, int]] = defaultdict(dict)
     per_pol_el_bias: dict[str, dict[str, dict[str, float]]] = defaultdict(
         lambda: defaultdict(dict)
     )
     all_pollsters: set[str] = {p.pollster for p in p26_list}
+    evaluated_truth_elections: list[str] = []
 
     for eid in eval_elections:
         edate = HISTORICAL_ELECTION_DATES[eid]
-        actual_pct = _compute_actual_national_pct(eid, elec_root)
+        try:
+            actual_pct = _compute_actual_national_pct(eid, elec_root)
+        except FileNotFoundError:
+            actual_pct = {}
         if not actual_pct:
             continue
+        evaluated_truth_elections.append(eid)
+        source_polls = p26_list if eid == "2026-11" else hist_list
         late_by_pol: dict[str, list[PollRecord]] = defaultdict(list)
         ext_by_pol: dict[str, list[PollRecord]] = defaultdict(list)
-        for p in hist_list:
+        for p in source_polls:
             if p.election_id != eid or is_benchmark_or_excluded_pollster(p.pollster):
                 continue
             days_before = (edate - p.fieldwork_end).days
@@ -310,6 +372,7 @@ def compute_pollster_ratings(
             ov_ws = _overlap_weights_same_pollster(plist)
             mae_num = 0.0
             mae_den = 0.0
+            eval_poll_cnt = 0
             bias_num: dict[str, float] = defaultdict(float)
             bias_den: dict[str, float] = defaultdict(float)
             for idx, poll in enumerate(plist):
@@ -318,6 +381,7 @@ def compute_pollster_ratings(
                 signed_errs, abs_errs = _extract_historical_bloc_pcts(poll, eid, actual_pct)
                 if not abs_errs:
                     continue
+                eval_poll_cnt += 1
                 row_mae = sum(abs_errs.values()) / len(abs_errs)
                 mae_num += rec_w * row_mae
                 mae_den += rec_w
@@ -326,34 +390,84 @@ def compute_pollster_ratings(
                     bias_den[k] += rec_w
             if mae_den > 0.0:
                 per_pol_el_mae[pol][eid] = mae_num / mae_den
+                per_pol_el_npolls[pol][eid] = eval_poll_cnt
                 for k, num in bias_num.items():
                     if bias_den[k] > 0.0:
                         per_pol_el_bias[pol][eid][k] = num / bias_den[k]
 
-    # Compute initial shrunk MAE per pollster from historical elections
+    has_2026_truth = "2026-11" in evaluated_truth_elections and any(
+        "2026-11" in per_pol_el_mae.get(p, {}) for p in all_pollsters
+    )
+    if evaluated_truth_elections and has_2026_truth:
+        raw_w_sum = sum(
+            ELECTION_CALIBRATION_WEIGHTS.get(e, 0.15) for e in evaluated_truth_elections
+        )
+        w_scale = (len(evaluated_truth_elections) / raw_w_sum) if raw_w_sum > 0 else 1.0
+        elec_weights = {
+            e: ELECTION_CALIBRATION_WEIGHTS.get(e, 0.15) * w_scale
+            for e in evaluated_truth_elections
+        }
+    else:
+        elec_weights = {e: 1.0 for e in evaluated_truth_elections}
+
+    # Compute recency-weighted shrunk MAE & signed biases per pollster
     shrunk_mae_map: dict[str, float] = {}
     n_elec_map: dict[str, int] = {}
+    eff_n_elec_map: dict[str, float] = {}
     hist_bias_map: dict[str, dict[str, float]] = {}
     for pol in sorted(all_pollsters):
         el_maes = per_pol_el_mae.get(pol, {})
+        el_npolls = per_pol_el_npolls.get(pol, {})
         n_el = len(el_maes)
         n_elec_map[pol] = n_el
-        emp_mae = (
-            sum(el_maes.values()) / n_el if n_el > 0 else hyperparams.prior_mae_anchor
-        )
+        poll_depth = {
+            e: min(1.0, 0.20 + 0.25 * max(1, el_npolls.get(e, 1))) for e in el_maes
+        }
+        w_mae_sum = 0.0
+        v_mae_sum = 0.0
+        depth_sum = 0.0
+        for e, v in el_maes.items():
+            d_e = poll_depth[e]
+            we = elec_weights.get(e, 1.0) * d_e
+            v_mae_sum += we * v
+            w_mae_sum += we
+            depth_sum += d_e
+
+        # Prevent single-election weights >1 from inflating Empirical Bayes sample size
+        eb_n_el = min(w_mae_sum, depth_sum * (1.15 if n_el >= 2 else 1.0))
+        eff_n_elec_map[pol] = eb_n_el
+        emp_mae = (v_mae_sum / w_mae_sum) if w_mae_sum > 0.0 else hyperparams.prior_mae_anchor
         tau_r = hyperparams.eb_rating_tau
         shrunk_mae_map[pol] = (
-            n_el * emp_mae + tau_r * hyperparams.prior_mae_anchor
-        ) / (n_el + tau_r)
+            eb_n_el * emp_mae + tau_r * hyperparams.prior_mae_anchor
+        ) / (eb_n_el + tau_r)
 
         hb: dict[str, float] = {}
-        tau_h = hyperparams.eb_house_tau
-        for key in ("PP", "PSOE", "VOX", "LEFT", "PODEMOS"):
-            vals = [per_pol_el_bias[pol][e][key] for e in el_maes if key in per_pol_el_bias[pol][e]]
-            hb[key] = sum(vals) / (len(vals) + tau_h) if vals else 0.0
+        tau_h = 0.65 if has_2026_truth else hyperparams.eb_house_tau
+        for key in ("PP", "PSOE", "VOX", "LEFT", "FA", "PODEMOS"):
+            w_sum = 0.0
+            v_sum = 0.0
+            depth_cap_sum = 0.0
+            n_el_key = 0
+            for e in el_maes:
+                bias_e = per_pol_el_bias[pol][e]
+                lookup_k = "LEFT" if key == "FA" and e != "2026-11" else key
+                if lookup_k in bias_e:
+                    d_e = poll_depth[e]
+                    we = elec_weights.get(e, 1.0) * d_e
+                    v_sum += we * bias_e[lookup_k]
+                    w_sum += we
+                    depth_cap_sum += d_e
+                    n_el_key += 1
+            if w_sum > 0.0:
+                raw_bias = v_sum / w_sum
+                eff_w_bias = min(w_sum, depth_cap_sum * (1.15 if n_el_key >= 2 else 1.0))
+                hb[key] = raw_bias * (eff_w_bias / (eff_w_bias + tau_h))
+            else:
+                hb[key] = 0.0
         hist_bias_map[pol] = hb
 
-    # Reference pollsters (multi-election non-partisan, non-CIS houses) for 2026 house consensus
+    # Reference pollsters (multi-election non-partisan, non-CIS houses)
     tracked_2026_parties = ("PP", "PSOE", "VOX", "FA", "PODEMOS")
     ref_pollsters = {
         pol
@@ -389,7 +503,7 @@ def compute_pollster_ratings(
     for p in p26_list:
         polls_2026_by_pol[p.pollster].append(p)
 
-    # First pass: raw 2026 consensus residuals + herding detection
+    # Contemporaneous 2026 deviations (used when 2026-11 truth is withheld) + herding checks
     contemp_resids: dict[str, dict[str, float]] = {}
     herding_ratios: dict[str, float] = {}
     herding_penalties: dict[str, float] = {}
@@ -400,7 +514,7 @@ def compute_pollster_ratings(
         n_polls_2026_map[pol] = len(plist_26)
 
         resids_pol: dict[str, float] = {}
-        if has_2026 and plist_26 and dates_grid:
+        if not has_2026_truth and has_2026 and plist_26 and dates_grid:
             max_26 = max(p.fieldwork_end for p in p26_list)
             ov_ws = _overlap_weights_same_pollster(plist_26)
             for party in tracked_2026_parties:
@@ -457,28 +571,36 @@ def compute_pollster_ratings(
             pen = 1.0
         herding_penalties[pol] = pen
 
-    # Combine historical + 2026 house-effect deltas & enforce zero-sum on reference pollsters
     raw_deltas: dict[str, dict[str, float]] = {}
-    for pol in sorted(all_pollsters):
-        hb = hist_bias_map[pol]
-        cr = contemp_resids[pol]
-        d_map: dict[str, float] = {}
-        for party in tracked_2026_parties:
-            hist_key = "LEFT" if party == "FA" else party
-            h_val = hb.get(hist_key, hb.get("LEFT", 0.0) if party == "PODEMOS" else 0.0)
-            c_val = cr.get(party)
-            if c_val is not None:
-                d_map[party] = 0.20 * h_val + 0.80 * c_val if n_elec_map[pol] > 0 else c_val
-            else:
-                d_map[party] = h_val
-        raw_deltas[pol] = d_map
+    if has_2026_truth:
+        # Preserve signed absolute errors anchored on 29-N (no zero-sum erasure of industry bias)
+        for pol in sorted(all_pollsters):
+            hb = hist_bias_map[pol]
+            raw_deltas[pol] = {
+                party: hb.get(party, 0.0) for party in tracked_2026_parties
+            }
+    else:
+        # Pre-29-N / LOOCV mode: blend 2015-2023 historical bias with contemporaneous 2026 consensus
+        for pol in sorted(all_pollsters):
+            hb = hist_bias_map[pol]
+            cr = contemp_resids[pol]
+            d_map: dict[str, float] = {}
+            for party in tracked_2026_parties:
+                hist_key = "LEFT" if party == "FA" else party
+                h_val = hb.get(hist_key, hb.get("LEFT", 0.0) if party == "PODEMOS" else 0.0)
+                c_val = cr.get(party)
+                if c_val is not None:
+                    d_map[party] = 0.20 * h_val + 0.80 * c_val if n_elec_map[pol] > 0 else c_val
+                else:
+                    d_map[party] = h_val
+            raw_deltas[pol] = d_map
 
-    active_ref = [p for p in ref_pollsters if p in raw_deltas]
-    if active_ref:
-        for party in tracked_2026_parties:
-            ref_mean = sum(raw_deltas[p][party] for p in active_ref) / len(active_ref)
-            for pol in raw_deltas:
-                raw_deltas[pol][party] -= ref_mean
+        active_ref = [p for p in ref_pollsters if p in raw_deltas]
+        if active_ref:
+            for party in tracked_2026_parties:
+                ref_mean = sum(raw_deltas[p][party] for p in active_ref) / len(active_ref)
+                for pol in raw_deltas:
+                    raw_deltas[pol][party] -= ref_mean
 
     records: list[PollsterRatingRecord] = []
     for pol in sorted(all_pollsters):

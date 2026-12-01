@@ -16,16 +16,21 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any, Final
 
 import numpy as np
 
 from elecciones.config import (
+    CURRENT_TRACKER_CYCLE_ID,
     DEFAULT_HYPERPARAMETERS,
     ELECTION_DATE_2026,
     HISTORICAL_ELECTION_DATES,
+    MADRID_TZ,
     ModelHyperparameters,
+    get_elections_dir,
 )
+from elecciones.ingest.elections import load_congress_results
 from elecciones.models.pollster_ratings import is_benchmark_or_excluded_pollster
 from elecciones.schemas import (
     ForecastEngine,
@@ -50,6 +55,9 @@ NATIONAL_2026_TRACKED_PARTIES: Final[tuple[str, ...]] = (
     "BNG",
     "CCA",
 )
+
+# Synthetic day-0 election anchor for post-29-N continuous nowcasting
+BASELINE_ANCHOR_POLLSTER: Final[str] = "__29N_BASELINE__"
 
 # Prior ratios for splitting legacy ``SUMAR`` rows only when query date predates mid-Oct 2026
 _LEGACY_SUMAR_WEIGHTS: Final[dict[str, float]] = {
@@ -110,12 +118,56 @@ class Stage1Result:
         }
 
 
-def resolve_target_election_date(election_id: str) -> date:
+def resolve_target_election_date(election_id: str, as_of: date | None = None) -> date:
+    if election_id == CURRENT_TRACKER_CYCLE_ID:
+        if as_of is not None:
+            return as_of
+        from datetime import datetime as _dt
+
+        return _dt.now(MADRID_TZ).date()
     if election_id == "2026-11":
         return ELECTION_DATE_2026
     if election_id in HISTORICAL_ELECTION_DATES:
         return HISTORICAL_ELECTION_DATES[election_id]
     raise ValueError(f"Unknown election_id {election_id!r}")
+
+
+def build_29n_baseline_poll(elections_dir: Path | None = None) -> PollRecord:
+    """Build synthetic zero-bias day-0 anchor observation from ``congress_2026_11.csv``."""
+    elec_root = elections_dir or get_elections_dir()
+    rows = load_congress_results("2026-11", elections_dir=elec_root)
+    validos = float(sum(r.validos for r in rows))
+    party_totals: dict[str, int] = defaultdict(int)
+    for r in rows:
+        for p, v in r.party_votes.items():
+            party_totals[p] += v
+    shares: dict[str, float] = {
+        "PP": (party_totals.get("PP", 0) + party_totals.get("UPN_PP", 0)) / validos,
+        "PSOE": party_totals.get("PSOE", 0) / validos,
+        "VOX": party_totals.get("VOX", 0) / validos,
+        "FA": (
+            party_totals.get("FA", 0)
+            + party_totals.get("ARA_MES", 0)
+            + party_totals.get("UPC", 0)
+        )
+        / validos,
+    }
+    for party in NATIONAL_2026_TRACKED_PARTIES:
+        if party in shares:
+            continue
+        shares[party] = party_totals.get(party, 0) / validos
+    return PollRecord(
+        election_id=CURRENT_TRACKER_CYCLE_ID,
+        pollster=BASELINE_ANCHOR_POLLSTER,
+        media="Ministerio del Interior / RTVE (29-N)",
+        fieldwork_start=ELECTION_DATE_2026,
+        fieldwork_end=ELECTION_DATE_2026,
+        pub_date=ELECTION_DATE_2026,
+        sample_size=20_000,
+        turnout=None,
+        is_cis=False,
+        party_shares=shares,
+    )
 
 
 def filter_polls_as_of(
@@ -147,11 +199,15 @@ def summarize_latest_poll(
     exclude_cis_headline: bool = False,
 ) -> tuple[dict[str, Any] | None, int]:
     """Return metadata for the most recent active poll up to ``as_of`` and total poll count."""
-    active = filter_polls_as_of(
-        polls,
-        as_of,
-        exclude_cis_headline=exclude_cis_headline,
-    )
+    active = [
+        p
+        for p in filter_polls_as_of(
+            polls,
+            as_of,
+            exclude_cis_headline=exclude_cis_headline,
+        )
+        if p.pollster != BASELINE_ANCHOR_POLLSTER
+    ]
     if not active:
         return None, 0
     ordered = sorted(
@@ -229,6 +285,11 @@ def _non_recency_poll_weight(
     hyperparams: ModelHyperparameters,
 ) -> float:
     """Compute sample-cap x pollster-quality x herding x overlap weight."""
+    if poll.pollster == BASELINE_ANCHOR_POLLSTER:
+        cap_s = min(poll.sample_size or 20_000, 20_000)
+        w_sample = math.sqrt(cap_s / 1000.0)
+        return w_sample * 1.60 * overlap_u_i
+
     cap = (
         hyperparams.sample_size_cap_cis
         if poll.is_cis
@@ -254,6 +315,7 @@ def compute_poll_weights(
     hyperparams: ModelHyperparameters = DEFAULT_HYPERPARAMETERS,
     *,
     exclude_cis_headline: bool = False,
+    quiet_mode: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute Stage 1 composite weights ``w_i`` and wave-overlap discounts ``u_i``."""
     n = len(polls)
@@ -263,9 +325,9 @@ def compute_poll_weights(
     overlap_u = compute_wave_overlap_penalties(polls)
     days_to_elec = (target_election_date - as_of).days
     half_life = (
-        hyperparams.half_life_campaign_days
-        if days_to_elec <= 60
-        else hyperparams.half_life_quiet_days
+        hyperparams.half_life_quiet_days
+        if quiet_mode or days_to_elec > 60
+        else hyperparams.half_life_campaign_days
     )
     decay_rate = math.log(2.0) / max(1.0, half_life)
 
@@ -434,14 +496,22 @@ def estimate_house_effects(
     *,
     bandwidth_days: float = 12.0,
     n_iters: int = 10,
+    center_house_effects: bool = True,
 ) -> tuple[dict[str, dict[str, float]], tuple[str, ...]]:
-    """Iteratively estimate Jackman zero-sum centered house effects ``delta_{h,p}``.
+    """Iteratively estimate house effects ``delta_{h,p}``.
 
-    Guarantees ``sum_{h in R} delta[h][p] == 0.0`` (within machine precision) for
-    every tracked party across the non-CIS A/B reference set ``R``.
+    When ``center_house_effects=True`` (historical / pre-election mode), enforces
+    Jackman zero-sum centering ``sum_{h in R} delta[h][p] == 0.0`` for every tracked
+    party across the non-CIS A/B reference set ``R``. When ``center_house_effects=False``
+    (post-29-N tracker mode), preserves the signed industry bias mean from calibrated priors.
     """
     n_p, k = y_mat.shape
-    pollsters_present = sorted({p.pollster for i, p in enumerate(polls) if weights[i] > 0.0})
+    non_anchor_indices = [
+        i
+        for i, p in enumerate(polls)
+        if p.pollster != BASELINE_ANCHOR_POLLSTER and weights[i] > 0.0
+    ]
+    pollsters_present = sorted({polls[i].pollster for i in non_anchor_indices})
     if not pollsters_present or n_p == 0:
         return {}, ()
 
@@ -450,8 +520,8 @@ def estimate_house_effects(
     else:
         w_by_pol: dict[str, float] = defaultdict(float)
         cis_set = {p.pollster for p in polls if p.is_cis}
-        for i, p in enumerate(polls):
-            w_by_pol[p.pollster] += float(weights[i])
+        for i in non_anchor_indices:
+            w_by_pol[polls[i].pollster] += float(weights[i])
         non_cis = [pol for pol in pollsters_present if pol not in cis_set and w_by_pol[pol] > 0.0]
         if ratings_map:
             ab_non_cis = [
@@ -470,7 +540,7 @@ def estimate_house_effects(
     pol_idx = {pol: idx for idx, pol in enumerate(pollsters_present)}
     ref_indices = [pol_idx[r] for r in ref_set if r in pol_idx]
 
-    # Seed with historical prior deltas shrunk cleanly
+    # Seed with calibrated prior deltas
     prior_mat = np.zeros_like(delta_mat)
     for pol, ridx in pol_idx.items():
         rating = ratings_map.get(pol) if ratings_map else None
@@ -478,24 +548,43 @@ def estimate_house_effects(
             prior_mat[ridx, col] = _prior_delta_share(rating, party)
     delta_mat[:] = prior_mat
 
+    if not center_house_effects and (len(non_anchor_indices) < 8 or len(ref_indices) < 3):
+        return (
+            {
+                pol: {tracked_parties[col]: float(prior_mat[ridx, col]) for col in range(k)}
+                for pol, ridx in pol_idx.items()
+            },
+            ref_set,
+        )
+
+    prior_ref_mean = (
+        prior_mat[ref_indices].mean(axis=0, keepdims=True)
+        if ref_indices
+        else np.zeros((1, k), dtype=np.float64)
+    )
+    target_ref_mean = (
+        np.zeros((1, k), dtype=np.float64) if center_house_effects else prior_ref_mean
+    )
+
     if ref_indices:
         ref_mean0 = delta_mat[ref_indices].mean(axis=0, keepdims=True)
-        delta_mat -= ref_mean0
+        delta_mat -= ref_mean0 - target_ref_mean
 
     row_pol_indices = np.array([pol_idx.get(p.pollster, -1) for p in polls], dtype=np.int32)
     mid_ord = np.array([p.midpoint_date.toordinal() for p in polls], dtype=np.float64)
-    # Light shrinkage in effective-poll units so contemporaneous skew dominates over old priors
-    tau_eff = max(0.05, hyperparams.eb_house_tau * 0.03)
+    tau_eff = (
+        max(0.05, hyperparams.eb_house_tau * 0.03)
+        if center_house_effects
+        else max(0.25, hyperparams.eb_house_tau * 0.25)
+    )
 
     for _ in range(n_iters):
-        # Compute local trend primarily anchored on non-CIS/adjusted reference observations
         adj_y = y_mat.copy()
         valid_rows = row_pol_indices >= 0
         adj_y[valid_rows] -= delta_mat[row_pol_indices[valid_rows]]
-        # Reference-only trend if enough reference polls exist
         ref_w = weights.copy()
         for i, p in enumerate(polls):
-            if p.pollster not in ref_set:
+            if p.pollster != BASELINE_ANCHOR_POLLSTER and p.pollster not in ref_set:
                 ref_w[i] *= 0.25
         if ref_w.sum() <= 1e-12:
             ref_w = weights.copy()
@@ -507,13 +596,17 @@ def estimate_house_effects(
             for col in range(k):
                 m = obs_mask[p_rows, col] & ~np.isnan(trend[p_rows, col])
                 if not np.any(m):
-                    new_delta[h_i, col] = prior_mat[h_i, col] * 0.5
+                    new_delta[h_i, col] = (
+                        prior_mat[h_i, col] * (0.5 if center_house_effects else 1.0)
+                    )
                     continue
                 rr = p_rows[m]
                 ws = weights[rr]
                 w_sum = float(ws.sum())
                 if w_sum <= 1e-12:
-                    new_delta[h_i, col] = prior_mat[h_i, col] * 0.5
+                    new_delta[h_i, col] = (
+                        prior_mat[h_i, col] * (0.5 if center_house_effects else 1.0)
+                    )
                     continue
                 diff_sum = float(np.sum(ws * (y_mat[rr, col] - trend[rr, col])))
                 new_delta[h_i, col] = (diff_sum + tau_eff * prior_mat[h_i, col]) / (
@@ -521,10 +614,10 @@ def estimate_house_effects(
                 )
 
         if ref_indices:
-            new_delta -= new_delta[ref_indices].mean(axis=0, keepdims=True)
+            new_delta -= new_delta[ref_indices].mean(axis=0, keepdims=True) - target_ref_mean
         delta_mat = 0.35 * delta_mat + 0.65 * new_delta
         if ref_indices:
-            delta_mat -= delta_mat[ref_indices].mean(axis=0, keepdims=True)
+            delta_mat -= delta_mat[ref_indices].mean(axis=0, keepdims=True) - target_ref_mean
 
     house_dict: dict[str, dict[str, float]] = {}
     for pol, ridx in pol_idx.items():
@@ -539,7 +632,7 @@ def _infer_tracked_parties(
     polls: Sequence[PollRecord],
     as_of: date | None = None,
 ) -> tuple[str, ...]:
-    if election_id == "2026-11":
+    if election_id in {"2026-11", CURRENT_TRACKER_CYCLE_ID}:
         return NATIONAL_2026_TRACKED_PARTIES
     if not polls:
         return ()
@@ -575,7 +668,8 @@ def aggregate_kernel(
     trend_days: int = 100,
 ) -> Stage1Result:
     """Run Stage 1A Kernel poll aggregation up to ``as_of``."""
-    t_elec = target_election_date or resolve_target_election_date(election_id)
+    is_tracker = election_id == CURRENT_TRACKER_CYCLE_ID
+    t_elec = target_election_date or resolve_target_election_date(election_id, as_of=as_of)
     active_polls = filter_polls_as_of(
         polls, as_of, exclude_cis_headline=exclude_cis_headline
     )
@@ -593,6 +687,7 @@ def aggregate_kernel(
         ratings_map=ratings_map,
         hyperparams=hyperparams,
         exclude_cis_headline=exclude_cis_headline,
+        quiet_mode=is_tracker,
     )
 
     y_mat, obs_mask = extract_poll_party_matrix(active_polls, parties, as_of)
@@ -613,6 +708,7 @@ def aggregate_kernel(
         ratings_map=ratings_map,
         hyperparams=hyperparams,
         reference_pollsters=reference_pollsters,
+        center_house_effects=not is_tracker,
     )
 
     # Subtract estimated house effects to form de-biased observations
@@ -687,14 +783,23 @@ def aggregate_kernel(
                     cov_shares[a, b] = 0.5 * corr * sd_arr[a] * sd_arr[b]
 
     # Build daily trend ribbon for UI / diagnostics over final trend_days up to as_of
-    trend_start = as_of - timedelta(days=trend_days)
-    n_grid = max(15, trend_days // 3 + 1)
-    grid_dates = [
-        trend_start + timedelta(days=int(round(i * trend_days / max(1, n_grid - 1))))
-        for i in range(n_grid)
-    ]
-    if grid_dates[-1] != as_of:
-        grid_dates[-1] = as_of
+    raw_trend_start = as_of - timedelta(days=trend_days)
+    trend_start = (
+        max(raw_trend_start, ELECTION_DATE_2026)
+        if is_tracker and as_of >= ELECTION_DATE_2026
+        else raw_trend_start
+    )
+    span_days = max(0, (as_of - trend_start).days)
+    if span_days <= 30:
+        grid_dates = [trend_start + timedelta(days=d) for d in range(span_days + 1)]
+    else:
+        n_grid = max(15, span_days // 3 + 1)
+        grid_dates = [
+            trend_start + timedelta(days=int(round(i * span_days / max(1, n_grid - 1))))
+            for i in range(n_grid)
+        ]
+        if grid_dates[-1] != as_of:
+            grid_dates[-1] = as_of
 
     est_ords = np.array([p.midpoint_date.toordinal() for p in est_polls], dtype=np.float64)
     grid_ords = np.array([d.toordinal() for d in grid_dates], dtype=np.float64)
@@ -758,7 +863,11 @@ def aggregate_kernel(
 
     poll_diags: list[dict[str, Any]] = []
     scatter_polls: list[dict[str, Any]] = []
+    real_polls_count = 0
     for i, poll in enumerate(est_polls):
+        if poll.pollster == BASELINE_ANCHOR_POLLSTER:
+            continue
+        real_polls_count += 1
         diag_row = {
             "pollster": poll.pollster,
             "media": poll.media,
@@ -797,7 +906,7 @@ def aggregate_kernel(
         cov_shares=cov_shares,
         house_effects=house_effects,
         reference_pollsters=ref_set,
-        n_polls_used=len(est_polls),
+        n_polls_used=real_polls_count,
         n_effective_polls=n_eff_global,
         exclude_cis_headline=exclude_cis_headline,
         poll_diagnostics=sorted(poll_diags, key=lambda d: d["weight"], reverse=True)[:80],
