@@ -22,7 +22,7 @@ Sistema estadístico completo para la predicción probabilística de escaños al
     - Prior compuesto provincial, matrices de transferencia de coaliciones (`UPN–PP`, `FA`/`Podemos`/`Compromís-FV`/`UPC`/`Ara Més`/`Adelante`, `SALF`, `AC`) estrictamente enmascaradas por $M_{c,p}$, desplazamiento *swing* logit multinomial + rastrillado IPF ponderado por participación, y encogimiento *Empirical Bayes* con encuestas autonómicas/provinciales y el CIS #3584.
   - **Etapa 3 — Simulador Monte Carlo jerárquico Student-$t$ (`covariance.py`, `simulator.py`)**:
     - `50.000` simulaciones en `< 1.5s` (`~1.42s` en CPU estándar) mediante vectorización comprimida sobre celdas activas ($M_{c,p}=1$).
-    - Descomposición jerárquica de errores en log-razón (**Nacional + CCAA + Provincial**) con colas pesadas Student-$t$ ($\nu = 4.5$, $\sigma_{\text{nac}}=0.1146$, $\sigma_{\text{CCAA}}=0.0983$, $\sigma_{\text{prov}}=0.0641$), choques correlacionados de bloque izquierda/derecha, covariancia posterior de Etapa 1 y variación estocástica de participación y voto en blanco.
+    - Descomposición jerárquica de errores en log-razón (**Nacional + CCAA + Provincial**) con colas pesadas Student-$t$ ($\nu = 5.5$, $\sigma_{\text{nac}}=0.1610$, $\sigma_{\text{CCAA}}=0.0956$, $\sigma_{\text{prov}}=0.0740$), choques correlacionados de bloque izquierda/derecha, covariancia posterior de Etapa 1 y variación estocástica de participación y voto en blanco.
     - Clasificación de escaños en niveles de certidumbre: **Seguro** ($\ge 99\%$), **Probable** ($75\text{–}99\%$), **En juego** ($25\text{–}75\%$), **Remoto** ($5\text{–}25\%$).
   - **Etapa 4 — Investidura Art. 99 CE (`investiture.py`)**:
     - Probabilidades de **1.ª votación** ($\ge 176$ escaños, mayoría absoluta), **2.ª votación** (mayoría simple estricta $\text{Sí} > \text{No}$ con reglas explícitas de abstención) y riesgo de bloqueo institucional / repetición electoral (**Art. 99.5 CE**).
@@ -37,17 +37,17 @@ Evaluado de manera estricta fuera de muestra dejando fuera cada elección comple
 
 | Motor | MAE Voto (P / N) | MAE Esc. (P / N) | Brier / LogLoss | Cob. Voto 80/95 (P) | Cob. Voto 80/95 (N) | Cob. Esc. 80/95 (N) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Stage 1B Espacio-Estado** | 2.33 / 1.05 pp | 0.358 / 3.43 | 0.0707 / 0.242 | 75.8% / 85.9% | 85.3% / 97.8% | 84.7% / 92.6% |
-| **Ensemble Calibrado** | 2.35 / 1.06 pp | 0.362 / 3.50 | 0.0714 / 0.244 | 75.5% / 85.8% | 83.1% / 97.8% | 85.6% / 91.5% |
-| **Stage 1A Kernel** | 2.42 / 1.13 pp | 0.363 / 3.69 | 0.0732 / 0.249 | 76.3% / 88.5% | 80.2% / 96.3% | 82.4% / 92.5% |
+| **Stage 1B Espacio-Estado** | 2.37 / 1.05 pp | 0.362 / 3.49 | 0.0189 / 0.0646 | 70.7% / 82.8% | 78.6% / 95.0% | 83.8% / 91.7% |
+| **Ensemble Calibrado** | 2.36 / 1.05 pp | 0.363 / 3.51 | 0.0189 / 0.0646 | 70.8% / 83.1% | 79.3% / 95.0% | 84.2% / 92.1% |
+| **Stage 1A Kernel** | 2.42 / 1.08 pp | 0.365 / 3.82 | 0.0190 / 0.0646 | 73.6% / 86.8% | 75.5% / 95.8% | 82.5% / 92.3% |
 
-*(En el horizonte final `T-1d`, el ensemble alcanza un MAE de **0.91 pp** en voto nacional, **2.15 pp** en voto provincial y **2.84 escaños** nacionales).*
+*(En el horizonte final `T-1d`, el ensemble alcanza un MAE de **0.91 pp** en voto nacional, **2.20 pp** en voto provincial y **2.96 escaños** nacionales).*
 
 Tasa empírica de acierto por nivel de certidumbre fuera de muestra:
-- **Seguro ($\ge 99\%$)** → **99.6%** (`2.123 / 2.131`)
-- **Probable ($75\text{–}99\%$)** → **93.7%** (`1.885 / 2.011`)
-- **En juego ($25\text{–}75\%$)** → **52.7%** (`1.080 / 2.049`)
-- **Remoto ($5\text{–}25\%$)** → **7.2%** (`134 / 1.859`)
+- **Seguro ($\ge 99\%$)** → **99.5%** (`2.204 / 2.215`)
+- **Probable ($75\text{–}99\%$)** → **93.1%** (`1.869 / 2.008`)
+- **En juego ($25\text{–}75\%$)** → **52.3%** (`1.007 / 1.926`)
+- **Remoto ($5\text{–}25\%$)** → **8.0%** (`138 / 1.716`)
 
 ---
 
@@ -102,6 +102,7 @@ uv run elecciones fetch --offline --respect-blackout --now 2026-11-25T12:00:00+0
 
 ```bash
 uv run ruff check .
+uv run mypy src tests
 uv run pytest
 ```
 

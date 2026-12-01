@@ -285,7 +285,7 @@ def is_benchmark_or_excluded_pollster(pollster: str) -> bool:
     return bool(_BENCHMARK_NON_POLLSTER_RE.search(pollster.strip()))
 
 
-def compute_pollster_ratings(
+def compute_pollster_ratings(  # noqa: C901 — multi-cycle pollster accuracy/bias pipeline
     *,
     historical_polls: Sequence[PollRecord] | None = None,
     polls_2026: Sequence[PollRecord] | None = None,
@@ -352,7 +352,7 @@ def compute_pollster_ratings(
                 all_pollsters.add(p.pollster)
 
         for pol in set(late_by_pol) | set(ext_by_pol):
-            plist = late_by_pol[pol] if late_by_pol[pol] else ext_by_pol[pol]
+            plist = late_by_pol[pol] or ext_by_pol[pol]
             plist.sort(key=lambda x: x.fieldwork_end)
             ov_ws = compute_wave_overlap_penalties(plist)
             mae_num = 0.0
@@ -599,24 +599,22 @@ def load_pollster_ratings(csv_path: Path | None = None) -> list[PollsterRatingRe
     target = csv_path or (get_outputs_dir() / "pollster_ratings.csv")
     if not target.is_file():
         raise FileNotFoundError(f"Missing pollster ratings CSV: {target}")
-    out: list[PollsterRatingRecord] = []
     with target.open("r", encoding="utf-8", newline="") as fh:
-        for row in csv.DictReader(fh):
-            out.append(
-                PollsterRatingRecord(
-                    pollster=str(row["pollster"]).strip(),
-                    n_elections=int(row["n_elections"]),
-                    n_polls_2026=int(row["n_polls_2026"]),
-                    shrunk_mae=float(row["shrunk_mae"]),
-                    grade=str(row["grade"]).strip(),
-                    grade_weight=float(row["grade_weight"]),
-                    herding_ratio=float(row["herding_ratio"]),
-                    herding_penalty=float(row["herding_penalty"]),
-                    delta_PP=float(row["delta_PP"]),
-                    delta_PSOE=float(row["delta_PSOE"]),
-                    delta_VOX=float(row["delta_VOX"]),
-                    delta_FA=float(row["delta_FA"]),
-                    delta_PODEMOS=float(row["delta_PODEMOS"]),
-                )
+        return [
+            PollsterRatingRecord(
+                pollster=str(row["pollster"]).strip(),
+                n_elections=int(row["n_elections"]),
+                n_polls_2026=int(row["n_polls_2026"]),
+                shrunk_mae=float(row["shrunk_mae"]),
+                grade=str(row["grade"]).strip(),
+                grade_weight=float(row["grade_weight"]),
+                herding_ratio=float(row["herding_ratio"]),
+                herding_penalty=float(row["herding_penalty"]),
+                delta_PP=float(row["delta_PP"]),
+                delta_PSOE=float(row["delta_PSOE"]),
+                delta_VOX=float(row["delta_VOX"]),
+                delta_FA=float(row["delta_FA"]),
+                delta_PODEMOS=float(row["delta_PODEMOS"]),
             )
-    return out
+            for row in csv.DictReader(fh)
+        ]

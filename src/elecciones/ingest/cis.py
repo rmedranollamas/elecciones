@@ -24,6 +24,7 @@ import httpx
 import numpy as np
 import openpyxl
 from bs4 import BeautifulSoup
+from openpyxl.worksheet.worksheet import Worksheet
 
 from elecciones.config import (
     atomic_write_bytes,
@@ -137,8 +138,8 @@ def parse_cis_3584_weights(wb: openpyxl.Workbook) -> dict[str, dict[str, Any]]:
             cpro = f"{int(c0):02d}"
             weights[cpro] = {
                 "province": c1,
-                "n_designed": int(round(_cis_float(row[2]))),
-                "n_realized": int(round(_cis_float(row[3]))),
+                "n_designed": round(_cis_float(row[2])),
+                "n_realized": round(_cis_float(row[3])),
                 "pond_weight": _cis_float(row[4] if row[4] is not None else 1.0),
                 "error_pct": _cis_float(row[5]),
             }
@@ -177,7 +178,7 @@ def parse_cis_3584_headline(wb: openpyxl.Workbook) -> dict[str, dict[str, float]
 
 
 def _find_cis_question_block(
-    ws: openpyxl.worksheet.worksheet.Worksheet,
+    ws: Worksheet,
     header_hint: str,
 ) -> tuple[list[str], list[tuple[str, list[float]]], list[float]]:
     """Locate ``Pregunta 5aR`` table on ``Provincia`` or ``RV EG23`` sheet."""

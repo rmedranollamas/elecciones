@@ -50,7 +50,35 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "S",
+    "BLE",
+    "C901",
+    "RUF",
+    "PT",
+    "PERF",
+    "FBT",
+    "FURB",
+    "PIE",
+    "PTH",
+    "RET",
+    "PLW",
+    "PLE",
+]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 25
+
+[tool.ruff.lint.per-file-ignores]
+"src/elecciones/cli.py" = ["FBT002"]
+"tests/**" = ["S101", "S603", "S607", "FBT", "PT018"]
 
 [tool.mypy]
 python_version = "3.11"

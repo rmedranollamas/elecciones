@@ -710,7 +710,7 @@ def aggregate_kernel(
     trend_start = as_of - timedelta(days=trend_days)
     n_grid = max(15, trend_days // 3 + 1)
     grid_dates = [
-        trend_start + timedelta(days=int(round(i * trend_days / max(1, n_grid - 1))))
+        trend_start + timedelta(days=round(i * trend_days / max(1, n_grid - 1)))
         for i in range(n_grid)
     ]
     if grid_dates[-1] != as_of:

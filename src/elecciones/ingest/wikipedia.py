@@ -308,7 +308,7 @@ def strip_wiki_footnotes(text: str) -> str:
         r"\[\s*(?:(?:note|nb|lower-alpha|upper-alpha|lower-roman|n\.?b\.?)\s+)?[a-zA-Z0-9-]+\s*\]",
         "",
         text,
-        flags=re.I,
+        flags=re.IGNORECASE,
     )
     return re.sub(r"\s+", " ", cleaned).strip()
 
@@ -325,7 +325,7 @@ def split_pollster_and_media(raw_cell: str) -> tuple[str, str]:
 def is_cis_third_party_reestimation(raw_firm: str) -> bool:
     """Return True for third-party re-cooked CIS rows like ``CIS (Opina 360)``."""
     stripped = strip_wiki_footnotes(raw_firm).strip()
-    return bool(re.match(r"^CIS\s*\(", stripped, flags=re.I))
+    return bool(re.match(r"^CIS\s*\(", stripped, flags=re.IGNORECASE))
 
 
 def normalize_pollster_key(raw_name: str) -> str:
@@ -488,7 +488,7 @@ def _parse_fieldwork_dates(
             return None
 
     txt = cleaned.replace("\u2014", "\u2013").replace("-", "\u2013").replace("–", "\u2013").strip()
-    if re.search(rf"\b(?:{_MONTH_TOKEN_PATTERN})\b", strip_accents(txt), re.I) is None:
+    if re.search(rf"\b(?:{_MONTH_TOKEN_PATTERN})\b", strip_accents(txt), re.IGNORECASE) is None:
         return None
 
     parts = [p.strip() for p in re.split(r"\u2013|\s+to\s+", txt) if p.strip()]
@@ -688,7 +688,7 @@ _MINOR_NATIONAL_UNOBSERVED: Final[frozenset[str]] = frozenset(
 )
 
 
-def parse_national_wiki_html(
+def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table parser
     html_path: Path,
     *,
     page_key: str,

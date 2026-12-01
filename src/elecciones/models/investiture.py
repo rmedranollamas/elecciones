@@ -394,7 +394,7 @@ def _bin_stacked_histogram(
     round_edges: int | None = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Bin 1D simulation values into uniformly spaced stacked category bins."""
-    n_bins = max(1, int(round((x_max - x_min) / bw)))
+    n_bins = max(1, round((x_max - x_min) / bw))
     raw_idx = np.floor((values - x_min) / bw).astype(np.int64)
     at_top = np.isclose(values, x_max, atol=1e-9)
     raw_idx = np.where(at_top, n_bins - 1, raw_idx)
@@ -411,8 +411,8 @@ def _bin_stacked_histogram(
     for b in range(n_bins):
         e0 = x_min + b * bw
         e1 = x_min + (b + 1) * bw
-        x0 = int(round(e0)) if round_edges is None else round(e0, round_edges)
-        x1 = int(round(e1)) if round_edges is None else round(e1, round_edges)
+        x0 = round(e0) if round_edges is None else round(e0, round_edges)
+        x1 = round(e1) if round_edges is None else round(e1, round_edges)
         b_counts = {key: int(counts_by_cat[key][b]) for key in stack_order}
         bins_out.append(
             {
@@ -488,7 +488,7 @@ def compute_majority_histogram(
         center = 0.5 * (x_min + x_max)
         x_min = max(0.0, math.floor((center - eff_bw * 2.0) / eff_bw) * eff_bw)
         x_max = min(100.0, x_min + eff_bw * 4.0)
-    n_bins = max(1, int(round((x_max - x_min) / eff_bw)))
+    n_bins = max(1, round((x_max - x_min) / eff_bw))
     if n_bins > 80:
         eff_bw = 1.0
         x_min = max(0.0, math.floor(q_low / eff_bw) * eff_bw)
@@ -513,6 +513,9 @@ def compute_majority_histogram(
         mask = cat_masks[k]
         cnt = int(np.sum(mask))
         prob = round(cnt / n_sims, 6)
+        c_p10: float | None
+        c_med: float | None
+        c_p90: float | None
         if cnt > 0:
             x_sub = x_pct[mask]
             c_p10, c_med, c_p90 = (
@@ -617,7 +620,7 @@ def _select_representative_draws(
     n_extra = max_draws - 1
     quantiles = np.linspace(0.15, 0.85, n_extra)
     for q in quantiles:
-        target_pos = int(round(float(q) * (sorted_core.size - 1)))
+        target_pos = round(float(q) * (sorted_core.size - 1))
         # Search nearest unused index around target_pos
         picked: int | None = None
         for offset in range(sorted_core.size):
@@ -700,7 +703,7 @@ def compute_scenario_simulations(
     if x_max <= q_high:
         x_max = min(CONGRESS_TOTAL_SEATS, x_max + bw)
     if x_max - x_min < bw * 4:
-        center = int(round(0.5 * (x_min + x_max)))
+        center = round(0.5 * (x_min + x_max))
         x_min = max(0, ((center - bw * 2) // bw) * bw)
         x_max = min(CONGRESS_TOTAL_SEATS, x_min + bw * 4)
 
@@ -761,6 +764,13 @@ def compute_scenario_simulations(
         sub_indices = np.flatnonzero(mask)
         cnt = int(sub_indices.size)
         prob = round(cnt / n_sims, 6)
+        s_p10: int | None
+        s_med: int | None
+        s_p90: int | None
+        v_p10: float | None
+        v_med: float | None
+        v_p90: float | None
+        med_delta: float | None
         if cnt > 0:
             r_sub = s_right[sub_indices]
             v_sub = right_vote_pct[sub_indices]

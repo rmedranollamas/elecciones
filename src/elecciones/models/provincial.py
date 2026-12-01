@@ -363,7 +363,7 @@ def _load_recent_regional_elections(
     return by_ccaa, by_prov
 
 
-def build_2026_composite_prior(
+def build_2026_composite_prior(  # noqa: C901 — multi-source 52-district prior builder
     constituencies: ConstituenciesCatalog,
     parties: PartiesCatalog,
     *,
@@ -674,7 +674,7 @@ def rake_provincial_ipf(
     - ``abs(out[c].sum() + blank_vec[c] - 1.0) <= 1e-12`` for every district ``c``
     - Hall-feasible marginal convergence below ``1e-7``.
     """
-    n_c, n_p = prior_matrix.shape
+    _n_c, n_p = prior_matrix.shape
     nat_prior = turnout_weights @ prior_matrix
 
     # Hall capacity feasibility cap: a party cannot exceed active valid-vote electorate capacity
@@ -795,7 +795,7 @@ def _canon_regional_poll_party(
     return {}
 
 
-def shrink_provinces_with_cis_and_regional_polls(
+def shrink_provinces_with_cis_and_regional_polls(  # noqa: C901 — CIS + regional empirical-Bayes shrinkage
     pre_matrix: np.ndarray,
     active_mask: np.ndarray,
     blank_vec: np.ndarray,
@@ -1199,8 +1199,8 @@ def project_2026_provinces(
             name=con.name,
             codauto=con.codauto,
             seats=con.seats_2026,
-            censo=int(round(float(censo_vec[i]))),
-            validos_prior=int(round(float(exp_valid[i]))),
+            censo=round(float(censo_vec[i])),
+            validos_prior=round(float(exp_valid[i])),
             turnout_mean=float(turnout_mean[i]),
             turnout_weight=float(turnout_weights[i]),
             prior_shares=prior_d,
@@ -1238,7 +1238,7 @@ def project_2026_provinces(
     )
 
 
-def project_historical_provinces(
+def project_historical_provinces(  # noqa: C901 — historical backtest LOOCV provincial projector
     election_id: str,
     stage1_mean: Mapping[str, float],
     as_of: date,
@@ -1406,8 +1406,8 @@ def project_historical_provinces(
             name=con.name,
             codauto=con.codauto,
             seats=int(seats_vec[i]),
-            censo=int(round(float(censo_vec[i]))),
-            validos_prior=int(round(float(exp_valid[i]))),
+            censo=round(float(censo_vec[i])),
+            validos_prior=round(float(exp_valid[i])),
             turnout_mean=float(turnout_mean[i]),
             turnout_weight=float(turnout_weights[i]),
             prior_shares={party_ids[j]: float(prior_mat[i, j]) for j in range(n_p)},

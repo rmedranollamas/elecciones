@@ -81,7 +81,7 @@ def _parse_strict_cli_iso_date(raw: str, flag_name: str) -> date:
 def _parse_optional_cli_datetime(now: str | None) -> datetime | None:
     if now is None:
         return None
-    return evaluate_lifecycle(now).reference_dt
+    return evaluate_lifecycle(now).timestamp_cet
 
 
 def _backtest_cache_is_fresh(
@@ -265,7 +265,7 @@ def fetch_command(
             return
         if now is not None:
             lifecycle = evaluate_lifecycle(now)
-            if respect_blackout and lifecycle.is_post_election and not offline:
+            if respect_blackout and lifecycle.post_election and not offline:
                 typer.echo("Post-election archival state (29-N complete); skipping live fetch.")
                 return
 

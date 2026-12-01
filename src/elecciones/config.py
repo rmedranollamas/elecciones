@@ -243,7 +243,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> Path:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        tmp_path.replace(path)
     except Exception:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -303,7 +303,7 @@ def make_http_client(
         timeout=timeout,
         follow_redirects=True,
         verify=ssl_ctx,
-        mounts=mounts if mounts else None,
+        mounts=mounts or None,
         trust_env=False,
         event_hooks={"request": [_validate_request]},
         headers={

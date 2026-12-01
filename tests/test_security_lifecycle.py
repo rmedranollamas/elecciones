@@ -44,7 +44,7 @@ def test_safe_json_for_html_script_neutralizes_html_and_separators(payload: dict
 
 @pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
 def test_safe_json_for_html_script_rejects_nonfinite(bad_val: float) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Out of range"):
         _safe_json_for_html_script({"bad": bad_val})
 
 
@@ -60,8 +60,8 @@ def test_dashboard_csp_sha256_and_autoescape_and_no_negative_countdown(
 
     class _PostElectionDateTime(datetime):
         @classmethod
-        def now(cls, tz: Any = None) -> datetime:
-            return datetime(2026, 12, 1, 10, 0, tzinfo=tz or MADRID_TZ)
+        def now(cls, tz: Any = None) -> _PostElectionDateTime:
+            return cls(2026, 12, 1, 10, 0, tzinfo=tz or MADRID_TZ)
 
     monkeypatch.setattr(dash_mod, "datetime", _PostElectionDateTime)
 

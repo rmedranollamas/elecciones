@@ -86,7 +86,7 @@ def _build_time_grid(
     return sorted(dates_set)
 
 
-def smooth_state_space(
+def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state smoother
     polls: Sequence[PollRecord],
     as_of: date,
     *,

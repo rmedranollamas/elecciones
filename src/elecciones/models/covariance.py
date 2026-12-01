@@ -554,13 +554,13 @@ def run_hierarchical_monte_carlo(
         pos_q = [q * float(n_sims - 1) for q in probs_q]
         kth_set: set[int] = set()
         for p_q in pos_q:
-            kth_set.add(int(math.floor(p_q)))
-            kth_set.add(int(math.ceil(p_q)))
+            kth_set.add(math.floor(p_q))
+            kth_set.add(math.ceil(p_q))
         q_samples_t.partition(sorted(kth_set), axis=1)
         q_a = np.empty((4, n_act), dtype=np.float64)
         for qi, p_q in enumerate(pos_q):
-            lo = int(math.floor(p_q))
-            hi = int(math.ceil(p_q))
+            lo = math.floor(p_q)
+            hi = math.ceil(p_q)
             frac = p_q - float(lo)
             v_lo = q_samples_t[:, lo].astype(np.float64)
             q_a[qi] = (

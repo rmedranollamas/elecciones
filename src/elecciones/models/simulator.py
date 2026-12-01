@@ -506,19 +506,18 @@ def run_forecast_simulation(
     step = max(1, n_sims // max(1, sample_target))
     sample_indices = np.arange(0, n_sims, step, dtype=np.intp)[:sample_target]
     active_global = [j for j in ordered_idx if bool(np.any(s2.active_mask[:, j]))]
-    sim_sample: list[dict[str, Any]] = []
-    for s_idx in sample_indices:
-        sim_sample.append(
-            {
-                "shares": {
-                    party_ids[j]: round(float(sim.national_shares[s_idx, j]) * 100.0, 3)
-                    for j in active_global
-                },
-                "seats": {
-                    party_ids[j]: int(sim.national_seats[s_idx, j]) for j in active_global
-                },
-            }
-        )
+    sim_sample: list[dict[str, Any]] = [
+        {
+            "shares": {
+                party_ids[j]: round(float(sim.national_shares[s_idx, j]) * 100.0, 3)
+                for j in active_global
+            },
+            "seats": {
+                party_ids[j]: int(sim.national_seats[s_idx, j]) for j in active_global
+            },
+        }
+        for s_idx in sample_indices
+    ]
 
     latest_poll_info, n_polls_2026 = summarize_latest_poll(
         polls_26,

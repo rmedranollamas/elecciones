@@ -92,8 +92,9 @@ def _format_es_datetime(iso_dt: str | None) -> str:
     except ValueError:
         return str(iso_dt)
     tz_label = ""
-    if dt.utcoffset() is not None:
-        offset_min = int(dt.utcoffset().total_seconds() // 60)
+    tz_offset = dt.utcoffset()
+    if tz_offset is not None:
+        offset_min = int(tz_offset.total_seconds() // 60)
         if offset_min == 60:
             tz_label = " CET"
         elif offset_min == 120:
@@ -250,7 +251,7 @@ def _load_ratings_csv(
                     row[key] = str(val or "").strip()
             if row.get("pollster"):
                 rows.append(row)
-    return rows if rows else list(fallback_scorecard)
+    return rows or list(fallback_scorecard)
 
 
 _ALLOWED_NATIONAL_KEYS: Final[tuple[str, ...]] = (

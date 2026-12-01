@@ -252,7 +252,8 @@ def run_stage1(
         else:
             chosen = kernel_res
     elif engine == "state_space":
-        assert ss_res is not None
+        if ss_res is None:
+            raise RuntimeError("state_space stage1 result is missing")
         comp = {
             "kernel": kernel_res.to_summary_dict(),
             "state_space": ss_res.to_summary_dict(),
@@ -268,7 +269,8 @@ def run_stage1(
             comp["ensemble"] = ens_res.to_summary_dict()
         chosen = replace(ss_res, stage1_comparison=comp)
     else:
-        assert ss_res is not None
+        if ss_res is None:
+            raise RuntimeError("state_space stage1 result is missing")
         chosen = combine_stage1_results(
             kernel_res,
             ss_res,

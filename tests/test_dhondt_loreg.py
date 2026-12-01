@@ -712,13 +712,15 @@ def test_constituencies_catalog_52_and_senate_208() -> None:
 
 def test_constituencies_duplicate_coords_and_invalid_madrid_rejected() -> None:
     d = _build_52_catalog_dict()
-    bad_coords = [dict(x) for x in d["constituencies"]]  # type: ignore[index]
+    raw_items = d["constituencies"]
+    assert isinstance(raw_items, list)
+    bad_coords = [dict(x) for x in raw_items]
     bad_coords[0]["cartogram_row"] = bad_coords[1]["cartogram_row"]
     bad_coords[0]["cartogram_col"] = bad_coords[1]["cartogram_col"]
     with pytest.raises(SchemaValidationError, match="Duplicate"):
         ConstituenciesCatalog.from_dict({**d, "constituencies": bad_coords})
 
-    bad_madrid = [dict(x) for x in d["constituencies"]]  # type: ignore[index]
+    bad_madrid = [dict(x) for x in raw_items]
     mad_idx = next(i for i, x in enumerate(bad_madrid) if x["cpro"] == "28")
     cad_idx = next(i for i, x in enumerate(bad_madrid) if x["cpro"] == "11")
     bad_madrid[mad_idx]["seats_2026"] = 37
@@ -979,7 +981,7 @@ def test_cli_allocate_invalid_input_exits_nonzero(tmp_path: Path) -> None:
 
 def test_cli_all_eight_helps_have_zero_ellipsis_without_columns() -> None:
     clean_env = {k: v for k, v in os.environ.items() if k not in ("COLUMNS", "TERMINAL_WIDTH")}
-    subs = (
+    subs: tuple[list[str], ...] = (
         [],
         ["allocate"],
         ["fetch"],

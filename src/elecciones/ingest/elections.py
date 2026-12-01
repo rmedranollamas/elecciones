@@ -317,11 +317,10 @@ def normalize_province_key(raw: str) -> str:
     """Normalize arbitrary Spanish/Wikipedia/BOE province string to a lookup token."""
     cleaned = re.sub(r"\.\d+$", "", raw.strip())
     cleaned = re.sub(
-        r"^(?:junta\s+electoral\s+(?:provincial\s+)?de\s+)", "", cleaned, flags=re.I
+        r"^(?:junta\s+electoral\s+(?:provincial\s+)?de\s+)", "", cleaned, flags=re.IGNORECASE
     )
     cleaned = strip_accents(cleaned).lower()
-    cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
-    return cleaned
+    return re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
 
 
 _PROVINCE_ALIASES: Final[dict[str, str]] = {
@@ -567,7 +566,7 @@ def parse_boe_2023_cuadro_uno(pdf_path: Path) -> dict[str, dict[str, int]]:
     if pdftotext_bin is None:
         raise FileNotFoundError("Required external tool 'pdftotext' is not available on PATH.")
     resolved_pdf = pdf_path.resolve()
-    proc = subprocess.run(
+    proc = subprocess.run(  # noqa: S603 — executable resolved via shutil.which and args hardcoded
         [pdftotext_bin, "-layout", "--", str(resolved_pdf), "-"],
         capture_output=True,
         text=True,
@@ -1365,7 +1364,7 @@ def _write_congress_csv(results: Sequence[ConstituencyElectionResult], out_path:
 # ---------------------------------------------------------------------------
 
 
-def build_europarl_2024(
+def build_europarl_2024(  # noqa: C901 — multi-source EUROPARL parser pipeline
     *,
     offline: bool = False,
     raw_cache_dir: Path | None = None,
@@ -1497,8 +1496,7 @@ def build_europarl_2024(
     tot_blancos = sum(cuadro[c]["blancos"] for c in ALL_CPROS)
     ep_alloc = allocate_dhondt_loreg(
         AllocationInput(
-            cpro="00",
-            constituency="España (PE 2024)",
+            cpro=None,
             seats=61,
             party_votes=dict(nat_ep_votes),
             blank_votes=tot_blancos,
@@ -1611,8 +1609,8 @@ def _wikitext_cell_value(raw_cell: str) -> str:
 
 
 def _strip_wiki_markup(cell: str) -> str:
-    txt = re.sub(r"<ref[^>]*>.*?</ref>", "", cell, flags=re.S)
-    txt = re.sub(r"<sup[^>]*>.*?</sup>", "", txt, flags=re.S)
+    txt = re.sub(r"<ref[^>]*>.*?</ref>", "", cell, flags=re.DOTALL)
+    txt = re.sub(r"<sup[^>]*>.*?</sup>", "", txt, flags=re.DOTALL)
     txt = re.sub(r"'''?", "", txt)
     txt = re.sub(r"\[\[[^|\]]+\|([^\]]+)\]\]", r"\1", txt)
     txt = re.sub(r"\[\[([^\]]+)\]\]", r"\1", txt)
@@ -1634,7 +1632,7 @@ _DISPLAY_SCOPE_RENAMES: Final[dict[str, str]] = {
 def _parse_wikitext_regional_constituencies(
     title: str, rev: str, election_date: str, codauto: str
 ) -> list[dict[str, Any]]:
-    m_dist = re.search(r"===Distribution by constituency===(.*?)(?=\n==[^=]|\Z)", rev, re.S)
+    m_dist = re.search(r"===Distribution by constituency===(.*?)(?=\n==[^=]|\Z)", rev, re.DOTALL)
     if not m_dist:
         raise SchemaValidationError(f"Missing Distribution by constituency in {title}")
     block = m_dist.group(1)
@@ -1729,7 +1727,7 @@ def _parse_wikitext_regional_constituencies(
 def _parse_wikitext_regional_overall(
     title: str, rev: str, election_date: str, codauto: str, ccaa_name: str
 ) -> dict[str, Any] | None:
-    m_ov = re.search(r"===Overall===(.*?)(?=\n===|\Z)", rev, re.S)
+    m_ov = re.search(r"===Overall===(.*?)(?=\n===|\Z)", rev, re.DOTALL)
     if not m_ov:
         return None
     raw_rows = re.split(r"\n\|-\s*", m_ov.group(1))

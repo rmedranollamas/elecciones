@@ -35,6 +35,9 @@ jobs:
       - name: Ruff lint
         run: uv run ruff check .
 
+      - name: Mypy strict check
+        run: uv run mypy src tests
+
       - name: Run pytest suite
         run: uv run pytest
 

@@ -19,6 +19,7 @@ import os
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import cmp_to_key
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -138,7 +139,7 @@ def _pick_equal_vote_winner_idx(
     return tied_indices[0]
 
 
-def _min_int_threshold_votes(valid_int: int, eff_thresh: float, is_city: bool) -> int:
+def _min_int_threshold_votes(valid_int: int, eff_thresh: float, *, is_city: bool) -> int:
     """Minimum integer vote total needed to meet effective threshold."""
     if is_city or abs(eff_thresh) < 1e-12:
         return 1
@@ -159,13 +160,14 @@ def _compute_runner_up_gaps_int(
     idx_of: Mapping[str, int],
     last_holder: str,
     valid_int: int,
+    *,
     is_city: bool,
     eff_thresh: float,
 ) -> tuple[RunnerUpGap, ...]:
     """Compute exact vote gaps vs ``last_holder`` under fixed ``valid_votes`` in integer mode."""
     holder_v = v_map_int[last_holder]
     holder_d = 1 if is_city else alloc[last_holder]
-    min_thresh_num = _min_int_threshold_votes(valid_int, eff_thresh, is_city)
+    min_thresh_num = _min_int_threshold_votes(valid_int, eff_thresh, is_city=is_city)
     runners: list[RunnerUpGap] = []
 
     for p in party_list:
@@ -199,6 +201,7 @@ def _compute_runner_up_gaps_float(
     scaled_valid: float,
     scale: float,
     cutoff_scaled: float,
+    *,
     is_city: bool,
     eff_thresh: float,
 ) -> tuple[RunnerUpGap, ...]:
@@ -229,10 +232,10 @@ def _compute_runner_up_gaps_float(
         if valid_actual > 10.0:
             req_raw = max(eff_thresh * valid_actual, float(next_d) * holder_raw_q)
             if req_raw <= holder_raw and (req_raw < holder_raw or idx_of[p] > idx_of[last_holder]):
-                req_abs = int(math.floor(req_raw)) + 1
+                req_abs = math.floor(req_raw) + 1
             else:
-                req_abs = int(math.ceil(req_raw))
-            gap_abs = max(0, req_abs - int(round(raw_map_f[p])))
+                req_abs = math.ceil(req_raw)
+            gap_abs = max(0, req_abs - round(raw_map_f[p]))
             if req_raw > raw_map_f[p] and gap_abs == 0:
                 gap_abs = 1
         else:
@@ -380,7 +383,9 @@ def _allocate_int_loreg(
             for rank, (vp, d, _idx, p, _d2, won) in enumerate(top_entries, start=1)
         )
         runners = _compute_runner_up_gaps_int(
-            party_list, v_map_int, alloc, idx_of, last_holder, valid_int, is_city, eff_thresh
+            party_list, v_map_int, alloc, idx_of, last_holder, valid_int,
+            is_city=is_city,
+            eff_thresh=eff_thresh,
         )
         last_battle = LastSeatBattle(
             holder=last_holder,
@@ -508,18 +513,17 @@ def _allocate_float_loreg(
         }
         all_entries_f: list[tuple[float, float, int, str, int, bool]] = []
         if is_city:
-            for p in eligible:
-                all_entries_f.append(
-                    (v_map_f[p], v_map_f[p], -idx_of[p], p, 1, p == last_holder)
-                )
+            all_entries_f.extend(
+                (v_map_f[p], v_map_f[p], -idx_of[p], p, 1, p == last_holder) for p in eligible
+            )
         else:
             for p in eligible:
                 max_d = min(m_seats, alloc[p] + 1)
                 vp_s = v_map_f[p]
-                for d in range(1, max_d + 1):
-                    all_entries_f.append(
-                        (vp_s / float(d), vp_s, -idx_of[p], p, d, d <= alloc[p])
-                    )
+                all_entries_f.extend(
+                    (vp_s / float(d), vp_s, -idx_of[p], p, d, d <= alloc[p])
+                    for d in range(1, max_d + 1)
+                )
         all_entries_f.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
         top_entries_f = all_entries_f[: m_seats + min(len(eligible), 6)]
         quotient_table_f = tuple(
@@ -543,8 +547,8 @@ def _allocate_float_loreg(
             scaled_valid,
             scale,
             cutoff_scaled,
-            is_city,
-            eff_thresh,
+            is_city=is_city,
+            eff_thresh=eff_thresh,
         )
         last_battle_f = LastSeatBattle(
             holder=last_holder,
@@ -569,12 +573,12 @@ def allocate_dhondt_loreg(
     party_votes: Mapping[str, int | float] | AllocationInput,
     seats: int | None = None,
     blank_votes: int | float = 0,
-    is_autonomous_city: bool = False,
+    is_autonomous_city: bool = False,  # noqa: FBT001, FBT002 — preserved public positional API
     threshold: float | None = None,
     cpro: str | None = None,
     canonical_order: Sequence[str] | None = None,
-    raise_on_exhaustion: bool = False,
-    include_quotients: bool = True,
+    raise_on_exhaustion: bool = False,  # noqa: FBT001, FBT002 — preserved public positional API
+    include_quotients: bool = True,  # noqa: FBT001, FBT002 — preserved public positional API
     null_votes: int | float = 0,
     *,
     sorteo_rng: np.random.Generator | None = None,
@@ -676,6 +680,7 @@ def _scalar_dhondt_row(
     vals: Sequence[int | float],
     seats: int,
     blank: int | float,
+    *,
     is_city: bool,
     threshold: float,
     is_int: bool,
@@ -770,9 +775,9 @@ def _scalar_dhondt_row(
     return out
 
 
-def allocate_packed_chunk_inplace(
+def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hondt kernel
     votes_chunk: npt.NDArray[np.generic],
-    out_chunk: npt.NDArray[np.signedinteger[npt.NBitBase]],
+    out_chunk: npt.NDArray[np.int16] | npt.NDArray[np.int32] | npt.NDArray[np.int64],
     seats_vec: npt.NDArray[np.int32],
     city_vec: npt.NDArray[np.bool_],
     active_indices_per_c: Sequence[npt.NDArray[np.intp]],
@@ -803,13 +808,13 @@ def allocate_packed_chunk_inplace(
         is_city = bool(city_vec[c])
 
         if is_int_mode:
-            sub_raw = votes_chunk[:, c, aj]
+            sub_raw: npt.NDArray[Any] = votes_chunk[:, c, aj]
             max_exact_int = (1 << 53) // max(2, sc + 1)
             use_exact_int = (
                 sub_raw.dtype == object
                 or sub_raw.dtype == np.uint64
                 or m <= 64
-                or int(np.max(sub_raw)) > max_exact_int
+                or bool(np.any(sub_raw > max_exact_int))
             )
             if use_exact_int:
                 for row_i in range(m):
@@ -821,7 +826,13 @@ def allocate_packed_chunk_inplace(
                     else:
                         b_r = 0
                     res_r = _scalar_dhondt_row(
-                        vals_r, sc, b_r, is_city, threshold, True, sorteo_rng=sorteo_rng
+                        vals_r,
+                        sc,
+                        b_r,
+                        is_city=is_city,
+                        threshold=threshold,
+                        is_int=True,
+                        sorteo_rng=sorteo_rng,
                     )
                     for idx_local, p_col in enumerate(aj):
                         out_chunk[row_i, c, int(p_col)] = res_r[idx_local]
@@ -965,14 +976,26 @@ def allocate_packed_chunk_inplace(
                     else:
                         b_r_i = 0
                     res_r = _scalar_dhondt_row(
-                        vals_r_i, sc, b_r_i, is_city, threshold, True, sorteo_rng=sorteo_rng
+                        vals_r_i,
+                        sc,
+                        b_r_i,
+                        is_city=is_city,
+                        threshold=threshold,
+                        is_int=True,
+                        sorteo_rng=sorteo_rng,
                     )
                 else:
                     q_col = [float(x) for x in q[:, col_b]]
                     if not any(x > 0.0 for x in q_col):
                         continue
                     res_r = _scalar_dhondt_row(
-                        q_col, sc, 0.0, is_city, 0.0, False, sorteo_rng=sorteo_rng
+                        q_col,
+                        sc,
+                        0.0,
+                        is_city=is_city,
+                        threshold=0.0,
+                        is_int=False,
+                        sorteo_rng=sorteo_rng,
                     )
                 for idx_local, p_col in enumerate(aj):
                     out_chunk[col_b, c, int(p_col)] = res_r[idx_local]
@@ -1080,7 +1103,15 @@ def allocate_active_matrix_chunk(
             )
             for col_b in dup_cols:
                 q_col = [float(x) for x in v_c[:, col_b]]
-                res_r = _scalar_dhondt_row(q_col, sc, 0.0, False, 0.0, False, sorteo_rng=sorteo_rng)
+                res_r = _scalar_dhondt_row(
+                    q_col,
+                    sc,
+                    0.0,
+                    is_city=False,
+                    threshold=0.0,
+                    is_int=False,
+                    sorteo_rng=sorteo_rng,
+                )
                 for idx_local, _p_col in enumerate(aj):
                     s[idx_local, col_b] = res_r[idx_local]
 
@@ -1091,7 +1122,7 @@ def allocate_active_matrix_chunk(
 
 def allocate_batch_vectorized(
     votes_or_shares: npt.NDArray[np.generic],
-    seats: Sequence[int] | npt.NDArray[np.integer[npt.NBitBase]],
+    seats: Sequence[int] | npt.NDArray[np.int16] | npt.NDArray[np.int32] | npt.NDArray[np.int64],
     *,
     is_autonomous_city: bool | Sequence[bool] | npt.NDArray[np.bool_] = False,
     blank_votes_or_shares: float | int | npt.NDArray[np.generic] = 0.0,
@@ -1099,7 +1130,7 @@ def allocate_batch_vectorized(
     threshold: float = 0.03,
     n_workers: int | None = None,
     sorteo_rng: np.random.Generator | None = None,
-) -> npt.NDArray[np.signedinteger[npt.NBitBase]]:
+) -> npt.NDArray[np.int16] | npt.NDArray[np.int32]:
     """Vectorized batch LOREG Art. 163 D'Hondt allocation over shape ``(N, C, P)``.
 
     Preserves full parity with :func:`allocate_dhondt_loreg` across arbitrary
@@ -1127,8 +1158,12 @@ def allocate_batch_vectorized(
                 f"is_autonomous_city shape {city_vec.shape} != ({num_c},)"
             )
 
-    out_dtype = np.int32 if int(seats_vec.max()) > 30000 else np.int16
-    out = np.zeros((n_draws, num_c, num_p), dtype=out_dtype)
+    if bool(np.any(seats_vec > 30000)):
+        out: npt.NDArray[np.int16] | npt.NDArray[np.int32] = np.zeros(
+            (n_draws, num_c, num_p), dtype=np.int32
+        )
+    else:
+        out = np.zeros((n_draws, num_c, num_p), dtype=np.int16)
     if n_draws == 0:
         return out
 

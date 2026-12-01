@@ -325,7 +325,7 @@ def classify_boe_2026_candidacy(raw_name: str) -> str:
     return "OTROS"
 
 
-def map_dat_candidacy_to_canonical(
+def map_dat_candidacy_to_canonical(  # noqa: C901 — multi-election DAT coalition rules table
     election_id: str,
     cpro: str,
     siglas: str,
@@ -396,8 +396,7 @@ def map_dat_candidacy_to_canonical(
         if (
             "MES COMPROMIS" in d
             or "COMPROMIS 2019" in d
-            or s.startswith("COMPROMIS")
-            or s.startswith("MES COMPROM")
+            or s.startswith(("COMPROMIS", "MES COMPROM"))
         ):
             return "COMPROMIS"
         if election_id == "2019-04" and s == "EN MAREA":
@@ -410,8 +409,7 @@ def map_dat_candidacy_to_canonical(
             or "A LA VALENCIANA" in d
             or (election_id == "2016-06" and "EN MAREA" in d)
             or "ELKARREKIN PODEMOS" in d
-            or s.startswith("PODEMOS")
-            or s.startswith("ECP")
+            or s.startswith(("PODEMOS", "ECP"))
         ):
             return "UP"
 
@@ -559,7 +557,7 @@ def map_ep_2024_party(acronym_or_title: str) -> str:
     return "OTROS"
 
 
-def map_regional_party_token(raw: str, title: str) -> str | None:
+def map_regional_party_token(raw: str, title: str) -> str | None:  # noqa: C901 — regional election token lookup
     """Map Wikipedia 2024-2026 regional election row label to canonical token."""
     up = fold_ascii(raw).upper().strip()
     if not up or any(
@@ -654,7 +652,7 @@ def normalize_header_party(
         r"\[\s*(?:(?:note|nb|lower-alpha|upper-alpha|lower-roman|n\.?b\.?)\s+)?[a-zA-Z0-9-]+\s*\]",
         "",
         raw_header,
-        flags=re.I,
+        flags=re.IGNORECASE,
     )
     clean = re.sub(r"\s+", " ", clean).strip()
     low = fold_ascii(clean).lower()
