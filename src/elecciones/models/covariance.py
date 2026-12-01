@@ -213,7 +213,7 @@ def build_stage1_log_factor(
     signs = np.where(eigvecs_k[max_rows, np.arange(eigvecs_k.shape[1])] < 0.0, -1.0, 1.0)
     eigvecs_k = eigvecs_k * signs[None, :]
     factor = eigvecs_k * np.sqrt(eigvals_k)[None, :]
-    return factor.astype(np.float32)
+    return np.asarray(factor, dtype=np.float32)
 
 
 def estimate_empirical_error_hierarchy(

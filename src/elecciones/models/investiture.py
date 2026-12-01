@@ -290,7 +290,7 @@ def _sum_seat_columns(
     cols = [p_idx[p] for p in parties if p in p_idx]
     if not cols:
         return np.zeros(n_sims, dtype=np.int32)
-    return seats_matrix[:, cols].sum(axis=1, dtype=np.int32)
+    return np.asarray(seats_matrix[:, cols].sum(axis=1), dtype=np.int32)
 
 
 def evaluate_first_ballot(
@@ -359,7 +359,7 @@ def _sum_share_columns(
     cols = [p_idx[p] for p in parties if p in p_idx]
     if not cols:
         return np.zeros(n_sims, dtype=np.float64)
-    return shares_matrix[:, cols].sum(axis=1, dtype=np.float64)
+    return np.asarray(shares_matrix[:, cols].sum(axis=1), dtype=np.float64)
 
 
 def _validate_seats_and_shares(
