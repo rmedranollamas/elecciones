@@ -257,7 +257,23 @@
       function renderLiveStatusBadges(nowMs) {
         const ts = typeof nowMs === "number" ? nowMs : Date.now();
         const badge = document.getElementById("blackout-badge");
+        const cdBadge = document.getElementById("countdown-badge");
         const archivalBanner = document.getElementById("archival-banner");
+        if (DATA.metadata && (DATA.metadata.tracker_mode || DATA.metadata.cycle_id === "next")) {
+          if (badge) {
+            badge.classList.remove("badge-blackout");
+            badge.classList.add("badge-ok");
+            badge.textContent = "Si hubiera elecciones hoy · Calibración 29-N";
+          }
+          if (cdBadge) {
+            cdBadge.textContent = "Nowcast continuo · Base 29-N";
+            cdBadge.style.display = "";
+          }
+          if (archivalBanner && archivalBanner.classList) {
+            archivalBanner.classList.toggle("visible", false);
+          }
+          return;
+        }
         const startIso = (DATA.metadata && DATA.metadata.blackout_start_cet) || "2026-11-24T00:00:00+01:00";
         const endIso = (DATA.metadata && DATA.metadata.blackout_end_cet) || "2026-11-29T20:00:00+01:00";
         const startMs = Date.parse(startIso), endMs = Date.parse(endIso);
@@ -277,7 +293,6 @@
           }
         }
 
-        const cdBadge = document.getElementById("countdown-badge");
         const elecIso = (DATA.metadata && DATA.metadata.election_date) || "2026-11-29";
         const elecMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(elecIso);
         if (cdBadge && elecMatch) {

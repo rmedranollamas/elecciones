@@ -302,6 +302,9 @@ def run_stage1(
             with_cis = chosen
             without_cis = chosen
 
+        from elecciones.config import CURRENT_TRACKER_CYCLE_ID
+        from elecciones.models.kernel_aggregator import BASELINE_ANCHOR_POLLSTER
+
         ratings_map = {r.pollster: r for r in ratings} if ratings else {}
         if all_up_to:
             w_all, _ = compute_poll_weights(
@@ -311,9 +314,14 @@ def run_stage1(
                 ratings_map=ratings_map,
                 hyperparams=hyperparams,
                 exclude_cis_headline=False,
+                quiet_mode=(election_id == CURRENT_TRACKER_CYCLE_ID),
             )
             tot_w = max(1e-12, float(w_all.sum()))
-            cis_w_sum = sum(float(w_all[i]) for i, p in enumerate(all_up_to) if p.is_cis)
+            cis_w_sum = sum(
+                float(w_all[i])
+                for i, p in enumerate(all_up_to)
+                if p.is_cis and p.pollster != BASELINE_ANCHOR_POLLSTER
+            )
             cis_w_pct = 100.0 * cis_w_sum / tot_w
         else:
             cis_w_pct = 0.0

@@ -19,10 +19,12 @@ from elecciones.config import (
     BLACKOUT_START_CET,
     MADRID_TZ,
     get_docs_dir,
+    get_forecast_output_path,
     get_metadata_dir,
     get_outputs_dir,
     get_polls_dir,
     is_in_blackout_window,
+    resolve_cycle_id,
 )
 from elecciones.ingest.cross_check import apply_manual_poll_overlay, load_manual_overlays
 from elecciones.ingest.wikipedia import load_national_polls
@@ -111,18 +113,21 @@ def _format_es_datetime(iso_dt: str | None) -> str:
 def _resolve_latest_poll_info(
     bundle: ForecastBundle,
     polls_dir: Path | None = None,
-) -> tuple[dict[str, Any] | None, int | None]:
+) -> tuple[dict[str, Any] | None, int | None, int | None]:
     """Resolve latest active poll metadata from bundle, local poll CSVs, or trend_series."""
     latest = dict(bundle.metadata.latest_poll) if bundle.metadata.latest_poll else None
-    n_polls = bundle.metadata.n_polls_2026
+    n_polls_2026 = bundle.metadata.n_polls_2026
+    n_polls_cycle = bundle.metadata.n_polls_cycle
+    is_tracker = bool(bundle.metadata.tracker_mode)
 
     if latest is None:
         polls_root = polls_dir or get_polls_dir()
-        nat_csv = polls_root / "national_2026.csv"
+        nat_csv = polls_root / ("national_tracker.csv" if is_tracker else "national_2026.csv")
+        manual_name = "manual_polls_next.csv" if is_tracker else "manual_polls_2026.csv"
+        manual_csv = polls_root / manual_name
         if nat_csv.is_file():
             try:
                 base_polls = load_national_polls(nat_csv)
-                manual_csv = polls_root / "manual_polls_2026.csv"
                 overlays = load_manual_overlays(manual_csv) if manual_csv.is_file() else []
                 eff_polls = (
                     apply_manual_poll_overlay(base_polls, overlays)
@@ -135,13 +140,20 @@ def _resolve_latest_poll_info(
                     as_of,
                     exclude_cis_headline=bundle.metadata.exclude_cis_headline,
                 )
-                if n_polls is None and resolved_n > 0:
-                    n_polls = resolved_n
+                if is_tracker:
+                    if n_polls_cycle is None:
+                        n_polls_cycle = resolved_n
+                elif n_polls_2026 is None and resolved_n > 0:
+                    n_polls_2026 = resolved_n
             except (OSError, SchemaValidationError, ValueError):
                 latest = None
 
     if latest is None:
-        trend_polls = list(bundle.trend_series.get("polls", []))
+        trend_polls = [
+            item
+            for item in bundle.trend_series.get("polls", [])
+            if str(item.get("pollster", "")) != "__29N_BASELINE__"
+        ]
         if trend_polls:
             ordered = sorted(
                 trend_polls,
@@ -162,10 +174,17 @@ def _resolve_latest_poll_info(
                 "same_day_count": len(same_day),
                 "same_day_others": [str(p.get("pollster", "")) for p in same_day[:-1]],
             }
-            if n_polls is None:
-                n_polls = len(ordered)
+            if is_tracker and n_polls_cycle is None:
+                n_polls_cycle = len(ordered)
+            elif not is_tracker and n_polls_2026 is None:
+                n_polls_2026 = len(ordered)
 
-    return latest, n_polls
+    if is_tracker and n_polls_cycle is None:
+        n_polls_cycle = 0
+    if not is_tracker and n_polls_cycle is None:
+        n_polls_cycle = n_polls_2026
+
+    return latest, n_polls_2026, n_polls_cycle
 
 
 def _build_freshness_context(
@@ -190,16 +209,18 @@ def _build_freshness_context(
             "same_day_others": others,
         }
 
+    is_tracker = bool(meta_dict.get("tracker_mode", False))
     days_left: int | None = None
-    try:
-        d_elec = date.fromisoformat(str(meta_dict.get("election_date", "")))
-        d_as_of = date.fromisoformat(str(meta_dict.get("as_of_date", "")))
-        today_madrid = datetime.now(MADRID_TZ).date()
-        ref_date = max(d_as_of, today_madrid)
-        raw_days_left = (d_elec - ref_date).days
-        days_left = raw_days_left if raw_days_left >= 0 else None
-    except ValueError:
-        days_left = None
+    if not is_tracker:
+        try:
+            d_elec = date.fromisoformat(str(meta_dict.get("election_date", "")))
+            d_as_of = date.fromisoformat(str(meta_dict.get("as_of_date", "")))
+            today_madrid = datetime.now(MADRID_TZ).date()
+            ref_date = max(d_as_of, today_madrid)
+            raw_days_left = (d_elec - ref_date).days
+            days_left = raw_days_left if raw_days_left >= 0 else None
+        except ValueError:
+            days_left = None
 
     return {
         "generated_at_iso": str(meta_dict.get("generated_at", "")),
@@ -207,7 +228,14 @@ def _build_freshness_context(
         "as_of_human": _format_es_date(meta_dict.get("as_of_date")),
         "latest_poll": latest_ctx,
         "n_polls_2026": meta_dict.get("n_polls_2026"),
+        "n_polls_cycle": meta_dict.get("n_polls_cycle"),
         "days_to_election": days_left,
+        "tracker_mode": is_tracker,
+        "cycle_id": str(meta_dict.get("cycle_id") or ("next" if is_tracker else "2026-11")),
+        "baseline_election_id": str(
+            meta_dict.get("baseline_election_id") or ("2026-11" if is_tracker else "2023-07")
+        ),
+        "baseline_label": "29-N (2026)" if is_tracker else "23-J (2023)",
     }
 
 
@@ -336,16 +364,28 @@ def build_dashboard_payload(
         compact_consts.append(_compact_constituency_dict(con.to_dict(), v_prior))
 
     meta_dict = bundle.metadata.to_dict()
-    latest_poll, n_polls_2026 = _resolve_latest_poll_info(bundle, polls_dir=polls_dir)
+    latest_poll, n_polls_2026, n_polls_cycle = _resolve_latest_poll_info(
+        bundle, polls_dir=polls_dir
+    )
     if latest_poll is not None:
         meta_dict["latest_poll"] = latest_poll
     if n_polls_2026 is not None:
         meta_dict["n_polls_2026"] = int(n_polls_2026)
+    if n_polls_cycle is not None:
+        meta_dict["n_polls_cycle"] = int(n_polls_cycle)
+    eff_cycle = resolve_cycle_id(
+        meta_dict.get("cycle_id") or ("next" if meta_dict.get("tracker_mode") else "2026-11")
+    )
+    meta_dict["cycle_id"] = eff_cycle
+    meta_dict["tracker_mode"] = bool(eff_cycle == "next")
+
     # Ensure blackout flag and phase match live window cleanly regardless of snapshot build time
     now_madrid = datetime.now(MADRID_TZ)
-    live_blackout = bool(is_in_blackout_window(now_madrid))
+    live_blackout = bool(is_in_blackout_window(now_madrid, cycle=eff_cycle))
     meta_dict["live_blackout_active"] = live_blackout
-    if now_madrid >= BLACKOUT_END_CET:
+    if eff_cycle == "next":
+        blackout_phase = "tracker"
+    elif now_madrid >= BLACKOUT_END_CET:
         blackout_phase = "post"
     elif live_blackout:
         blackout_phase = "blackout"
@@ -389,7 +429,12 @@ def generate_dashboard(
     polls_dir: Path | None = None,
 ) -> Path:
     """Compile zero-backend interactive HTML editorial dashboard from forecast artifacts."""
-    resolved_forecast = forecast_path or (get_outputs_dir() / "forecast_29n.json")
+    if forecast_path is not None:
+        resolved_forecast = forecast_path
+    else:
+        tracker_json = get_forecast_output_path("next")
+        replay_json = get_forecast_output_path("2026-11")
+        resolved_forecast = tracker_json if tracker_json.is_file() else replay_json
     if not resolved_forecast.is_file():
         raise FileNotFoundError(
             f"Forecast JSON not found at {resolved_forecast}; run `elecciones forecast` first."
@@ -457,6 +502,17 @@ def generate_dashboard(
         investiture=payload["investiture"],
         top_parties=top_parties,
         has_backtest=backtest is not None,
+        backtest_meta=(
+            {
+                "n_elections": len(backtest.elections),
+                "first_election": backtest.elections[0] if backtest.elections else "2015-12",
+                "last_election": backtest.elections[-1] if backtest.elections else "2026-11",
+                "total_races": int(backtest.total_constituency_races),
+                "total_seats": int(backtest.total_seats),
+            }
+            if backtest is not None
+            else None
+        ),
         payload_json=payload_json,
     )
     script_match = re.search(r"<script>(.*?)</script>\s*</body>", rendered, re.DOTALL)

@@ -1911,6 +1911,11 @@ class ForecastMetadata:
     simulation_runtime_ms: float
     latest_poll: dict[str, Any] | None = None
     n_polls_2026: int | None = None
+    cycle_id: str | None = None
+    tracker_mode: bool = False
+    baseline_election_id: str | None = None
+    baseline_election_date: str | None = None
+    n_polls_cycle: int | None = None
 
     def __post_init__(self) -> None:
         gen_s = _require_non_empty_str(self.generated_at, "generated_at")
@@ -1935,6 +1940,15 @@ class ForecastMetadata:
             _require_mapping(self.latest_poll, "latest_poll")
         if self.n_polls_2026 is not None and _require_int(self.n_polls_2026, "n_polls_2026") < 0:
             raise SchemaValidationError("n_polls_2026 must be >= 0")
+        if self.cycle_id is not None:
+            _require_non_empty_str(self.cycle_id, "cycle_id")
+        _require_bool(self.tracker_mode, "tracker_mode")
+        if self.baseline_election_id is not None:
+            _require_non_empty_str(self.baseline_election_id, "baseline_election_id")
+        if self.baseline_election_date is not None:
+            parse_iso_date(self.baseline_election_date)
+        if self.n_polls_cycle is not None and _require_int(self.n_polls_cycle, "n_polls_cycle") < 0:
+            raise SchemaValidationError("n_polls_cycle must be >= 0")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ForecastMetadata:
@@ -1949,6 +1963,26 @@ class ForecastMetadata:
         n_polls_2026 = (
             _require_int(raw_n_polls, "n_polls_2026")
             if raw_n_polls is not None
+            else None
+        )
+        raw_n_cycle = d.get("n_polls_cycle")
+        n_polls_cycle = (
+            _require_int(raw_n_cycle, "n_polls_cycle")
+            if raw_n_cycle is not None
+            else None
+        )
+        raw_cycle = d.get("cycle_id")
+        cycle_id = _require_non_empty_str(raw_cycle, "cycle_id") if raw_cycle is not None else None
+        raw_base_id = d.get("baseline_election_id")
+        baseline_election_id = (
+            _require_non_empty_str(raw_base_id, "baseline_election_id")
+            if raw_base_id is not None
+            else None
+        )
+        raw_base_dt = d.get("baseline_election_date")
+        baseline_election_date = (
+            _require_non_empty_str(raw_base_dt, "baseline_election_date")
+            if raw_base_dt is not None
             else None
         )
         return cls(
@@ -1969,6 +2003,11 @@ class ForecastMetadata:
             ),
             latest_poll=latest_poll,
             n_polls_2026=n_polls_2026,
+            cycle_id=cycle_id,
+            tracker_mode=_require_bool(d.get("tracker_mode", False), "tracker_mode"),
+            baseline_election_id=baseline_election_id,
+            baseline_election_date=baseline_election_date,
+            n_polls_cycle=n_polls_cycle,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1987,6 +2026,16 @@ class ForecastMetadata:
             out["latest_poll"] = dict(self.latest_poll)
         if self.n_polls_2026 is not None:
             out["n_polls_2026"] = int(self.n_polls_2026)
+        if self.cycle_id is not None:
+            out["cycle_id"] = self.cycle_id
+        if self.tracker_mode:
+            out["tracker_mode"] = True
+        if self.baseline_election_id is not None:
+            out["baseline_election_id"] = self.baseline_election_id
+        if self.baseline_election_date is not None:
+            out["baseline_election_date"] = self.baseline_election_date
+        if self.n_polls_cycle is not None:
+            out["n_polls_cycle"] = int(self.n_polls_cycle)
         return out
 
 

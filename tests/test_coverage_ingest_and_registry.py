@@ -57,8 +57,12 @@ from elecciones.ingest.wikipedia import (
     _parse_fieldwork_dates,
     build_national_2015_2023_polls,
     build_national_2026_polls,
+    build_national_tracker_polls,
     build_regional_2026_polls,
+    build_regional_tracker_polls,
     ensure_wiki_html,
+    load_national_polls,
+    load_regional_polls,
 )
 from elecciones.schemas import SchemaValidationError, load_parties_catalog
 
@@ -828,4 +832,223 @@ def test_wikipedia_parsers_and_cross_check_overlays_coverage(tmp_path: Path) -> 
         [_mk("Sigma Dos", "El Mundo", 0.30)],
     )
     assert len(rep["flagged_discrepancies"]) >= 1
+
+
+def test_build_congress_2026_from_rtve_and_tracker_config_coverage(tmp_path: Path) -> None:
+    """Exercise RTVE 2026-11 Congress builder, party mapping, and tracker cycle helpers."""
+    from elecciones.config import (
+        get_forecast_output_path,
+        is_in_blackout_window,
+        resolve_cycle_id,
+    )
+    from elecciones.ingest.elections import (
+        _map_rtve_2026_party,
+        build_congress_2026_from_rtve,
+    )
+    from elecciones.schemas import SchemaValidationError
+
+    assert _map_rtve_2026_party("F. AMPLIO", "07") == "ARA_MES"
+    assert _map_rtve_2026_party("NONEXISTENT", "28") == "OTROS"
+
+    assert resolve_cycle_id("tracker") == "next"
+    assert resolve_cycle_id("29n") == "2026-11"
+    with pytest.raises(ValueError, match="Unsupported cycle"):
+        resolve_cycle_id("invalid-cycle")
+    assert get_forecast_output_path("29n", outputs_dir=tmp_path).name == "forecast_29n.json"
+    assert get_forecast_output_path("next", outputs_dir=tmp_path).name == "forecast_tracker.json"
+    assert is_in_blackout_window("2026-11-26T12:00:00+01:00", cycle="next") is False
+    assert is_in_blackout_window("2026-11-26T12:00:00+01:00", cycle="2026-11") is True
+
+    empty_raw = tmp_path / "empty_raw"
+    empty_elec = tmp_path / "empty_elec"
+    with pytest.raises(FileNotFoundError, match="Missing RTVE"):
+        build_congress_2026_from_rtve(
+            offline=True,
+            refresh=True,
+            raw_cache_dir=empty_raw,
+            elections_dir=empty_elec,
+            write_file=False,
+        )
+
+    raw_cache = tmp_path / "raw"
+    rtve_dir = raw_cache / "rtve_2026"
+    rtve_dir.mkdir(parents=True)
+    elec_dir = tmp_path / "elec"
+    elec_dir.mkdir()
+
+    zonas: list[dict[str, Any]] = []
+    part_by_cpro: dict[str, dict[str, int]] = {}
+    for cpro, _name, *_rest in PROVINCE_SPECS:
+        is_cm = cpro in ("51", "52")
+        if is_cm:
+            zonas.append(
+                {
+                    "id_provincia": int(cpro),
+                    "escanos_total": 1,
+                    "partidos": [
+                        {"siglas_n": "PP", "votos": 12_000, "escanos": 1},
+                        {"siglas_n": "PSOE", "votos": 8_000, "escanos": 0},
+                    ],
+                }
+            )
+            part_by_cpro[cpro] = {
+                "escrutado_absoluto": 50_000,
+                "participacion_absoluto": 21_000,
+                "nulos_absoluto": 500,
+                "en_blanco_absoluto": 500,
+            }
+        else:
+            zonas.append(
+                {
+                    "id_provincia": int(cpro),
+                    "escanos_total": 3,
+                    "partidos": [
+                        {"siglas_n": "PP", "votos": 50_000, "escanos": 2},
+                        {"siglas_n": "PSOE", "votos": 30_000, "escanos": 1},
+                    ],
+                }
+            )
+            part_by_cpro[cpro] = {
+                "escrutado_absoluto": 120_000,
+                "participacion_absoluto": 82_000,
+                "nulos_absoluto": 1_000,
+                "en_blanco_absoluto": 1_000,
+            }
+
+    (rtve_dir / "2026-mapa.json").write_text(
+        json.dumps({"mapa": {"zonas": zonas}}), encoding="utf-8"
+    )
+    (rtve_dir / "2026-participacion-all.json").write_text(
+        json.dumps(part_by_cpro), encoding="utf-8"
+    )
+
+    out_26 = build_congress_2026_from_rtve(
+        offline=True,
+        raw_cache_dir=raw_cache,
+        elections_dir=elec_dir,
+        write_file=True,
+    )
+    assert len(out_26) == 52 and (elec_dir / "congress_2026_11.csv").is_file()
+    # Second call with snapshot present hits offline snapshot fast path
+    reloaded = build_congress_2026_from_rtve(
+        offline=True,
+        refresh=False,
+        raw_cache_dir=empty_raw,
+        elections_dir=elec_dir,
+        write_file=False,
+    )
+    assert len(reloaded) == 52
+
+    # Seat mismatch raises SchemaValidationError cleanly
+    bad_zonas = json.loads((rtve_dir / "2026-mapa.json").read_text(encoding="utf-8"))
+    bad_zonas["mapa"]["zonas"][0]["partidos"][0]["escanos"] = 0
+    bad_zonas["mapa"]["zonas"][0]["partidos"][1]["escanos"] = 3
+    (rtve_dir / "2026-mapa.json").write_text(json.dumps(bad_zonas), encoding="utf-8")
+    with pytest.raises(SchemaValidationError, match="seat discrepancies"):
+        build_congress_2026_from_rtve(
+            offline=True,
+            raw_cache_dir=raw_cache,
+            elections_dir=elec_dir,
+            write_file=False,
+        )
+
+
+def test_tracker_poll_builders_and_loaders_coverage(tmp_path: Path) -> None:
+    """Cover build_national_tracker_polls, build_regional_tracker_polls, and missing CSV errors."""
+    raw_cache = tmp_path / "raw_cache"
+    wiki_dir = raw_cache / "wiki_html"
+    wiki_dir.mkdir(parents=True)
+    empty_raw = tmp_path / "empty_raw"
+    empty_raw.mkdir()
+    polls_dir = tmp_path / "polls"
+    polls_dir.mkdir()
+
+    # Missing CSVs raise FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="Missing national polls CSV"):
+        load_national_polls(polls_dir / "national_tracker.csv")
+    with pytest.raises(FileNotFoundError, match="Missing regional polls CSV"):
+        load_regional_polls(polls_dir / "regional_tracker.csv")
+
+    # Missing HTML in offline mode without prior CSV writes empty snapshots cleanly
+    assert (
+        build_national_tracker_polls(
+            offline=True, raw_cache_dir=empty_raw, polls_dir=polls_dir, write_file=True
+        )
+        == []
+    )
+    assert (
+        build_regional_tracker_polls(
+            offline=True, raw_cache_dir=empty_raw, polls_dir=polls_dir, write_file=True
+        )
+        == []
+    )
+    # Offline reload when HTML missing falls back to existing CSV snapshots
+    assert (
+        build_national_tracker_polls(
+            offline=True, raw_cache_dir=empty_raw, polls_dir=polls_dir, write_file=False
+        )
+        == []
+    )
+    assert (
+        build_regional_tracker_polls(
+            offline=True, raw_cache_dir=empty_raw, polls_dir=polls_dir, write_file=False
+        )
+        == []
+    )
+
+    # Seed active post-29N tracker HTML tables and parse them
+    (wiki_dir / "next.html").write_text(
+        "<!-- elecciones-wiki-title: Opinion polling for the next Spanish general election -->\n"
+        "<h2>2026</h2>"
+        '<table class="wikitable">'
+        "<tr><th>Polling firm/Commissioner</th><th>Fieldwork date</th><th>Sample size</th>"
+        "<th>Turnout</th><th>PP</th><th>PSOE</th><th>Vox</th></tr>"
+        "<tr><td>Sigma Dos</td><td>30 Nov–1 Dec 2026</td><td>1,200</td><td>70%</td>"
+        "<td>33.0</td><td>28.0</td><td>16.0</td></tr>"
+        "</table>",
+        encoding="utf-8",
+    )
+    (wiki_dir / "next-sub.html").write_text(
+        "<!-- elecciones-wiki-title: Opinion polling for the next Spanish general "
+        "election (subnational) -->\n"
+        "<h2>Andalusia</h2>"
+        '<table class="wikitable">'
+        "<tr><th>Polling firm/Commissioner</th><th>Fieldwork date</th><th>Sample size</th>"
+        "<th>Turnout</th><th>PP</th><th>PSOE</th><th>Vox</th></tr>"
+        "<tr><td>GAD3</td><td>30 Nov–1 Dec 2026</td><td>800</td><td>70%</td>"
+        "<td>34.0</td><td>27.0</td><td>15.0</td></tr>"
+        "</table>",
+        encoding="utf-8",
+    )
+    nat_recs = build_national_tracker_polls(
+        offline=True, raw_cache_dir=raw_cache, polls_dir=polls_dir, write_file=True
+    )
+    reg_recs = build_regional_tracker_polls(
+        offline=True, raw_cache_dir=raw_cache, polls_dir=polls_dir, write_file=True
+    )
+    assert len(nat_recs) == 1 and nat_recs[0].election_id == "next"
+    assert len(reg_recs) == 1
+
+    # Redirected prior-cycle HTML preserves existing tracker CSV rows
+    (wiki_dir / "next.html").write_text(
+        "<!-- elecciones-wiki-title: Opinion polling for the 2026 Spanish general election -->\n",
+        encoding="utf-8",
+    )
+    (wiki_dir / "next-sub.html").write_text(
+        "<!-- elecciones-wiki-title: Subnational opinion polling for the 2026 Spanish "
+        "general election -->\n",
+        encoding="utf-8",
+    )
+    assert len(
+        build_national_tracker_polls(
+            offline=True, raw_cache_dir=raw_cache, polls_dir=polls_dir, write_file=False
+        )
+    ) == 1
+    assert len(
+        build_regional_tracker_polls(
+            offline=True, raw_cache_dir=raw_cache, polls_dir=polls_dir, write_file=False
+        )
+    ) == 1
+
+
 

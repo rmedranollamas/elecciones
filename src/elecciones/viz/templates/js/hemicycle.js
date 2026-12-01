@@ -98,6 +98,13 @@
         document.getElementById("t-prob").textContent = tierSums.prob;
         document.getElementById("t-juego").textContent = tierSums.jue;
 
+        const baseRes = (DATA.national && DATA.national.baseline_results) || {};
+        const baseSeatsMap = baseRes.national_seats || {};
+        const hasBaseSeats = Object.keys(baseSeatsMap).length > 0;
+        const deltaHdr = document.getElementById("nat-delta-hdr");
+        if (deltaHdr && baseRes.election_id) {
+          deltaHdr.textContent = baseRes.election_id === "2026-11" ? "vs 29-N" : "vs 23-J";
+        }
         const tbody = document.querySelector("#national-table tbody");
         const maxVs = Math.max(0.35, ...displayRows.map(r => r.vsP90));
         tbody.innerHTML = displayRows.map(r => {
@@ -105,6 +112,15 @@
           const lPct = Math.min(100, (r.vsP10 / maxVs) * 100);
           const wPct = Math.max(3, Math.min(100 - lPct, ((r.vsP90 - r.vsP10) / maxVs) * 100));
           const mPct = Math.min(98, (r.vsMean / maxVs) * 100);
+          let deltaHtml = "—";
+          if (hasBaseSeats) {
+            const baseS = Number(baseSeatsMap[r.pid] || 0);
+            const curS = cf ? r.sMed : r.sMean;
+            const diffS = curS - baseS;
+            const dCol = diffS >= 0.45 ? "#15803d" : diffS <= -0.45 ? "#b91c1c" : "#57534e";
+            const dStr = Math.abs(diffS) < 0.05 ? "=" : (diffS > 0 ? `+${cf ? Math.round(diffS) : fmtNum(diffS, 1)}` : (cf ? String(Math.round(diffS)) : fmtNum(diffS, 1)));
+            deltaHtml = `<span style="color:${dCol};font-weight:${Math.abs(diffS) >= 0.45 ? 700 : 500};" title="Base: ${baseS} escaños">${dStr}</span>`;
+          }
           return `
             <tr>
               <td><span class="party-chip"><span class="dot" style="background:${col}"></span>${esc(pShort(r.pid))}</span></td>
@@ -117,6 +133,7 @@
                 </span>
               </td>
               <td class="num"><strong>${cf ? r.sMed : fmtNum(r.sMean, 1)}</strong></td>
+              <td class="num">${deltaHtml}</td>
               <td class="num">${r.sP10 === r.sP90 ? r.sMed : `${r.sP10}–${r.sP90}`}</td>
               <td class="num">${r.seg}</td>
               <td class="num">${cf ? "—" : r.prob}</td>
@@ -135,7 +152,10 @@
         if (wPctCis !== null || Object.keys(heCis).length > 0) {
           const wTxt = wPctCis !== null ? `Peso efectivo CIS en Etapa 1: <strong>${wPctCis.toFixed(2)}%</strong>` : "";
           const heTxt = ["PP", "PSOE", "VOX"].filter(p => p in heCis).map(p => `${esc(pShort(p))} ${heCis[p] >= 0 ? "+" : ""}${Number(heCis[p]).toFixed(2)} pp`).join(", ");
-          heNote = `<div class="muted" style="margin-top:5px;font-size:11px;">${wTxt}${wTxt && heTxt ? " · " : ""}${heTxt ? `Sesgo de casa Jackman descontado al CIS: ${heTxt}` : ""}${DATA.metadata.as_of_date ? " (el barómetro #3584 aporta principalmente estructura geográfica en Etapa 2)." : ""}</div>`;
+          const stage2CisNote = DATA.metadata && DATA.metadata.tracker_mode
+            ? " (en Etapa 2 se parte directamente de los resultados provinciales del 29-N)."
+            : (DATA.metadata.as_of_date ? " (el barómetro #3584 aporta principalmente estructura geográfica en Etapa 2)." : "");
+          heNote = `<div class="muted" style="margin-top:5px;font-size:11px;">${wTxt}${wTxt && heTxt ? " · " : ""}${heTxt ? `Sesgo de casa Jackman descontado al CIS: ${heTxt}` : ""}${stage2CisNote}</div>`;
         }
         const cisChipsHtml = keyP.filter(p => p in wCis && p in woCis).map(p => {
           const diff = (wCis[p] - woCis[p]) * 100;
@@ -249,8 +269,9 @@
         }
 
         const totalShown = seatTokens.length;
+        const chamberLbl = (DATA.metadata && DATA.metadata.tracker_mode) ? "escaños · Congreso (Hoy)" : "escaños · Congreso 29-N";
         html += `<text x="380" y="340" text-anchor="middle" font-family="Georgia,serif" font-size="30" font-weight="700" fill="#121212">${totalShown}</text>`;
-        html += `<text x="380" y="362" text-anchor="middle" font-size="12" fill="#57534e">escaños · Congreso 29-N</text>`;
+        html += `<text x="380" y="362" text-anchor="middle" font-size="12" fill="#57534e">${chamberLbl}</text>`;
         svg.innerHTML = html;
 
         svg.querySelectorAll(".seat-dot").forEach(el => {

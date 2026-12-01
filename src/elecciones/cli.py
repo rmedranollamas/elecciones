@@ -17,15 +17,20 @@ from typer.core import TyperCommand, TyperGroup
 
 from elecciones.config import (
     BLACKOUT_BANNER,
+    CURRENT_TRACKER_CYCLE_ID,
     DEFAULT_N_SIMS,
+    ELECTION_DATE_2026,
+    HISTORICAL_ELECTION_DATES,
     SIMULATION_SEED,
     evaluate_lifecycle,
     get_docs_dir,
     get_elections_dir,
+    get_forecast_output_path,
     get_metadata_dir,
     get_outputs_dir,
     get_polls_dir,
     is_in_blackout_window,
+    resolve_cycle_id,
 )
 from elecciones.models.dhondt import allocate_dhondt_loreg
 from elecciones.schemas import (
@@ -64,7 +69,7 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
     context_settings={"max_content_width": _HELP_WIDTH, "help_option_names": ["-h", "--help"]},
-    help="Spain 29-N (2026) Congress statistical electoral predictor & LOREG Art. 163 toolkit.",
+    help="Spain Congress statistical electoral poll tracker & LOREG Art. 163 toolkit.",
 )
 
 
@@ -109,6 +114,15 @@ def _backtest_cache_is_fresh(
     if elections_dir.is_dir():
         deps.extend(sorted(elections_dir.glob("*.csv")))
     return all(not (dep.is_file() and dep.stat().st_mtime > bt_mtime + 1e-6) for dep in deps)
+
+
+def _resolve_effective_cycle(cycle: str | None, as_of: date | None) -> str:
+    """Resolve CLI cycle option, defaulting to post-29N tracker unless pre-29N date given."""
+    if cycle is not None:
+        return resolve_cycle_id(cycle)
+    if as_of is not None and as_of <= ELECTION_DATE_2026:
+        return "2026-11"
+    return CURRENT_TRACKER_CYCLE_ID
 
 
 def _read_json_input(input_path: Path | None) -> Any:
@@ -242,6 +256,13 @@ def fetch_command(
         int,
         typer.Option("--since", help="Earliest general election year to ingest."),
     ] = 2015,
+    cycle: Annotated[
+        str | None,
+        typer.Option(
+            "--cycle",
+            help="Target cycle: 'next' (post-29N tracker) or '2026-11' (29-N replay).",
+        ),
+    ] = None,
     offline: Annotated[
         bool,
         typer.Option("--offline/--no-offline", help="Validate local snapshots without HTTP calls."),
@@ -260,7 +281,9 @@ def fetch_command(
 ) -> None:
     """Ingest election results, Wikipedia polls, and CIS #3584 into data/ snapshots."""
     try:
-        if respect_blackout and is_in_blackout_window(now):
+        if cycle is not None:
+            resolve_cycle_id(cycle)
+        if respect_blackout and is_in_blackout_window(now, cycle=cycle):
             typer.echo(BLACKOUT_BANNER)
             return
         if now is not None:
@@ -274,19 +297,28 @@ def fetch_command(
         summary = fetch_all(since=since, offline=offline)
         console = Console()
         table = Table(
-            title="29-N Data Ingestion Summary",
+            title="Electoral Data Ingestion Summary",
             show_header=True,
             header_style="bold cyan",
         )
+        n_el = len(HISTORICAL_ELECTION_DATES)
         table.add_column("Dataset", style="bold")
         table.add_column("Records / Status", justify="right")
         table.add_row("Constituencies (2026 BOE)", str(summary["constituencies"]))
         table.add_row("Parties (2026 BOE mask)", str(summary["parties"]))
-        table.add_row("Congress Elections Verified", "5 x 52 districts (1,750 seats)")
+        table.add_row(
+            "Congress Elections Verified",
+            f"{n_el} x 52 districts ({n_el * 350:,} seats)",
+        )
         table.add_row("Europarl 2024 + Regional", "52 + 40 rows")
         table.add_row("Historical Polls (2015–2023)", str(summary["polls_2015_2023"]))
         table.add_row("29-N National Polls", str(summary["polls_2026_effective"]))
+        table.add_row("Tracker National Polls ('next')", str(summary.get("polls_tracker", 0)))
         table.add_row("29-N Regional/Provincial Polls", str(summary["regional_polls_2026"]))
+        table.add_row(
+            "Tracker Regional/Provincial Polls",
+            str(summary.get("regional_polls_tracker", 0)),
+        )
         table.add_row("CIS #3584 Provincial (IPF)", str(summary["cis_3584_districts"]))
         b_rep = summary.get("brujula_reconciliation", {})
         if "matched_polls" in b_rep:
@@ -390,7 +422,7 @@ def backtest_command(
         typer.Option("--output", "-o", help="Output JSON path for backtest_summary.json."),
     ] = None,
 ) -> None:
-    """Run nested leave-one-election-out calibration across 2015-D through 2023-J."""
+    """Run nested leave-one-election-out calibration across 2015-D through 2026-N."""
     resolved_output = output or (get_outputs_dir() / "backtest_summary.json")
     try:
         parsed_horizons = [int(x.strip()) for x in horizons.split(",") if x.strip()]
@@ -462,6 +494,13 @@ def backtest_command(
 
 @app.command(name="forecast", cls=_WideHelpCommand)
 def forecast_command(
+    cycle: Annotated[
+        str | None,
+        typer.Option(
+            "--cycle",
+            help="Target cycle: 'next' (default ongoing tracker) or '2026-11' (29-N replay).",
+        ),
+    ] = None,
     as_of: Annotated[
         str | None,
         typer.Option("--as-of", help="Cutoff date (YYYY-MM-DD) for point-in-time forecast."),
@@ -492,7 +531,7 @@ def forecast_command(
     ] = SIMULATION_SEED,
     manual_polls: Annotated[
         Path | None,
-        typer.Option("--manual-polls", help="Optional override path for manual_polls_2026.csv."),
+        typer.Option("--manual-polls", help="Optional override path for manual polls CSV."),
     ] = None,
     backtest_path: Annotated[
         Path | None,
@@ -511,25 +550,28 @@ def forecast_command(
     ] = None,
     output: Annotated[
         Path | None,
-        typer.Option("--output", "-o", help="Output JSON path for forecast_29n.json."),
+        typer.Option("--output", "-o", help="Output JSON path (defaults to cycle forecast file)."),
     ] = None,
 ) -> None:
-    """Run Stages 1-4 to generate forecast_29n.json across all 52 constituencies."""
-    resolved_output = output or (get_outputs_dir() / "forecast_29n.json")
+    """Run Stages 1-4 across all 52 constituencies and save forecast JSON."""
     try:
-        if respect_blackout and is_in_blackout_window(now):
-            typer.echo(BLACKOUT_BANNER)
-            return
-        ref_now = _parse_optional_cli_datetime(now)
-
         parsed_as_of: date | None = None
         if as_of is not None:
             parsed_as_of = _parse_strict_cli_iso_date(as_of, "--as-of")
+
+        eff_cycle = _resolve_effective_cycle(cycle, parsed_as_of)
+        resolved_output = output or get_forecast_output_path(eff_cycle)
 
         if engine not in {"ensemble", "kernel", "state_space"}:
             raise ValueError(
                 f"Invalid --engine {engine!r}; expected ensemble, kernel, or state_space"
             )
+
+        blackout_cycle = cycle if (cycle is not None or parsed_as_of is None) else eff_cycle
+        if respect_blackout and is_in_blackout_window(now, cycle=blackout_cycle):
+            typer.echo(BLACKOUT_BANNER)
+            return
+        ref_now = _parse_optional_cli_datetime(now)
 
         from elecciones.models.simulator import run_forecast_simulation
         from elecciones.schemas import ForecastEngine
@@ -541,6 +583,7 @@ def forecast_command(
         )
         bundle = run_forecast_simulation(
             as_of=parsed_as_of,
+            cycle=eff_cycle,
             engine=eng_lit,
             exclude_cis_headline=exclude_cis_headline,
             n_sims=n_sims,
@@ -551,9 +594,14 @@ def forecast_command(
             now=ref_now,
         )
         console = Console()
+        title_prefix = (
+            "Spain Congress Poll Tracker (Nowcast)"
+            if bundle.metadata.tracker_mode
+            else "Spain 29-N Congress Forecast"
+        )
         table = Table(
             title=(
-                f"Spain 29-N Congress Forecast (as of {bundle.metadata.as_of_date}, "
+                f"{title_prefix} (as of {bundle.metadata.as_of_date}, "
                 f"{bundle.metadata.n_sims:,} sims, {bundle.metadata.engine})"
             ),
             show_header=True,
@@ -620,9 +668,16 @@ def forecast_command(
 
 @app.command(name="dashboard", cls=_WideHelpCommand)
 def dashboard_command(
+    cycle: Annotated[
+        str | None,
+        typer.Option(
+            "--cycle",
+            help="Target cycle: 'next' (default ongoing tracker) or '2026-11' (29-N replay).",
+        ),
+    ] = None,
     input_path: Annotated[
         Path | None,
-        typer.Option("--input", "-i", help="Path to forecast_29n.json."),
+        typer.Option("--input", "-i", help="Path to forecast JSON (tracker or 29-N)."),
     ] = None,
     backtest_path: Annotated[
         Path | None,
@@ -649,7 +704,19 @@ def dashboard_command(
     ] = None,
 ) -> None:
     """Compile zero-backend interactive HTML editorial dashboard into docs/index.html."""
-    resolved_input = input_path or (get_outputs_dir() / "forecast_29n.json")
+    if input_path is not None:
+        resolved_input = input_path
+    elif cycle is not None:
+        try:
+            resolved_input = get_forecast_output_path(resolve_cycle_id(cycle))
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+    else:
+        tracker_json = get_forecast_output_path(CURRENT_TRACKER_CYCLE_ID)
+        resolved_input = (
+            tracker_json if tracker_json.is_file() else get_forecast_output_path("2026-11")
+        )
     resolved_backtest = backtest_path or (get_outputs_dir() / "backtest_summary.json")
     resolved_ratings = ratings_path
     resolved_output = output or (get_docs_dir() / "index.html")
@@ -678,6 +745,13 @@ def dashboard_command(
 
 @app.command(name="run-all", cls=_WideHelpCommand)
 def run_all_command(
+    cycle: Annotated[
+        str | None,
+        typer.Option(
+            "--cycle",
+            help="Target cycle: 'next' (default ongoing tracker) or '2026-11' (29-N replay).",
+        ),
+    ] = None,
     offline: Annotated[
         bool,
         typer.Option("--offline/--no-offline", help="Use cached/committed CSV snapshots."),
@@ -748,19 +822,22 @@ def run_all_command(
 ) -> None:
     """Execute full pipeline: fetch -> ratings -> backtest -> forecast -> dashboard."""
     try:
-        if respect_blackout and is_in_blackout_window(now):
-            typer.echo(BLACKOUT_BANNER)
-            return
-        ref_now = _parse_optional_cli_datetime(now)
-
         parsed_as_of: date | None = None
         if as_of is not None:
             parsed_as_of = _parse_strict_cli_iso_date(as_of, "--as-of")
+
+        eff_cycle = _resolve_effective_cycle(cycle, parsed_as_of)
+
+        blackout_cycle = cycle if (cycle is not None or parsed_as_of is None) else eff_cycle
+        if respect_blackout and is_in_blackout_window(now, cycle=blackout_cycle):
+            typer.echo(BLACKOUT_BANNER)
+            return
 
         if engine not in {"ensemble", "kernel", "state_space"}:
             raise ValueError(
                 f"Invalid --engine {engine!r}; expected ensemble, kernel, or state_space"
             )
+        ref_now = _parse_optional_cli_datetime(now)
 
         from elecciones.backtest.runner import run_backtest
         from elecciones.ingest import fetch_all
@@ -773,7 +850,7 @@ def run_all_command(
         from elecciones.viz.dashboard import generate_dashboard
 
         console = Console()
-        console.print("[bold cyan]1/5[/] Ingesting & validating 29-N datasets…")
+        console.print("[bold cyan]1/5[/] Ingesting & validating electoral datasets…")
         fetch_all(offline=offline)
 
         console.print("[bold cyan]2/5[/] Computing pollster accuracy & house effects…")
@@ -792,7 +869,7 @@ def run_all_command(
                 f"{rich_escape(str(bt_out))}"
             )
         else:
-            console.print("[bold cyan]3/5[/] Running out-of-sample LOOCV calibration (2015–2023)…")
+            console.print("[bold cyan]3/5[/] Running out-of-sample LOOCV calibration (2015–2026)…")
             run_backtest(
                 horizons=(15, 6, 1),
                 n_sims=backtest_sims,
@@ -800,15 +877,19 @@ def run_all_command(
                 output_path=bt_out,
             )
 
-        console.print(f"[bold cyan]4/5[/] Simulating {n_sims:,} elections ({engine})…")
+        console.print(
+            f"[bold cyan]4/5[/] Simulating {n_sims:,} elections "
+            f"(cycle={eff_cycle}, engine={engine})…"
+        )
         eng_lit: ForecastEngine = (
             "kernel"
             if engine == "kernel"
             else ("state_space" if engine == "state_space" else "ensemble")
         )
-        fc_out = get_outputs_dir() / "forecast_29n.json"
+        fc_out = get_forecast_output_path(eff_cycle)
         bundle = run_forecast_simulation(
             as_of=parsed_as_of,
+            cycle=eff_cycle,
             engine=eng_lit,
             exclude_cis_headline=exclude_cis_headline,
             n_sims=n_sims,
@@ -827,7 +908,8 @@ def run_all_command(
             output_path=get_docs_dir() / "index.html",
         )
         console.print(
-            f"[bold green]Pipeline complete[/] | As of {bundle.metadata.as_of_date} | "
+            f"[bold green]Pipeline complete[/] | Cycle {bundle.metadata.cycle_id} | "
+            f"As of {bundle.metadata.as_of_date} | "
             f"MC {bundle.metadata.simulation_runtime_ms:.1f} ms | "
             f"Dashboard -> {rich_escape(str(dash_out))}"
         )

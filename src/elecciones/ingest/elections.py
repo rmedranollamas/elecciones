@@ -100,6 +100,16 @@ INFOELECTORAL_DAT_URLS: Final[dict[str, str]] = {
     ),
 }
 
+RTVE_CONGRESS_2026_INDEX_URL: Final[str] = (
+    "https://resultados-elecciones.rtve.es/generales/2026/congreso/"
+)
+RTVE_CONGRESS_2026_MAPA_URL: Final[str] = (
+    "https://resultados-elecciones.rtve.es/datos/congreso/2026/11/mapa/2026-mapa.json"
+)
+RTVE_CONGRESS_2026_PARTICIPACION_BASE: Final[str] = (
+    "https://resultados-elecciones.rtve.es/datos/congreso/2026/11/participacion"
+)
+
 WIKI_REGIONAL_TITLES: Final[tuple[str, ...]] = (
     "2024 Galician regional election",
     "2024 Basque regional election",
@@ -1876,13 +1886,182 @@ def build_regional_2024_2026(
     return flat_rows
 
 
+RTVE_2026_SIGLAS_N_TO_CANON: Final[dict[str, str]] = {
+    "PP": "PP",
+    "PSOE": "PSOE",
+    "VOX": "VOX",
+    "F. AMPLIO": "FA",
+    "PODEMOS": "PODEMOS",
+    "COMP-FV": "COMPROMIS_FV",
+    "UPC": "UPC",
+    "AA": "ADELANTE",
+    "SALF": "SALF",
+    "ERC": "ERC",
+    "JUNTS": "JUNTS",
+    "EH BILDU": "EH_BILDU",
+    "PNV": "PNV",
+    "GBAI": "GEROA_BAI",
+    "BNG": "BNG",
+    "CCA": "CCA",
+    "UPN-PP": "UPN_PP",
+    "TERUEL EXISTE": "TERUEL_EXISTE",
+    "SY": "SORIA_YA",
+    "PACMA": "PACMA",
+    "FO": "FO",
+    "ALHORA": "ALHORA",
+}
+
+
+def _map_rtve_2026_party(siglas_n: str | None, cpro: str) -> str:
+    """Map an RTVE normalized party token (``siglas_n``) to canonical 27-party ID."""
+    key = (siglas_n or "").strip().upper()
+    if key == "F. AMPLIO" and cpro == "07":
+        return "ARA_MES"
+    return RTVE_2026_SIGLAS_N_TO_CANON.get(key, "OTROS")
+
+
+def build_congress_2026_from_rtve(
+    *,
+    offline: bool = False,
+    refresh: bool = False,
+    raw_cache_dir: Path | None = None,
+    elections_dir: Path | None = None,
+    write_file: bool = True,
+) -> list[ConstituencyElectionResult]:
+    """Build and LOREG-verify ``congress_2026_11.csv`` from RTVE / Interior 29-N JSONs."""
+    snap_path = (elections_dir or get_elections_dir()) / "congress_2026_11.csv"
+    cache_dir = (raw_cache_dir or get_raw_cache_dir()) / "rtve_2026"
+    mapa_path = cache_dir / "2026-mapa.json"
+    part_bundle_path = cache_dir / "2026-participacion-all.json"
+
+    if refresh or not mapa_path.is_file() or not part_bundle_path.is_file():
+        if offline:
+            if not refresh and snap_path.is_file():
+                return load_congress_results("2026-11", elections_dir=elections_dir)
+            raise FileNotFoundError(
+                f"Missing RTVE 2026-11 cache ({mapa_path}, {part_bundle_path}) in offline mode."
+            )
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with make_http_client(timeout=30.0) as client:
+            idx_resp = client.get(RTVE_CONGRESS_2026_INDEX_URL)
+            idx_resp.raise_for_status()
+            mapa_resp = client.get(RTVE_CONGRESS_2026_MAPA_URL)
+            mapa_resp.raise_for_status()
+            mapa_json = mapa_resp.json()
+            zonas = [z for z in mapa_json["mapa"]["zonas"] if int(z["id_provincia"]) != 99]
+            by_norm = {str(z["nNormalizado"]): z for z in zonas}
+
+            prov_slugs = sorted(
+                set(
+                    re.findall(
+                        r"/generales/2026/congreso/([a-z0-9-]+/[a-z0-9-]+)/",
+                        idx_resp.text,
+                    )
+                )
+            )
+            part_by_cpro: dict[str, dict[str, Any]] = {}
+            for slug in prov_slugs:
+                ccaa, prov = slug.split("/")
+                u = (
+                    f"{RTVE_CONGRESS_2026_PARTICIPACION_BASE}/{ccaa}/{prov}/"
+                    f"2026-participacion-{ccaa}-{prov}.json"
+                )
+                r = client.get(u)
+                if r.status_code != 200:
+                    continue
+                pj = r.json()
+                z = by_norm.get(prov)
+                if z is None:
+                    p_name = str(pj.get("nombre", "")).lower()
+                    for zn in zonas:
+                        if str(zn.get("nombre", "")).lower() == p_name:
+                            z = zn
+                            break
+                if z is not None:
+                    cpro = f"{int(z['id_provincia']):02d}"
+                    part_by_cpro[cpro] = pj
+
+            if set(part_by_cpro.keys()) != set(ALL_CPROS):
+                missing = sorted(set(ALL_CPROS) - set(part_by_cpro.keys()))
+                raise SchemaValidationError(
+                    f"RTVE 2026-11 participacion missing districts: {missing}"
+                )
+            mapa_path.write_text(json.dumps(mapa_json, ensure_ascii=False), encoding="utf-8")
+            part_bundle_path.write_text(
+                json.dumps(part_by_cpro, ensure_ascii=False), encoding="utf-8"
+            )
+    else:
+        mapa_json = json.loads(mapa_path.read_text(encoding="utf-8"))
+        part_by_cpro = json.loads(part_bundle_path.read_text(encoding="utf-8"))
+
+    from elecciones.models.dhondt import allocate_dhondt_loreg
+
+    zonas_by_cpro = {
+        f"{int(z['id_provincia']):02d}": z
+        for z in mapa_json["mapa"]["zonas"]
+        if int(z["id_provincia"]) != 99
+    }
+    if set(zonas_by_cpro.keys()) != set(ALL_CPROS):
+        raise SchemaValidationError(f"RTVE 2026-11 mapa covered {len(zonas_by_cpro)} != 52")
+
+    spec_by_cpro = {row[0]: row for row in PROVINCE_SPECS}
+    results: list[ConstituencyElectionResult] = []
+    seat_mismatches = 0
+    for cpro in ALL_CPROS:
+        z = zonas_by_cpro[cpro]
+        pj = part_by_cpro[cpro]
+        censo = int(pj["escrutado_absoluto"])
+        votantes = int(pj["participacion_absoluto"])
+        nulos = int(pj["nulos_absoluto"])
+        blancos = int(pj["en_blanco_absoluto"])
+        validos = votantes - nulos
+
+        pv: dict[str, int] = defaultdict(int)
+        ps: dict[str, int] = defaultdict(int)
+        for cand in z["partidos"]:
+            cid = _map_rtve_2026_party(cand.get("siglas_n"), cpro)
+            pv[cid] += int(cand["votos"])
+            ps[cid] += int(cand["escanos"])
+
+        res = ConstituencyElectionResult(
+            election_id="2026-11",
+            cpro=cpro,
+            constituency=spec_by_cpro[cpro][1],
+            seats=int(z["escanos_total"]),
+            censo=censo,
+            votantes=votantes,
+            nulos=nulos,
+            validos=validos,
+            blancos=blancos,
+            party_votes=dict(pv),
+            party_seats=dict(ps),
+        )
+        alloc = allocate_dhondt_loreg(
+            res.to_allocation_input(), raise_on_exhaustion=True, include_quotients=False
+        )
+        for p in set(ps) | set(alloc.seats):
+            if ps.get(p, 0) != alloc.seats.get(p, 0):
+                seat_mismatches += 1
+        results.append(res)
+
+    if seat_mismatches != 0:
+        raise SchemaValidationError(
+            f"2026-11 RTVE LOREG verification found {seat_mismatches} seat discrepancies"
+        )
+
+    if write_file:
+        _write_congress_csv(results, snap_path)
+    return results
+
+
 def build_all_elections(
     *,
     offline: bool = False,
+    refresh: bool = False,
     raw_cache_dir: Path | None = None,
     elections_dir: Path | None = None,
 ) -> dict[str, int]:
-    """Build and verify all 7 election snapshots; returns row count per file key."""
+    """Build and verify all Congress (2015–2026), EP 2024, and regional snapshots."""
     counts: dict[str, int] = {}
     for eid, code in (
         ("2015-12", "02201512"),
@@ -1905,6 +2084,14 @@ def build_all_elections(
         elections_dir=elections_dir,
     )
     counts["congress_2023-07"] = len(res_23)
+
+    res_26 = build_congress_2026_from_rtve(
+        offline=offline,
+        refresh=refresh,
+        raw_cache_dir=raw_cache_dir,
+        elections_dir=elections_dir,
+    )
+    counts["congress_2026-11"] = len(res_26)
 
     ep = build_europarl_2024(
         offline=offline,

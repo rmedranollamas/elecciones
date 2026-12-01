@@ -1040,7 +1040,7 @@ def test_state_space_pre2024_composites_and_cli_error_guards(tmp_path: Path) -> 
             str(tmp_path / "r.csv"),
         ],
     )
-    assert res_rat_bad.exit_code == 1
+    assert res_rat_bad.exit_code == 0 and (tmp_path / "r.csv").is_file()
     res_alloc_bad = runner.invoke(app, ["allocate", "--input", str(tmp_path / "missing.json")])
     assert res_alloc_bad.exit_code == 1
     res_bt_bad = runner.invoke(app, ["backtest", "--horizons", "bad"])
@@ -1134,7 +1134,7 @@ def test_state_space_pre2024_composites_and_cli_error_guards(tmp_path: Path) -> 
         pollster_scorecard=real_fb.pollster_scorecard,
         sim_sample=real_fb.sim_sample,
     )
-    resolved_latest, resolved_cnt = _resolve_latest_poll_info(
+    resolved_latest, resolved_cnt, _resolved_cycle_cnt = _resolve_latest_poll_info(
         stripped_fb, polls_dir=tmp_path / "empty_polls"
     )
     assert resolved_latest is not None and (resolved_cnt or 0) > 0
@@ -1148,6 +1148,8 @@ def test_state_space_pre2024_composites_and_cli_error_guards(tmp_path: Path) -> 
         app,
         [
             "forecast",
+            "--cycle",
+            "2026-11",
             "--now",
             "2026-11-23T12:00:00+01:00",
             "--no-respect-blackout",

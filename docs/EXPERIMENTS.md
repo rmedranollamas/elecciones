@@ -1,18 +1,26 @@
 # Running Experiments & Sensitivity Analyses
 
-This guide covers how to run isolated CLI and Python experiments on the **29-N (2026) Congress Statistical Predictor** without overwriting the repository's tracked outputs (`data/outputs/*`, `docs/index.html`) or data snapshots (`data/polls/*`, `data/metadata/*`).
+This guide covers how to run isolated CLI and Python experiments on the **Spanish Congress Statistical Predictor & Ongoing Tracker** (default `--cycle next` anchored on 29-N `congress_2026_11.csv`, with `--cycle 2026-11` campaign replay support) without overwriting the repository's tracked outputs (`data/outputs/*`, `docs/index.html`) or data snapshots (`data/polls/*`, `data/metadata/*`).
 
 ---
 
 ## 1. Golden Rule: Output & Workspace Isolation
 
-By default, CLI subcommands write to `data/outputs/` and `docs/index.html`. Use explicit output flags (`-o` / `--output`) or `ELECCIONES_REPO_ROOT` to keep experiments non-destructive.
+By default, `elecciones forecast` writes `data/outputs/forecast_tracker.json` (in ongoing `--cycle next` mode) or `data/outputs/forecast_29n.json` (`--cycle 2026-11`), and `elecciones dashboard` writes `docs/index.html`. Use explicit output flags (`-o` / `--output`) or `ELECCIONES_REPO_ROOT` to keep experiments non-destructive.
 
 ### Option A — Redirect individual CLI outputs to `/tmp`
 
 ```bash
-# Run a forecast experiment into /tmp
+# Run an ongoing tracker forecast experiment into /tmp
 uv run elecciones forecast \
+  --cycle next \
+  --engine state_space \
+  --n-sims 20000 \
+  --output /tmp/exp_tracker.json
+
+# Or replay the 29-N campaign as of 2026-11-16
+uv run elecciones forecast \
+  --cycle 2026-11 \
   --as-of 2026-11-16 \
   --engine state_space \
   --n-sims 20000 \
@@ -26,7 +34,7 @@ uv run elecciones dashboard \
 
 ### Option B — Full sandboxed workspace via `ELECCIONES_REPO_ROOT`
 
-Every path helper in [`src/elecciones/config.py`](../src/elecciones/config.py) resolves relative to `ELECCIONES_REPO_ROOT` when set. You can clone `data/` (excluding `raw_cache/`) into a scratch directory to freely edit `parties_2026.json`, `coalition_transfers.json`, or `regional_2026.csv` and run `elecciones run-all --offline`:
+Every path helper in [`src/elecciones/config.py`](../src/elecciones/config.py) resolves relative to `ELECCIONES_REPO_ROOT` when set. You can clone `data/` (excluding `raw_cache/`) into a scratch directory to freely edit `parties_2026.json`, `coalition_transfers.json`, `manual_polls_next.csv`, or `regional_tracker.csv` and run `elecciones run-all --offline`:
 
 ```bash
 EXP_DIR=/tmp/elecciones_sandbox
@@ -36,8 +44,7 @@ rsync -a --exclude='raw_cache' data/ "$EXP_DIR/data/"
 
 ELECCIONES_REPO_ROOT="$EXP_DIR" uv run elecciones run-all \
   --offline \
-  --no-respect-blackout \
-  --as-of 2026-11-16 \
+  --cycle next \
   --backtest-sims 200 \
   --n-sims 10000
 # Outputs land in $EXP_DIR/data/outputs/ and $EXP_DIR/docs/index.html
@@ -56,6 +63,7 @@ for eng in ensemble kernel state_space; do
   for cis_flag in --no-exclude-cis-headline --exclude-cis-headline; do
     tag="${eng}_${cis_flag#--}"
     uv run elecciones forecast \
+      --cycle 2026-11 \
       --as-of 2026-11-16 \
       --engine "$eng" \
       "$cis_flag" \
@@ -65,15 +73,16 @@ for eng in ensemble kernel state_space; do
 done
 ```
 
-> **Note:** `--exclude-cis-headline` zeros CIS polls in Stage 1 national headline aggregation (`kernel` and `state_space`) while preserving the nationally de-biased CIS #3584 provincial cross-tab (`data/polls/cis_3584_provincial.csv`) for sub-national geography in Stage 2.
+> **Note:** `--exclude-cis-headline` zeros CIS polls in Stage 1 national headline aggregation (`kernel` and `state_space`) while preserving the 29-N / CIS #3584 sub-national baseline geography in Stage 2.
 
-### 2.2 Historical Point-in-Time ("Time-Travel") Campaign Replays
+### 2.2 Historical Point-in-Time ("Time-Travel") Replays & Post-29-N Dates
 
-Replay the 29-N forecast as it stood on any date using `--as-of YYYY-MM-DD`. Both Stage 1 and Stage 2 strictly filter polls to `fieldwork_end <= as_of` (and `pub_date <= as_of` when present) and propagate random-walk uncertainty across the remaining days to `2026-11-29`:
+Replay the 29-N campaign (`--cycle 2026-11`, or passing `--as-of <= 2026-11-29` which auto-selects `2026-11`) or evaluate post-29-N tracker cutoffs (`--cycle next --as-of YYYY-MM-DD`):
 
 ```bash
 for cutoff in 2026-09-15 2026-10-01 2026-10-15 2026-11-01 2026-11-16; do
   uv run elecciones forecast \
+    --cycle 2026-11 \
     --as-of "$cutoff" \
     --n-sims 20000 \
     --output "/tmp/fc_${cutoff}.json"
@@ -88,7 +97,7 @@ done
 
 ### 2.4 Out-of-Sample LOOCV Horizon & Calibration Experiments
 
-Re-run leave-one-election-out calibration (`2015-12` through `2023-07`, `260` constituency races, strictly causal pollster ratings) across custom pre-election horizons:
+Re-run leave-one-election-out calibration (`2015-12` through `2026-11`, `312` constituency races across `6` elections, strictly causal pollster ratings & historical Stage 2 projections) across custom pre-election horizons:
 
 ```bash
 uv run elecciones backtest \
@@ -141,7 +150,9 @@ You can inject new polls, override existing rows, or exclude outlier waves witho
    - `override`: replaces a matching poll in `national_2026.csv` (inserts if no match exists).
    - `exclude`: drops any matching poll from `national_2026.csv` (party columns may be left empty).
 
-### Example: Simulating a Late Campaign Shock
+### Example: Simulating a Late Campaign Shock (or Ongoing Tracker Overlay)
+
+Use `election_id=next` inside [`data/polls/manual_polls_next.csv`](../data/polls/manual_polls_next.csv) for ongoing post-29-N polls, or `election_id=2026-11` for historical 29-N campaign replays:
 
 ```bash
 cat <<'EOF' > /tmp/late_shock_polls.csv
@@ -151,6 +162,7 @@ exclude,2026-11,CIS,,2026-10-07,2026-10-30,,,,false,,,,,,,,,,,,,,,,
 EOF
 
 uv run elecciones forecast \
+  --cycle 2026-11 \
   --as-of 2026-11-20 \
   --manual-polls /tmp/late_shock_polls.csv \
   --n-sims 50000 \
@@ -314,8 +326,8 @@ import json
 import numpy as np
 from elecciones.models.investiture import compute_investiture_summary
 
-# Using the 200-draw sample embedded in forecast_29n.json (or sim.national_seats from 50k draws)
-with open("data/outputs/forecast_29n.json", encoding="utf-8") as fh:
+# Using the 200-draw sample embedded in forecast_tracker.json (or forecast_29n.json for replay)
+with open("data/outputs/forecast_tracker.json", encoding="utf-8") as fh:
     fc = json.load(fh)
 sample_rows = fc["sim_sample"]
 party_ids = tuple(sample_rows[0]["seats"].keys())

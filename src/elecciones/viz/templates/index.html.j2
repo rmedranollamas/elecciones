@@ -4,9 +4,14 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src '__ELECCIONES_CSP_SHA256__'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
+  {% if metadata.tracker_mode %}
+  <meta name="description" content="Tracker electoral continuo del Congreso de España (XVI Legislatura, base 29-N 2026): 50.000 simulaciones Monte Carlo, IPF provincial sobre resultados 29-N, D'Hondt LOREG Art. 163 e investidura Art. 99 CE." />
+  <title>Tracker Electoral España · Congreso de los Diputados (Base 29-N)</title>
+  {% else %}
   <meta name="description" content="Predictor estadístico probabilístico para las Elecciones Generales de España 29-N (2026): 50.000 simulaciones Monte Carlo, desagregación provincial IPF, D'Hondt LOREG Art. 163 e investidura Art. 99 CE." />
-  <meta name="theme-color" content="#faf9f5" />
   <title>Elecciones 29-N 2026 · Predictor Estadístico LOREG Art. 163</title>
+  {% endif %}
+  <meta name="theme-color" content="#faf9f5" />
   <style>
 {% include "styles/tokens.css" %}
 {% include "styles/layout.css" %}
@@ -20,7 +25,7 @@
 {% include "partials/nav.html.j2" %}
 
   <main class="container">
-    <div id="archival-banner" class="notice-banner archival-banner{% if metadata.post_election_archival or metadata.blackout_phase == 'post' %} visible{% endif %}" role="status">
+    <div id="archival-banner" class="notice-banner archival-banner{% if (metadata.post_election_archival or metadata.blackout_phase == 'post') and not metadata.tracker_mode %} visible{% endif %}" role="status">
       <span><strong>Archivo electoral 29-N:</strong> Urnas cerradas y modelo congelado tras el cierre de colegios electorales (actualizaciones automáticas detenidas).</span>
     </div>
     <div id="mode-notice" class="notice-banner" role="status">
@@ -38,8 +43,8 @@
   <footer>
     <div class="masthead-inner footer-inner">
       <div>
-        <strong>elecciones 29-N</strong> · Generado sin dependencias externas el {{ freshness.generated_at_human }} (corte de datos {{ metadata.as_of_date }}).
-        Regla LOREG Art. 163 (barrera 3% incluyendo voto en blanco; Ceuta y Melilla mayoría simple) &amp; Art. 69.7 veda demoscópica (24–29 nov 2026 CET).
+        <strong>elecciones{% if not metadata.tracker_mode %} 29-N{% endif %}</strong> · Generado sin dependencias externas el {{ freshness.generated_at_human }} (corte de datos {{ metadata.as_of_date }}).
+        Regla LOREG Art. 163 (barrera 3% incluyendo voto en blanco; Ceuta y Melilla mayoría simple){% if metadata.tracker_mode %} · Base XVI Legislatura 29-N{% else %} &amp; Art. 69.7 veda demoscópica (24–29 nov 2026 CET){% endif %}.
       </div>
       <div class="mono">Seed: {{ metadata.seed }} · Engine: {{ metadata.engine }}</div>
     </div>

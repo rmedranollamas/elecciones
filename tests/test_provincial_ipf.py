@@ -186,7 +186,10 @@ def test_regional_poll_as_of_cutoff_prevents_future_leakage() -> None:
 
 
 def test_historical_provincial_projection_all_five_cycles() -> None:
-    hist_polls = load_national_polls(get_polls_dir() / "national_2015_2023.csv")
+    hist_polls = [
+        *load_national_polls(get_polls_dir() / "national_2015_2023.csv"),
+        *load_national_polls(get_polls_dir() / "national_2026.csv"),
+    ]
     for eid, edate in HISTORICAL_ELECTION_DATES.items():
         as_of = date.fromordinal(edate.toordinal() - 1)
         epolls = [p for p in hist_polls if p.election_id == eid]
@@ -295,4 +298,85 @@ def test_stage2_weight_normalization_aragon_cha_and_madrid_ie_exclusion() -> Non
     )
     assert p_cha.districts["50"].final_shares["FA"] > p_base.districts["50"].final_shares["FA"]
     assert p_cha.districts["44"].final_shares["FA"] == 0.0
+
+
+def test_tracker_provinces_seeded_from_29n_and_no_cis3584() -> None:
+    from elecciones.ingest import load_congress_results
+    from elecciones.models.kernel_aggregator import build_29n_baseline_poll
+    from elecciones.models.provincial import project_tracker_provinces
+
+    as_of = date(2026, 12, 5)
+    anchor = build_29n_baseline_poll()
+    s1 = run_stage1(
+        [anchor],
+        as_of,
+        engine="ensemble",
+        election_id="next",
+        compute_cis_sensitivity=False,
+    )
+
+    # Pre-29N regional poll must be ignored; post-29N regional poll should take effect
+    stale_reg = RegionalPollRecord(
+        scope_type="province",
+        scope_code="28",
+        pollster="TestPoll",
+        fieldwork_start=date(2026, 11, 10),
+        fieldwork_end=date(2026, 11, 12),
+        sample_size=2500,
+        party_shares={"PP": 0.55, "PSOE": 0.15, "VOX": 0.15},
+    )
+    fresh_reg = RegionalPollRecord(
+        scope_type="province",
+        scope_code="28",
+        pollster="TestPoll",
+        fieldwork_start=date(2026, 12, 1),
+        fieldwork_end=date(2026, 12, 4),
+        sample_size=2500,
+        party_shares={"PP": 0.45, "PSOE": 0.22, "VOX": 0.16, "FA": 0.08},
+    )
+
+    proj_base = project_tracker_provinces(
+        s1.mean_shares, as_of, blank_nat=s1.blank_share, regional_polls=[stale_reg]
+    )
+    assert proj_base.election_id == "next"
+    assert len(proj_base.districts) == 52
+    assert int(proj_base.seats_vec.sum()) == 350
+    for dist in proj_base.districts.values():
+        assert dist.cis_weight == 0.0
+        assert dist.regional_poll_weight == 0.0
+        assert abs(district_simplex_sum(dist.final_shares, dist.blank_share) - 1.0) <= SIMPLEX_TOL
+
+    # Madrid 29-N observed PSOE/PP shares preserved cleanly when no fresh regional poll exists
+    c26_madrid = {r.cpro: r for r in load_congress_results("2026-11")}["28"]
+    mad_pp_actual = c26_madrid.party_votes["PP"] / c26_madrid.validos
+    assert abs(proj_base.districts["28"].final_shares["PP"] - mad_pp_actual) < 0.01
+
+    proj_fresh = project_tracker_provinces(
+        s1.mean_shares, as_of, blank_nat=s1.blank_share, regional_polls=[fresh_reg]
+    )
+    assert proj_fresh.districts["28"].regional_poll_weight > 0.0
+    assert (
+        proj_fresh.districts["28"].final_shares["PP"]
+        > proj_base.districts["28"].final_shares["PP"]
+    )
+
+
+def test_build_ipf_national_targets_preserves_explicit_upn_pp() -> None:
+    from elecciones.models.provincial import build_ipf_national_targets
+
+    party_ids = ("PP", "PSOE", "UPN_PP", "OTROS")
+    prior = np.array([[0.32, 0.28, 0.006, 0.384]], dtype=np.float64)
+    w = np.array([1.0], dtype=np.float64)
+    targets, _ = build_ipf_national_targets(
+        party_ids,
+        prior,
+        w,
+        {"PP": 0.30, "PSOE": 0.27, "UPN_PP": 0.004},
+        blank_nat=0.01,
+        election_id="next",
+    )
+    assert abs(targets["PP"] - 0.30) < 1e-9
+    assert abs(targets["UPN_PP"] - 0.004) < 1e-9
+    assert abs(sum(targets.values()) - 0.99) < 1e-9
+
 

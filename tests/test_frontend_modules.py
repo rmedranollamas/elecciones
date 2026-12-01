@@ -181,7 +181,16 @@ for (const d of solved.distResults) {
   assert.ok(Math.abs(sumS - 1.0) < 1e-6, `District ${d.cpro} simplex drift: ${sumS}`);
 }
 
-// 5. Archival banner lifecycle toggle for pre / blackout / post timestamps
+// 5. Tracker mode status badge & 29-N archival banner lifecycle toggle
+renderLiveStatusBadges(Date.parse("2026-12-01T10:00:00+01:00"));
+if (DATA.metadata && (DATA.metadata.tracker_mode || DATA.metadata.cycle_id === "next")) {
+  assert.equal(document.getElementById("archival-banner").classList.contains("visible"), false);
+  assert.equal(document.getElementById("blackout-badge").classList.contains("badge-ok"), true);
+}
+if (DATA.metadata) {
+  DATA.metadata.tracker_mode = false;
+  DATA.metadata.cycle_id = "2026-11";
+}
 renderLiveStatusBadges(Date.parse("2026-11-23T12:00:00+01:00"));
 assert.equal(document.getElementById("archival-banner").classList.contains("visible"), false);
 assert.equal(document.getElementById("blackout-badge").classList.contains("badge-ok"), true);

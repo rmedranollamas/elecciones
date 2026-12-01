@@ -2,8 +2,8 @@
     <div class="tab-panel" id="panel-encuestas" role="tabpanel" aria-labelledby="tab-encuestas" data-tab-panel="encuestas">
       <section id="sec-tendencia">
         <div class="section-head">
-          <h2>Evolución de Encuestas Nacionales (últimos 100 días)</h2>
-          <p>Bandas smoothed (P10–P90) y sondeos individuales (rombos = CIS, círculos = resto de casas)</p>
+          <h2>{% if metadata.tracker_mode %}Evolución de Encuestas Nacionales{% else %}Evolución de Encuestas Nacionales (últimos 100 días){% endif %}</h2>
+          <p>Bandas smoothed (P10–P90) y sondeos individuales (rombos = CIS, círculos = resto de casas{% if metadata.tracker_mode %}, origen anclado en 29-N{% endif %})</p>
         </div>
         <div class="card">
           <div class="chip-toggles" id="trend-toggles"></div>
@@ -15,7 +15,10 @@
 
       <section id="sec-encuestadoras">
         <div class="section-head">
-          <h2>Índice de Precisión y Sesgos de Casa ("House Effects")</h2>
+          <div>
+            <h2>Índice de Precisión y Sesgos de Casa ("House Effects")</h2>
+            <p>Calibración ponderada por recencia con mayor peso en 29-N, preservando sesgos direccionales reales</p>
+          </div>
           <input class="search-box" id="pollster-search" type="search" placeholder="Filtrar encuestadora…" aria-label="Filtrar encuestadora" />
         </div>
         <div class="card">
@@ -27,7 +30,7 @@
                   <th class="sortable" data-sort="pollster" role="button" tabindex="0">Encuestadora ↕</th>
                   <th class="sortable" data-sort="grade" role="button" tabindex="0">Grado ↕</th>
                   <th class="num sortable" data-sort="n_elections" role="button" tabindex="0">Elecc. ↕</th>
-                  <th class="num sortable" data-sort="n_polls_2026" role="button" tabindex="0">2026 ↕</th>
+                  <th class="num sortable" data-sort="n_polls_2026" role="button" tabindex="0" title="Sondeos evaluados en el ciclo 29-N">29-N ↕</th>
                   <th class="num sortable" data-sort="shrunk_mae" role="button" tabindex="0">MAE enc. ↕</th>
                   <th class="num sortable" data-sort="herding_ratio" role="button" tabindex="0">Herding ↕</th>
                   <th class="num sortable" data-sort="delta_PP" role="button" tabindex="0">&Delta;PP ↕</th>
@@ -45,7 +48,7 @@
 
       <section id="sec-backtest">
         <div class="section-head">
-          <h2>Validación Fuera de Muestra LOOCV (2015-D a 2023-J)</h2>
+          <h2>Validación Fuera de Muestra LOOCV ({% if backtest_meta %}{{ backtest_meta.first_election }} a {{ backtest_meta.last_election }}{% else %}2015-12 a 2026-11{% endif %})</h2>
           <div class="seg-group" id="bt-horizon-toggle">
             <button type="button" class="seg-btn active" data-hor="global">Global</button>
             <button type="button" class="seg-btn" data-hor="T-15d">T-15d</button>
@@ -60,7 +63,7 @@
           {% else %}
           <div class="grid-2-eq">
             <div class="card">
-              <h3 class="card-title">Comparativa de Motores (260 carreras provinciales · 1.750 escaños)</h3>
+              <h3 class="card-title">Comparativa de Motores ({% if backtest_meta %}{{ backtest_meta.total_races }} carreras provinciales · {{ "{:,}".format(backtest_meta.total_seats).replace(",", ".") }} escaños{% else %}312 carreras provinciales · 2.100 escaños{% endif %})</h3>
               <div class="table-scroll-hint">Desliza horizontalmente para ver coberturas →</div>
               <div class="table-wrap">
                 <table id="bt-models-table" class="sticky-col-table">

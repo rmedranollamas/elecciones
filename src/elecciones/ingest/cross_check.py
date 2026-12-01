@@ -88,7 +88,10 @@ def ensure_brujula_js(
     """Return local cached path for Brújula 29N data JS, fetching live when enabled."""
     cache_dir = raw_cache_dir or get_raw_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cached_files = sorted(cache_dir.glob("brujula29n_datos.*.js"))
+    cached_files = sorted(
+        cache_dir.glob("brujula29n_datos.*.js"),
+        key=lambda p: p.stat().st_mtime,
+    )
     if cached_files and (offline or not refresh_live):
         return cached_files[-1]
     if offline:
@@ -109,6 +112,7 @@ def ensure_brujula_js(
             js_name = m.group(1)
             js_bytes: bytes | None = None
             for url in (
+                f"https://brujula29n.com/assets/{js_name}",
                 f"https://brujula29n.com/en/polls/{js_name}",
                 f"https://brujula29n.com/{js_name}",
             ):

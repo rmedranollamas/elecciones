@@ -6,11 +6,13 @@ import csv
 from datetime import date
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from elecciones.cli import app
 from elecciones.config import (
     BLACKOUT_CUTOFF_DATE_2026,
+    ELECTION_DATE_2026,
     HISTORICAL_ELECTION_DATES,
     get_elections_dir,
     get_metadata_dir,
@@ -59,7 +61,7 @@ def test_historical_congress_1750_seats_exact_reproduction() -> None:
             election_seats += rec.seats
         assert election_seats == 350
         total_seats_checked += election_seats
-    assert total_seats_checked == 1750
+    assert total_seats_checked == len(HISTORICAL_ELECTION_DATES) * 350
 
 
 def test_europarl_2024_errata_and_regional_2024_2026_snapshots() -> None:
@@ -107,8 +109,11 @@ def test_metadata_constituencies_and_boe_candidacy_mask() -> None:
 
 def test_wikipedia_poll_csv_snapshots_validated() -> None:
     hist = load_national_polls(get_polls_dir() / "national_2015_2023.csv")
+    polls_26 = load_national_polls(get_polls_dir() / "national_2026.csv")
     assert len(hist) >= 1800
-    assert set(HISTORICAL_ELECTION_DATES).issubset({p.election_id for p in hist})
+    assert set(HISTORICAL_ELECTION_DATES).issubset(
+        {p.election_id for p in hist} | {p.election_id for p in polls_26}
+    )
     for p in hist:
         assert p.fieldwork_end < HISTORICAL_ELECTION_DATES[p.election_id] or (
             (p.sample_size or 0) <= 50_000
@@ -116,7 +121,7 @@ def test_wikipedia_poll_csv_snapshots_validated() -> None:
 
     polls_2026 = load_national_polls(get_polls_dir() / "national_2026.csv")
     assert len(polls_2026) >= 500
-    assert max(p.fieldwork_end for p in polls_2026) <= BLACKOUT_CUTOFF_DATE_2026
+    assert max(p.fieldwork_end for p in polls_2026) <= ELECTION_DATE_2026
     assert any(p.is_cis for p in polls_2026)
     assert all(not p.pollster.startswith("CIS (") for p in polls_2026)
     assert any("FA_FV" in p.party_shares for p in polls_2026)
@@ -166,7 +171,9 @@ def test_brujula_cross_check_and_manual_poll_overlay(tmp_path: Path) -> None:
         assert report["mean_abs_diff_pp"]["PSOE"] < 0.25
 
     # Deterministic offline Brújula JS parsing + reconciliation verification (works on CI)
-    sample_wp = wiki_polls[-3:]
+    from elecciones.config import BLACKOUT_CUTOFF_DATE_2026
+
+    sample_wp = [p for p in wiki_polls if p.fieldwork_end <= BLACKOUT_CUTOFF_DATE_2026][-3:]
     syn_items = []
     for idx, wp in enumerate(sample_wp):
         syn_items.append(
@@ -277,7 +284,8 @@ def test_cli_fetch_offline_and_blackout_guard() -> None:
         ["fetch", "--offline", "--no-respect-blackout"],
     )
     assert res_offline.exit_code == 0
-    assert "29-N Data Ingestion Summary" in res_offline.stdout
+    assert "Data Ingestion Summary" in res_offline.stdout
+    assert "Tracker National Polls" in res_offline.stdout
 
 
 def test_benchmark_pollsters_excluded_and_aragon_cha_preserved() -> None:
@@ -371,4 +379,138 @@ def test_build_national_2026_polls_merges_split_early_page(tmp_path: Path) -> No
     # Overlapping poll prefers 2026-11 live page values
     assert abs(recs[1].party_shares["PP"] - 0.331) < 1e-6
     assert (polls_dir / "national_2026.csv").is_file()
+
+
+def test_congress_2026_11_provisional_rtve_totals_and_boe_mask() -> None:
+    rows = load_congress_results("2026-11", get_elections_dir())
+    assert len(rows) == 52
+    assert sum(r.seats for r in rows) == 350
+    assert sum(r.validos for r in rows) > 28_000_000
+    assert sum(r.blancos for r in rows) > 350_000
+
+    tot_seats: dict[str, int] = {}
+    for rec in rows:
+        for pid, s in rec.party_seats.items():
+            if s > 0:
+                tot_seats[pid] = tot_seats.get(pid, 0) + s
+    assert tot_seats == {
+        "PP": 132,
+        "PSOE": 116,
+        "VOX": 52,
+        "ERC": 11,
+        "FA": 9,
+        "EH_BILDU": 7,
+        "JUNTS": 5,
+        "ADELANTE": 4,
+        "COMPROMIS_FV": 3,
+        "BNG": 3,
+        "PNV": 3,
+        "CCA": 2,
+        "UPN_PP": 2,
+        "ARA_MES": 1,
+    }
+    parties = load_parties_catalog(get_metadata_dir() / "parties_2026.json")
+    for rec in rows:
+        for pid, votes in rec.party_votes.items():
+            if pid == "OTROS":
+                continue
+            p_def = parties.get(pid)
+            assert p_def.boe_mask_2026[rec.cpro] == 1 or votes == 0
+
+
+def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime as std_datetime
+    from datetime import tzinfo
+
+    from elecciones.config import TRACKER_CYCLE_START_DATE
+    from elecciones.ingest.cross_check import _BRUJULA_PARTY_MAP
+    from elecciones.ingest.wikipedia import (
+        _write_national_polls_csv,
+        _write_regional_polls_csv,
+        build_national_tracker_polls,
+        build_regional_tracker_polls,
+        parse_national_wiki_html,
+        parse_regional_wiki_html,
+    )
+    from elecciones.schemas import RegionalPollRecord
+
+    assert _BRUJULA_PARTY_MAP["UPN"] == "UPN_PP"
+
+    class _FakeJan2027Datetime(std_datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> _FakeJan2027Datetime:
+            return cls(2027, 1, 5, 12, 0, tzinfo=tz)
+
+    monkeypatch.setattr("elecciones.ingest.wikipedia.datetime", _FakeJan2027Datetime)
+
+    wiki_dir = tmp_path / "raw" / "wiki_html"
+    wiki_dir.mkdir(parents=True)
+    polls_dir = tmp_path / "polls"
+    polls_dir.mkdir()
+
+    nat_top_dec_html = (
+        "<h3>Voting intention estimates</h3>"
+        '<table class="wikitable">'
+        "<tr><th>Polling firm</th><th>Fieldwork date</th><th>Sample size</th>"
+        "<th>Turnout</th><th>PP</th><th>PSOE</th><th>Vox</th><th>Sumar</th></tr>"
+        "<tr><td>40dB/Prisa</td><td>18–20 Dec</td><td>2,000</td>"
+        "<td>?</td><td>31.5</td><td>29.5</td><td>17.5</td><td>6.0</td></tr>"
+        "</table>"
+    )
+    p_nat = wiki_dir / "next.html"
+    p_nat.write_text(nat_top_dec_html, encoding="utf-8")
+    nat_recs = parse_national_wiki_html(
+        p_nat, page_key="next", target_election_id="next"
+    )
+    assert len(nat_recs) == 1
+    assert nat_recs[0].fieldwork_end == date(2026, 12, 20)
+
+    reg_top_dec_html = (
+        "<h2>Madrid</h2>"
+        '<table class="wikitable">'
+        "<tr><th>Polling firm</th><th>Fieldwork date</th><th>Sample size</th>"
+        "<th>PP</th><th>PSOE</th><th>Vox</th><th>Más Madrid</th></tr>"
+        "<tr><td>Sigma Dos/El Mundo</td><td>18–20 Dec</td><td>1,200</td>"
+        "<td>42.0</td><td>21.5</td><td>14.5</td><td>11.0</td></tr>"
+        "</table>"
+    )
+    p_reg = wiki_dir / "next-sub.html"
+    p_reg.write_text(reg_top_dec_html, encoding="utf-8")
+    reg_recs = parse_regional_wiki_html(
+        p_reg, min_date=TRACKER_CYCLE_START_DATE, max_date=None
+    )
+    assert len(reg_recs) == 1
+    assert reg_recs[0].fieldwork_end == date(2026, 12, 20)
+
+    # Pre-populated tracker CSVs must stay intact if Wikipedia still redirects to 2026
+    _write_national_polls_csv(nat_recs, polls_dir / "national_tracker.csv")
+    _write_regional_polls_csv(reg_recs, polls_dir / "regional_tracker.csv")
+
+    p_nat.write_text(
+        "<!-- elecciones-wiki-title: Opinion polling for the 2026 Spanish general election -->\n"
+        '<div class="redirectMsg">Redirect to 2026</div>'
+        + nat_top_dec_html,
+        encoding="utf-8",
+    )
+    p_reg.write_text(
+        "<!-- elecciones-wiki-title: Sub-national opinion polling for the 2026 "
+        "Spanish general election -->\n"
+        + reg_top_dec_html,
+        encoding="utf-8",
+    )
+
+    preserved_nat = build_national_tracker_polls(
+        offline=True, raw_cache_dir=tmp_path / "raw", polls_dir=polls_dir, write_file=True
+    )
+    preserved_reg = build_regional_tracker_polls(
+        offline=True, raw_cache_dir=tmp_path / "raw", polls_dir=polls_dir, write_file=True
+    )
+    assert len(preserved_nat) == 1 and preserved_nat[0].fieldwork_end == date(2026, 12, 20)
+    assert len(preserved_reg) == 1 and isinstance(preserved_reg[0], RegionalPollRecord)
+    assert len(load_national_polls(polls_dir / "national_tracker.csv")) == 1
+    assert len(load_regional_polls(polls_dir / "regional_tracker.csv")) == 1
+
+
 

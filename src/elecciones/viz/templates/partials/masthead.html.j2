@@ -2,16 +2,20 @@
     <div class="masthead-inner">
       <div class="masthead-top">
         <div class="masthead-badges">
-          <span class="masthead-edition">ESPAÑA · ELECCIONES GENERALES 29-N (2026)</span>
+          <span class="masthead-edition">{% if metadata.tracker_mode %}ESPAÑA · XVI LEGISLATURA · TRACKER ELECTORAL{% else %}ESPAÑA · ELECCIONES GENERALES 29-N (2026){% endif %}</span>
           <span class="badge hide-sm">52 circunscripciones · 350 escaños</span>
-          {% if freshness.days_to_election is not none %}
+          {% if metadata.tracker_mode %}
+          <span class="badge tabular" id="countdown-badge">Nowcast continuo · Base 29-N</span>
+          {% elif freshness.days_to_election is not none %}
           <span class="badge tabular" id="countdown-badge"{% if freshness.days_to_election < 0 %} style="display:none;"{% endif %}>{% if freshness.days_to_election == 0 %}Hoy es jornada electoral (29-N){% elif freshness.days_to_election == 1 %}Falta 1 día{% else %}Faltan {{ freshness.days_to_election }} días{% endif %}</span>
           {% else %}
           <span class="badge tabular" id="countdown-badge" style="display:none;"></span>
           {% endif %}
         </div>
         <div class="masthead-badges">
-          {% if metadata.blackout_phase == "blackout" %}
+          {% if metadata.blackout_phase == "tracker" %}
+          <span class="badge badge-ok" id="blackout-badge">Si hubiera elecciones hoy · Calibración 29-N</span>
+          {% elif metadata.blackout_phase == "blackout" %}
           <span class="badge badge-blackout" id="blackout-badge">Veda Electoral Art. 69.7 LOREG activa</span>
           {% elif metadata.blackout_phase == "post" %}
           <span class="badge" id="blackout-badge">Veda finalizada · Urnas cerradas (29-N 20:00 CET)</span>
@@ -23,9 +27,9 @@
 
       <div class="masthead-main">
         <div class="masthead-headline">
-          <h1>Radiografía probabilística del Congreso 29-N</h1>
+          <h1>{% if metadata.tracker_mode %}Tracker electoral del Congreso · Si hoy hubiera elecciones{% else %}Radiografía probabilística del Congreso 29-N{% endif %}</h1>
           <p class="masthead-sub">
-            Modelo jerárquico bayesiano-frecuentista calibrado fuera de muestra (2015–2023) con desagregación provincial IPF bajo candidatura oficial del BOE, D'Hondt exacto LOREG Art. 163 y simulación de investidura Art. 99 CE.
+            Modelo jerárquico bayesiano-frecuentista calibrado fuera de muestra ({% if backtest_meta %}{{ backtest_meta.first_election[:4] }}–{{ backtest_meta.last_election[:4] }}{% else %}2015–2026{% endif %}) con {% if metadata.tracker_mode %}base provincial oficial del 29-N, sesgos de encuestadoras ponderados tras el 29-N{% else %}desagregación provincial IPF bajo candidatura oficial del BOE{% endif %}, D'Hondt exacto LOREG Art. 163 y simulación de investidura Art. 99 CE.
           </p>
         </div>
         <div class="control-bar" aria-label="Controles de modelo">
@@ -68,8 +72,13 @@
           <div class="freshness-meta tabular">
             {% if freshness.latest_poll.sample_size %}n = {{ "{:,}".format(freshness.latest_poll.sample_size).replace(",", ".") }} · {% endif %}
             {% if freshness.latest_poll.same_day_others %}También el {{ freshness.latest_poll.date_label }}: {{ freshness.latest_poll.same_day_others | join(", ") }} · {% endif %}
-            {% if freshness.n_polls_2026 %}{{ freshness.n_polls_2026 }} sondeos 29-N acumulados{% else %}Serie demoscópica 29-N actualizada{% endif %}
+            {% if freshness.tracker_mode %}{{ freshness.n_polls_cycle or 0 }} sondeos post-29N · {{ freshness.n_polls_2026 or 0 }} sondeos 29-N de calibración{% elif freshness.n_polls_2026 %}{{ freshness.n_polls_2026 }} sondeos 29-N acumulados{% else %}Serie demoscópica 29-N actualizada{% endif %}
           </div>
+          {% elif freshness.tracker_mode %}
+          <div class="freshness-value">
+            <span id="freshness-latest-poll">Base 29-N (sin nuevas encuestas aún)</span>
+          </div>
+          <div class="freshness-meta tabular">Anclado en resultados oficiales del 29-N · {{ freshness.n_polls_2026 or 0 }} sondeos 29-N calibrando sesgos de casa.</div>
           {% else %}
           <div class="freshness-value">
             <span id="freshness-latest-poll">Corte {{ freshness.as_of_human }}</span>

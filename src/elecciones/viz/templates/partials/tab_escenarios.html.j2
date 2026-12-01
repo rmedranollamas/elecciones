@@ -59,7 +59,7 @@
                 </div>
                 <div class="hist-footer">
                   <span>Toca o pasa el cursor por las barras para ver el desglose exacto · Pulsa una etiqueta para resaltar</span>
-                  <span class="tabular">Modelo electoral 29-N · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
+                  <span class="tabular">{% if metadata.tracker_mode %}Tracker XVI Legislatura{% else %}Modelo electoral 29-N{% endif %} · {{ "{:,}".format(metadata.n_sims).replace(",", ".") }} simulaciones</span>
                 </div>
               </div>
 
