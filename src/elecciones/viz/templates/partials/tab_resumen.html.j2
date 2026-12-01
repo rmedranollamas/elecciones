@@ -1,0 +1,65 @@
+    <!-- TAB 1: RESUMEN -->
+    <div class="tab-panel active" id="panel-resumen" role="tabpanel" aria-labelledby="tab-resumen" data-tab-panel="resumen">
+      <section id="sec-resumen">
+        <div class="kpi-grid" id="hero-kpis">
+          {% for p in top_parties[:3] %}
+          <div class="kpi-card">
+            <div class="kpi-label"><span class="dot" style="background:{{ p.color }};"></span>{{ p.short_name }} (Mediana simulada)</div>
+            <div class="kpi-val tabular">{{ p.median }} escaños</div>
+            <div class="kpi-sub tabular">{{ p.vote_pct }}% voto · Media {{ "%.1f"|format(p.mean_seats) }} · 80%: {{ p.p10 }}–{{ p.p90 }}</div>
+          </div>
+          {% endfor %}
+          <div class="kpi-card">
+            <div class="kpi-label">PP + Vox (&ge; 176) · Bloqueo Art. 99.5</div>
+            <div class="kpi-val tabular">{{ "%.1f"|format(investiture.first_ballot.pp_vox.prob * 100) if investiture.first_ballot.pp_vox else "—" }}%</div>
+            <div class="kpi-sub tabular">Bloqueo institucional: {{ "%.1f"|format(investiture.deadlock_prob * 100) }}%</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3 class="card-title">Hemiciclo del Congreso (350 escaños · Mayoría 176)</h3>
+            <div class="svg-box" id="hemicycle-box">
+              <svg id="hemicycle-svg" viewBox="0 0 760 405" role="img" aria-label="Hemiciclo de 350 escaños del Congreso de los Diputados"></svg>
+            </div>
+            <div class="majority-bar" id="majority-bar" title="Distribución izquierda-derecha (línea central = 176 escaños)"></div>
+            <div class="majority-mid"><div class="majority-mid-line"></div></div>
+            <div class="legend-row" style="justify-content:space-between;margin-top:4px;">
+              <span class="legend-item">← Izquierda / plurinacional</span>
+              <span class="legend-item"><strong>176 mayoría</strong></span>
+              <span class="legend-item">Derecha →</span>
+            </div>
+            <div class="legend-row" id="tier-legend">
+              <span class="legend-item"><span class="dot" style="background:#374151;"></span> Seguro (&ge;99%): <strong id="t-seg">{{ tier_totals.seguros }}</strong></span>
+              <span class="legend-item"><span class="dot" style="background:#374151;opacity:0.65;"></span> Probable (75–99%): <strong id="t-prob">{{ tier_totals.probables }}</strong></span>
+              <span class="legend-item"><span class="dot" style="background:#fff;border:2px solid #374151;"></span> En juego (25–75%): <strong id="t-juego">{{ tier_totals.en_juego }}</strong></span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;">
+              <h3 class="card-title" style="margin-bottom:8px;">Proyección Nacional de Votos y Escaños</h3>
+              <span class="muted tabular" style="font-size:12px;" id="nat-table-subtitle">Monte Carlo 50.000 tiradas</span>
+            </div>
+            <div class="table-wrap">
+              <table id="national-table" class="sticky-col-table">
+                <thead>
+                  <tr>
+                    <th>Partido</th>
+                    <th class="num">Voto % (P10–P90)</th>
+                    <th class="num">Media</th>
+                    <th class="num" id="nat-delta-hdr">{% if metadata.tracker_mode %}vs 29-N{% else %}vs 23-J{% endif %}</th>
+                    <th class="num">Rango 80%</th>
+                    <th class="num">Seg</th>
+                    <th class="num">Prob</th>
+                    <th class="num">Jue</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="cis-strip" id="cis-diff-strip"></div>
+          </div>
+        </div>
+      </section>
+    </div>

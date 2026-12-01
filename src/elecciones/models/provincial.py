@@ -34,13 +34,17 @@ from elecciones.config import (
     get_metadata_dir,
     get_polls_dir,
 )
-from elecciones.ingest.cis import load_cis_3584_provincial, load_coalition_transfers
+from elecciones.ingest.cis import (
+    debias_cis_provincial_ipf,
+    load_cis_3584_provincial,
+    load_coalition_transfers,
+)
 from elecciones.ingest.elections import load_congress_results
 from elecciones.ingest.wikipedia import load_regional_polls
 from elecciones.models.kernel_aggregator import compute_wave_overlap_penalties
 from elecciones.models.pollster_ratings import (
-    _PARTISAN_INTERNAL_POLLSTERS,
     is_benchmark_or_excluded_pollster,
+    is_partisan_internal_pollster,
 )
 from elecciones.schemas import (
     ALL_CPROS,
@@ -328,29 +332,41 @@ def _load_europarl_2024(elections_dir: Path) -> dict[str, dict[str, float]]:
 
 def _load_recent_regional_elections(
     elections_dir: Path,
+    *,
+    as_of: date | None = None,
 ) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
-    """Load CCAA and provincial shares (on 0..1) from ``regional_2024_2026.csv``."""
+    """Load CCAA and provincial shares (on 0..1) from ``regional_2024_2026.csv`` causally."""
     path = elections_dir / "regional_2024_2026.csv"
     by_ccaa: dict[str, dict[str, float]] = {}
     by_prov: dict[str, dict[str, float]] = {}
+    latest_ccaa_date: dict[str, date] = {}
+    latest_prov_date: dict[str, date] = {}
     if not path.is_file():
         return by_ccaa, by_prov
     with path.open("r", encoding="utf-8", newline="") as fh:
         for row in csv.DictReader(fh):
+            ed_raw = str(row.get("election_date") or "").strip()
+            edate = date.fromisoformat(ed_raw) if ed_raw else date.min
+            if as_of is not None and edate > as_of:
+                continue
             shares: dict[str, float] = {}
             for k, v in row.items():
                 if k.startswith("pct_") and v not in ("", None):
                     shares[k[4:]] = float(v) / 100.0
             st = str(row["scope_type"]).strip()
             sc = str(row["scope_code"]).zfill(2)
-            if st == "ccaa":
+            if st == "ccaa" and (sc not in latest_ccaa_date or edate >= latest_ccaa_date[sc]):
+                latest_ccaa_date[sc] = edate
                 by_ccaa[sc] = shares
-            elif st == "province":
+            elif st == "province" and (
+                sc not in latest_prov_date or edate >= latest_prov_date[sc]
+            ):
+                latest_prov_date[sc] = edate
                 by_prov[sc] = shares
     return by_ccaa, by_prov
 
 
-def build_2026_composite_prior(
+def build_2026_composite_prior(  # noqa: C901 — multi-source 52-district prior builder
     constituencies: ConstituenciesCatalog,
     parties: PartiesCatalog,
     *,
@@ -413,6 +429,20 @@ def build_2026_composite_prior(
         val23 = float(r23.validos)
         row_shares: dict[str, float] = {p: 0.0 for p in party_ids}
 
+        def _distribute_fallback(
+            mass: float, mmap: Mapping[str, int], target_row: dict[str, float]
+        ) -> None:
+            if mmap.get("OTROS", 0) == 1:
+                target_row["OTROS"] += mass
+                return
+            recips = [p for p in ("PP", "PSOE") if mmap.get(p, 0) == 1]
+            if not recips:
+                recips = [p for p, m in mmap.items() if m == 1]
+            if recips:
+                each = mass / float(len(recips))
+                for p in recips:
+                    target_row[p] += each
+
         # Direct 2023 continuing parties (excluding SUMAR, PP+UPN in 31, unproclaimed 2026 parties)
         unproclaimed_redirect = {"CUP", "PDECAT", "JM", "XAV", "UPL"}
         handled_23 = {"SUMAR", "NC", "ADELANTE", *unproclaimed_redirect}
@@ -425,12 +455,7 @@ def build_2026_composite_prior(
             if p23 in row_shares and mask_map.get(p23, 0) == 1:
                 row_shares[p23] += s23
             else:
-                if mask_map.get("OTROS", 0) == 1:
-                    row_shares["OTROS"] += s23
-                else:
-                    row_shares["PSOE"] += 0.5 * s23
-                    if mask_map.get("PP", 0) == 1:
-                        row_shares["PP"] += 0.5 * s23
+                _distribute_fallback(s23, mask_map, row_shares)
 
         # Unproclaimed 2023 lists -> OTROS or regional cognate in masked districts
         for up23 in unproclaimed_redirect:
@@ -439,23 +464,33 @@ def build_2026_composite_prior(
                 continue
             if up23 in {"CUP", "PDECAT"} and cpro in {"08", "17", "25", "43"}:
                 # CUP / PDeCAT split cleanly between ERC, JUNTS, ALHORA, OTROS
-                row_shares["ERC"] += 0.35 * s_up
-                row_shares["JUNTS"] += 0.35 * s_up
-                row_shares["ALHORA"] += 0.10 * s_up
-                row_shares["OTROS"] += 0.20 * s_up
-            elif mask_map.get("OTROS", 0) == 1:
-                row_shares["OTROS"] += s_up
+                for dest_p, frac in (
+                    ("ERC", 0.35),
+                    ("JUNTS", 0.35),
+                    ("ALHORA", 0.10),
+                    ("OTROS", 0.20),
+                ):
+                    if mask_map.get(dest_p, 0) == 1:
+                        row_shares[dest_p] += frac * s_up
+                    else:
+                        _distribute_fallback(frac * s_up, mask_map, row_shares)
             else:
-                row_shares["PP"] += 0.5 * s_up
-                row_shares["PSOE"] += 0.5 * s_up
+                _distribute_fallback(s_up, mask_map, row_shares)
 
         # Navarre PP + UPN -> UPN_PP with consolidation retention & leakage
         if cpro == "31":
             comb_nav = (r23.party_votes.get("PP", 0) + r23.party_votes.get("UPN", 0)) / val23
-            row_shares["UPN_PP"] += comb_nav * nav_ret
+            if mask_map.get("UPN_PP", 0) == 1:
+                row_shares["UPN_PP"] += comb_nav * nav_ret
             leak = comb_nav * (1.0 - nav_ret)
-            row_shares["VOX"] += 0.65 * leak
-            row_shares["OTROS"] += 0.35 * leak
+            if mask_map.get("VOX", 0) == 1:
+                row_shares["VOX"] += 0.65 * leak
+                if mask_map.get("OTROS", 0) == 1:
+                    row_shares["OTROS"] += 0.35 * leak
+                else:
+                    _distribute_fallback(0.35 * leak, mask_map, row_shares)
+            else:
+                _distribute_fallback(leak, mask_map, row_shares)
 
         # 2023 Sumar breakup across zones using explicit conservation helper
         sumar_23 = r23.party_votes.get("SUMAR", 0) / val23
@@ -476,23 +511,39 @@ def build_2026_composite_prior(
         if nc_23 > 0.0:
             if mask_map.get("UPC", 0) == 1:
                 row_shares["UPC"] += 0.85 * nc_23
-                row_shares["PSOE"] += 0.10 * nc_23
-                row_shares["CCA"] += 0.05 * nc_23
-            elif mask_map.get("OTROS", 0) == 1:
-                row_shares["OTROS"] += nc_23
+                if mask_map.get("PSOE", 0) == 1:
+                    row_shares["PSOE"] += 0.10 * nc_23
+                if mask_map.get("CCA", 0) == 1:
+                    row_shares["CCA"] += 0.05 * nc_23
+            else:
+                _distribute_fallback(nc_23, mask_map, row_shares)
 
         # Explicit 2023 Adelante Andalucía votes (Cádiz "11" & Sevilla "41")
         ad_23 = r23.party_votes.get("ADELANTE", 0) / val23
         if ad_23 > 0.0 and mask_map.get("ADELANTE", 0) == 1:
             row_shares["ADELANTE"] += 0.85 * ad_23
-            row_shares["PODEMOS"] += 0.15 * ad_23
+            if mask_map.get("PODEMOS", 0) == 1:
+                row_shares["PODEMOS"] += 0.15 * ad_23
 
         # Special active list seeds where 2023 Congress votes == 0 (SC Tenerife VOX, ALHORA, FO)
         if cpro == "38" and mask_map.get("VOX", 0) == 1 and r23.party_votes.get("VOX", 0) == 0:
-            ep_vox = ep24.get("VOX", 0.11)
-            scaled_ep_vox = min(0.26, ep_vox * (c23_vox_nat / max(1e-4, ep_vox_nat)))
             cis_vox = float(cis_deb.get("VOX", 0.18))
-            row_shares["VOX"] = max(0.08, 0.55 * cis_vox + 0.45 * scaled_ep_vox)
+            if ep_vox_nat > 1e-4 and "VOX" in ep24:
+                scaled_ep_vox = min(0.26, ep24["VOX"] * (c23_vox_nat / ep_vox_nat))
+            else:
+                scaled_ep_vox = cis_vox
+            vox_seed = max(0.08, 0.55 * cis_vox + 0.45 * scaled_ep_vox)
+            # Deduct VOX reentry share proportionally from SC Tenerife right-bloc (PP, CCA)
+            right_pool = sum(
+                row_shares.get(rp, 0.0) for rp in ("PP", "CCA") if mask_map.get(rp, 0) == 1
+            )
+            if right_pool > 0.02:
+                deduct_tot = min(vox_seed, 0.60 * right_pool)
+                for rp in ("PP", "CCA"):
+                    if mask_map.get(rp, 0) == 1 and row_shares.get(rp, 0.0) > 0.0:
+                        share_of_right = row_shares[rp] / right_pool
+                        row_shares[rp] = max(0.01, row_shares[rp] - deduct_tot * share_of_right)
+            row_shares["VOX"] = vox_seed
 
         if mask_map.get("ALHORA", 0) == 1 and row_shares["ALHORA"] <= 1e-6:
             row_shares["ALHORA"] = max(0.0025, float(cis_deb.get("ALHORA", 0.0025)))
@@ -639,29 +690,41 @@ def rake_provincial_ipf(
     tracked_indices: Sequence[int] | None = None,
     n_iters: int = 80,
     tol: float = 1e-10,
+    skip_logit_init: bool = False,
+    dynamic_pp_duo_target: tuple[int, int, float] | None = None,
 ) -> tuple[np.ndarray, float]:
     """Run masked multinomial-logit swing + turnout-weighted IPF across 52 districts.
 
     Guarantees:
     - ``M_{c,p} == 0 => out[c, p] == 0.0``
     - ``abs(out[c].sum() + blank_vec[c] - 1.0) <= 1e-12`` for every district ``c``
-    - ``max_j |sum_c w_c out[c, j] - target_vec[j]|`` converges below ``1e-7``.
+    - Hall-feasible marginal convergence below ``1e-7``.
     """
-    n_c, n_p = prior_matrix.shape
+    _n_c, n_p = prior_matrix.shape
     nat_prior = turnout_weights @ prior_matrix
 
-    # Step 1: Initialize in log-odds space (uniform national log-odds shift alpha_p per party)
-    X = np.zeros_like(prior_matrix, dtype=np.float64)
+    # Hall capacity feasibility cap: a party cannot exceed active valid-vote electorate capacity
+    eff_target = target_vec.copy()
     for j in range(n_p):
-        if nat_prior[j] > 0.0 and target_vec[j] > 0.0:
-            alpha_j = math.log(target_vec[j] / nat_prior[j])
-            log_ratio = np.where(
-                active_mask[:, j] & (prior_matrix[:, j] > 0.0),
-                np.log(np.maximum(1e-12, prior_matrix[:, j])) + alpha_j,
-                -100.0,
-            )
-            X[:, j] = np.where(active_mask[:, j], np.exp(log_ratio), 0.0)
-    X = _exact_normalize_matrix(X, active_mask, blank_vec)
+        cap_j = float(np.sum(turnout_weights * (1.0 - blank_vec) * active_mask[:, j]))
+        if cap_j > 0.0 and eff_target[j] > cap_j * 0.995:
+            eff_target[j] = cap_j * 0.995
+
+    if skip_logit_init:
+        X = _exact_normalize_matrix(prior_matrix, active_mask, blank_vec)
+    else:
+        # Step 1: Initialize in log-odds space (uniform national log-odds shift alpha_p per party)
+        X = np.zeros_like(prior_matrix, dtype=np.float64)
+        for j in range(n_p):
+            if nat_prior[j] > 0.0 and eff_target[j] > 0.0:
+                alpha_j = math.log(eff_target[j] / nat_prior[j])
+                log_ratio = np.where(
+                    active_mask[:, j] & (prior_matrix[:, j] > 0.0),
+                    np.log(np.maximum(1e-12, prior_matrix[:, j])) + alpha_j,
+                    -100.0,
+                )
+                X[:, j] = np.where(active_mask[:, j], np.exp(log_ratio), 0.0)
+        X = _exact_normalize_matrix(X, active_mask, blank_vec)
 
     # Active marginal columns to enforce via IPF
     if tracked_indices is not None:
@@ -669,10 +732,12 @@ def rake_provincial_ipf(
         all_target_cols = [
             j
             for j in range(n_p)
-            if j in t_set and target_vec[j] > 0.0 and nat_prior[j] > 0.0
+            if j in t_set and eff_target[j] > 0.0 and nat_prior[j] > 0.0
         ]
     else:
-        all_target_cols = [j for j in range(n_p) if target_vec[j] > 0.0 and nat_prior[j] > 0.0]
+        all_target_cols = [
+            j for j in range(n_p) if eff_target[j] > 0.0 and nat_prior[j] > 0.0
+        ]
 
     # Step 2: Masked IPF alternating national margins & row simplices
     max_err = 1.0
@@ -681,19 +746,38 @@ def rake_provincial_ipf(
         col_scale = np.ones(n_p, dtype=np.float64)
         for j in all_target_cols:
             if cur_nat[j] > 1e-12:
-                col_scale[j] = target_vec[j] / cur_nat[j]
+                targ_j = float(eff_target[j])
+                if (
+                    dynamic_pp_duo_target is not None
+                    and j == dynamic_pp_duo_target[0]
+                ):
+                    j_upn = dynamic_pp_duo_target[1]
+                    targ_j = max(0.01, dynamic_pp_duo_target[2] - float(cur_nat[j_upn]))
+                col_scale[j] = targ_j / float(cur_nat[j])
         X_next = X * col_scale[None, :]
         X_next = _exact_normalize_matrix(X_next, active_mask, blank_vec)
 
         nat_after = turnout_weights @ X_next
         if all_target_cols:
-            diffs = np.abs(nat_after[all_target_cols] - target_vec[all_target_cols])
-            max_err = float(np.max(diffs))
+            diffs = []
+            for j in all_target_cols:
+                targ_j = float(eff_target[j])
+                if (
+                    dynamic_pp_duo_target is not None
+                    and j == dynamic_pp_duo_target[0]
+                ):
+                    j_upn = dynamic_pp_duo_target[1]
+                    targ_j = max(0.01, dynamic_pp_duo_target[2] - float(nat_after[j_upn]))
+                diffs.append(abs(float(nat_after[j]) - targ_j))
+            max_err = float(max(diffs))
         X = X_next
         if it >= 6 and max_err < tol:
             break
 
     return X, max_err
+
+
+solve_masked_ipf = rake_provincial_ipf
 
 
 def _canon_regional_poll_party(
@@ -737,7 +821,7 @@ def _canon_regional_poll_party(
     return {}
 
 
-def shrink_provinces_with_cis_and_regional_polls(
+def shrink_provinces_with_cis_and_regional_polls(  # noqa: C901 — CIS + regional empirical-Bayes shrinkage
     pre_matrix: np.ndarray,
     active_mask: np.ndarray,
     blank_vec: np.ndarray,
@@ -800,16 +884,22 @@ def shrink_provinces_with_cis_and_regional_polls(
             and (rp.pub_date is None or rp.pub_date <= as_of)
             and (as_of - rp.fieldwork_end).days <= 210
         ]
-        # Track CCAA-level waves to discount duplicate provincial breakdowns from the same survey
-        ccaa_poll_keys = {
-            (rp.pollster, rp.fieldwork_end, rp.scope_code)
-            for rp in eligible
-            if rp.scope_type == "ccaa"
-        }
-
-        # CCAA-level consensus adjustments first, then finer province-level blends
-        scope_groups: dict[tuple[str, str], list[RegionalPollRecord]] = defaultdict(list)
+        # Skip redundant CCAA-level aggregates when provincial breakdowns from same wave exist
+        prov_wave_counts: dict[tuple[str, date, str], int] = defaultdict(int)
         for rp in eligible:
+            if rp.scope_type == "province" and rp.scope_code in consts_map:
+                prov_wave_counts[
+                    (rp.pollster, rp.fieldwork_end, consts_map[rp.scope_code].codauto)
+                ] += 1
+
+        scope_groups: dict[tuple[str, str], list[RegionalPollRecord]] = defaultdict(list)
+        ccaa_poll_keys: set[tuple[str, date, str]] = set()
+        for rp in eligible:
+            if rp.scope_type == "ccaa":
+                wkey = (rp.pollster, rp.fieldwork_end, rp.scope_code)
+                if prov_wave_counts.get(wkey, 0) > 0:
+                    continue
+                ccaa_poll_keys.add(wkey)
             scope_groups[(rp.scope_type, rp.scope_code)].append(rp)
 
         def _poll_precision(rp: RegionalPollRecord) -> float:
@@ -818,7 +908,7 @@ def shrink_provinces_with_cis_and_regional_polls(
             n_cap = float(min(rp.sample_size or 800, 3000))
             rating = ratings_map.get(rp.pollster) if ratings_map else None
             qual = max(0.25, rating.grade_weight) if rating else 1.0
-            if rp.pollster in _PARTISAN_INTERNAL_POLLSTERS or rp.pollster == "ERC":
+            if is_partisan_internal_pollster(rp.pollster) or rp.pollster == "ERC":
                 qual *= 0.15
             return rec * qual * (n_cap / max(0.5, hyperparams.stage2_regional_divisor))
 
@@ -937,7 +1027,9 @@ def shrink_provinces_with_cis_and_regional_polls(
                     continue
                 y_poll = party_num[canon_p] / w_tot
                 w_eff = min(w_tot, 0.40 * n_cur_p)
-                cur[ci, j] = (n_cur_p * cur[ci, j] + w_eff * y_poll) / (n_cur_p + w_eff)
+                raw_target = (n_cur_p * cur[ci, j] + w_eff * y_poll) / (n_cur_p + w_eff)
+                ratio_p = max(0.55, min(1.80, raw_target / max(1e-6, float(cur[ci, j]))))
+                cur[ci, j] = float(cur[ci, j]) * ratio_p
             cur[ci] = _exact_normalize_row(cur[ci], active_mask[ci], float(blank_vec[ci]))
             reg_w_num[ci] += w_eff_prov
             eff_n_c[ci] += w_eff_prov
@@ -948,7 +1040,7 @@ def shrink_provinces_with_cis_and_regional_polls(
 
     # Step 3C: Re-anchor nationwide parties onto Stage 1 national marginals via masked IPF so
     # local empirical-Bayes updates shape intra-party geography without introducing national drift
-    # from unbalanced regional poll coverage or inflated CIS "OTROS".
+    # or inter-regional spillover across unrelated CCAA districts.
     if did_shrink:
         pre_nat = turnout_weights @ pre_matrix
         nationwide_cols = [
@@ -958,37 +1050,24 @@ def shrink_provinces_with_cis_and_regional_polls(
         ]
         j_pp = p_idx.get("PP")
         j_upn = p_idx.get("UPN_PP")
-        pp_duo_target = (
-            float(pre_nat[j_pp] + pre_nat[j_upn])
+        pp_duo_cfg = (
+            (j_pp, j_upn, float(pre_nat[j_pp] + pre_nat[j_upn]))
             if j_pp is not None and j_upn is not None
             else None
         )
         if nationwide_cols:
-            for _it in range(40):
-                cur_nat = turnout_weights @ cur
-                col_scale = np.ones(n_p, dtype=np.float64)
-                for j in nationwide_cols:
-                    if cur_nat[j] <= 1e-12:
-                        continue
-                    targ_j = float(pre_nat[j])
-                    if pp_duo_target is not None and j == j_pp and j_upn is not None:
-                        targ_j = max(0.01, pp_duo_target - float(cur_nat[j_upn]))
-                    col_scale[j] = targ_j / float(cur_nat[j])
-                cur = _exact_normalize_matrix(cur * col_scale[None, :], active_mask, blank_vec)
-                cur_nat_after = turnout_weights @ cur
-                errs = [
-                    abs(
-                        float(cur_nat_after[j])
-                        - (
-                            max(0.01, pp_duo_target - float(cur_nat_after[j_upn]))
-                            if pp_duo_target is not None and j == j_pp and j_upn is not None
-                            else float(pre_nat[j])
-                        )
-                    )
-                    for j in nationwide_cols
-                ]
-                if max(errs, default=0.0) < 1e-8:
-                    break
+            cur, _ = solve_masked_ipf(
+                cur,
+                active_mask,
+                blank_vec,
+                turnout_weights,
+                pre_nat,
+                tracked_indices=nationwide_cols,
+                n_iters=40,
+                tol=1e-8,
+                skip_logit_init=True,
+                dynamic_pp_duo_target=pp_duo_cfg,
+            )
 
     final_mat = _exact_normalize_matrix(cur, active_mask, blank_vec)
     return final_mat, cis_weights, reg_weights
@@ -1011,6 +1090,7 @@ def project_2026_provinces(
     polls_dir: Path | None = None,
     metadata_dir: Path | None = None,
     apply_shrinkage: bool = True,
+    exclude_cis_headline: bool = False,
 ) -> Stage2Projection:
     """Run full Stage 2 52-province projection for the 29-N 2026 election."""
     meta_root = metadata_dir or get_metadata_dir()
@@ -1025,15 +1105,35 @@ def project_2026_provinces(
     c23_list = c23_results or load_congress_results("2023-07", elections_dir=elec_root)
     c23_by_cpro = {r.cpro: r for r in c23_list}
     ep24_by_cpro = _load_europarl_2024(elec_root)
-    reg_elec_ccaa, reg_elec_prov = _load_recent_regional_elections(elec_root)
+    reg_elec_ccaa, reg_elec_prov = _load_recent_regional_elections(elec_root, as_of=as_of)
 
     if transfers is None:
         transfers = load_coalition_transfers(meta_root / "coalition_transfers.json")
-    if cis_prov is None and apply_shrinkage:
-        cis_csv = polls_root / "cis_3584_provincial.csv"
-        cis_prov = load_cis_3584_provincial(cis_csv) if cis_csv.is_file() else {}
-    elif cis_prov is None:
-        cis_prov = {}
+
+    cis_pub_gate = as_of >= date(2026, 11, 12)
+    eff_cis_prov: dict[str, dict[str, Any]] = {}
+    if not exclude_cis_headline and apply_shrinkage and cis_pub_gate:
+        raw_cis_map: Mapping[str, Mapping[str, Any]]
+        if cis_prov is None:
+            cis_csv = polls_root / "cis_3584_provincial.csv"
+            raw_cis_map = load_cis_3584_provincial(cis_csv) if cis_csv.is_file() else {}
+        else:
+            raw_cis_map = cis_prov
+        if raw_cis_map and all(
+            c in raw_cis_map and raw_cis_map[c].get("raw_shares") for c in cpros
+        ):
+            dyn_deb, _ = debias_cis_provincial_ipf(
+                raw_cis_map,
+                consts,
+                party_cat,
+                national_consensus=stage1_mean,
+            )
+            eff_cis_prov = {
+                c: {**dict(raw_cis_map[c]), "debias_shares": dyn_deb[c]}
+                for c in cpros
+            }
+        else:
+            eff_cis_prov = {c: dict(v) for c, v in raw_cis_map.items()}
 
     if regional_polls is None and apply_shrinkage:
         reg_csv = polls_root / "regional_2026.csv"
@@ -1044,7 +1144,7 @@ def project_2026_provinces(
         party_cat,
         c23_by_cpro=c23_by_cpro,
         ep24_by_cpro=ep24_by_cpro,
-        cis_prov=cis_prov,
+        cis_prov=eff_cis_prov,
         transfers=transfers,
         reg_elec_ccaa=reg_elec_ccaa,
         reg_elec_prov=reg_elec_prov,
@@ -1070,7 +1170,7 @@ def project_2026_provinces(
     )
     target_vec = np.array([target_nat_dict[p] for p in party_ids], dtype=np.float64)
 
-    pre_mat, max_err = rake_provincial_ipf(
+    pre_mat, max_err = solve_masked_ipf(
         prior_mat,
         active_mask,
         blank_vec,
@@ -1090,7 +1190,7 @@ def project_2026_provinces(
             party_ids,
             consts,
             as_of,
-            cis_prov=cis_prov,
+            cis_prov=eff_cis_prov,
             regional_polls=regional_polls,
             ratings_map=ratings_map,
             hyperparams=hyperparams,
@@ -1125,8 +1225,8 @@ def project_2026_provinces(
             name=con.name,
             codauto=con.codauto,
             seats=con.seats_2026,
-            censo=int(round(float(censo_vec[i]))),
-            validos_prior=int(round(float(exp_valid[i]))),
+            censo=round(float(censo_vec[i])),
+            validos_prior=round(float(exp_valid[i])),
             turnout_mean=float(turnout_mean[i]),
             turnout_weight=float(turnout_weights[i]),
             prior_shares=prior_d,
@@ -1314,8 +1414,8 @@ def project_tracker_provinces(
             name=con.name,
             codauto=con.codauto,
             seats=con.seats_2026,
-            censo=int(round(float(censo_vec[i]))),
-            validos_prior=int(round(float(exp_valid[i]))),
+            censo=round(float(censo_vec[i])),
+            validos_prior=round(float(exp_valid[i])),
             turnout_mean=float(turnout_mean[i]),
             turnout_weight=float(turnout_weights[i]),
             prior_shares=prior_d,
@@ -1353,7 +1453,7 @@ def project_tracker_provinces(
     )
 
 
-def project_historical_provinces(
+def project_historical_provinces(  # noqa: C901 — historical backtest LOOCV provincial projector
     election_id: str,
     stage1_mean: Mapping[str, float],
     as_of: date,
@@ -1469,7 +1569,7 @@ def project_historical_provinces(
             prior_mat[i] = _exact_normalize_row(row, active_mask[i], float(blank_vec[i]))
         else:
             # 2015-12: purely structural pre-2015 geography + Stage 1 national level
-            con_censo = float(con.censo_2023 or 500_000)
+            con_censo = float(cur_rows[cpro].censo or con.censo_2023 or 500_000)
             censo_vec[i] = con_censo
             turnout_mean[i] = 0.72
             blank_vec[i] = 0.008
@@ -1477,11 +1577,16 @@ def project_historical_provinces(
             for p, j in p_idx.items():
                 if not active_mask[i, j]:
                     continue
-                nat_s = max(0.003, float(stage1_mean.get(p, 0.005)))
-                geo_mult = _NAT_GEO_PRIOR_2015.get(p, {}).get(cod, 1.0)
-                if p not in stage1_mean:
-                    # Regional party not tracked nationally in 2015 polls (ERC/JUNTS/PNV/BILDU/CCA)
-                    geo_mult = 12.0 if p in {"ERC", "JUNTS", "PNV", "EH_BILDU"} else 4.0
+                if p == "COMPROMIS" and p not in stage1_mean:
+                    # 2015-12 Valencian coalition És el Moment anchored on Podemos national strength
+                    nat_s = max(0.005, float(stage1_mean.get("PODEMOS", 0.14)) * 1.05)
+                    geo_mult = _NAT_GEO_PRIOR_2015.get("PODEMOS", {}).get(cod, 1.15)
+                else:
+                    nat_s = max(0.003, float(stage1_mean.get(p, 0.005)))
+                    geo_mult = _NAT_GEO_PRIOR_2015.get(p, {}).get(cod, 1.0)
+                    if p not in stage1_mean:
+                        # Regional party not tracked nationally in 2015 (ERC/JUNTS/PNV/BILDU/CCA)
+                        geo_mult = 12.0 if p in {"ERC", "JUNTS", "PNV", "EH_BILDU"} else 4.0
                 row[j] = nat_s * geo_mult
             prior_mat[i] = _exact_normalize_row(row, active_mask[i], float(blank_vec[i]))
 
@@ -1498,14 +1603,14 @@ def project_historical_provinces(
         election_id=election_id,
     )
     target_vec = np.array([target_dict[p] for p in party_ids], dtype=np.float64)
-    pre_mat, max_err = rake_provincial_ipf(
+    pre_mat, max_err = solve_masked_ipf(
         prior_mat,
         active_mask,
         blank_vec,
         turnout_weights,
         target_vec,
-        tracked_indices=None,
-        n_iters=hyperparams.stage2_ipf_iters,
+        tracked_indices=tracked_idx,
+        n_iters=max(500, hyperparams.stage2_ipf_iters),
     )
     final_mat = pre_mat.copy()
     pre_nat = turnout_weights @ pre_mat
@@ -1521,8 +1626,8 @@ def project_historical_provinces(
             name=con.name,
             codauto=con.codauto,
             seats=int(seats_vec[i]),
-            censo=int(round(float(censo_vec[i]))),
-            validos_prior=int(round(float(exp_valid[i]))),
+            censo=round(float(censo_vec[i])),
+            validos_prior=round(float(exp_valid[i])),
             turnout_mean=float(turnout_mean[i]),
             turnout_weight=float(turnout_weights[i]),
             prior_shares={party_ids[j]: float(prior_mat[i, j]) for j in range(n_p)},

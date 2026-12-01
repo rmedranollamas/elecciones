@@ -6,6 +6,7 @@ import csv
 from datetime import date
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from elecciones.cli import app
@@ -418,9 +419,10 @@ def test_congress_2026_11_provisional_rtve_totals_and_boe_mask() -> None:
 
 
 def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from datetime import datetime as std_datetime
+    from datetime import tzinfo
 
     from elecciones.config import TRACKER_CYCLE_START_DATE
     from elecciones.ingest.cross_check import _BRUJULA_PARTY_MAP
@@ -438,7 +440,7 @@ def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
 
     class _FakeJan2027Datetime(std_datetime):
         @classmethod
-        def now(cls, tz=None):
+        def now(cls, tz: tzinfo | None = None) -> _FakeJan2027Datetime:
             return cls(2027, 1, 5, 12, 0, tzinfo=tz)
 
     monkeypatch.setattr("elecciones.ingest.wikipedia.datetime", _FakeJan2027Datetime)

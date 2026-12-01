@@ -25,11 +25,16 @@ from elecciones.config import (
     HISTORICAL_ELECTION_DATES,
     MADRID_TZ,
     TRACKER_CYCLE_START_DATE,
+    atomic_write_text,
     get_polls_dir,
     get_raw_cache_dir,
     make_http_client,
+    stream_download_bytes,
 )
 from elecciones.ingest.elections import resolve_cpro_from_name, strip_accents
+from elecciones.ingest.party_registry import (
+    normalize_header_party as _normalize_header_party,
+)
 from elecciones.schemas import (
     PollRecord,
     RegionalPollRecord,
@@ -105,49 +110,83 @@ _VALID_VOTING_HEADINGS: Final[frozenset[str]] = frozenset(
 _MONTHS: Final[dict[str, int]] = {
     "jan": 1,
     "january": 1,
+    "ene": 1,
+    "enero": 1,
     "feb": 2,
     "february": 2,
+    "febrero": 2,
     "mar": 3,
     "march": 3,
+    "marzo": 3,
     "apr": 4,
     "april": 4,
+    "abr": 4,
+    "abril": 4,
     "may": 5,
+    "mayo": 5,
     "jun": 6,
     "june": 6,
+    "junio": 6,
     "jul": 7,
     "july": 7,
+    "julio": 7,
     "aug": 8,
     "august": 8,
+    "ago": 8,
+    "agosto": 8,
     "sep": 9,
     "sept": 9,
     "september": 9,
+    "septiembre": 9,
+    "setiembre": 9,
     "oct": 10,
     "october": 10,
+    "octubre": 10,
     "nov": 11,
     "november": 11,
+    "noviembre": 11,
     "dec": 12,
     "december": 12,
+    "dic": 12,
+    "diciembre": 12,
 }
 
 # Canonical Wikipedia sub-national section title -> (scope_type, INE code)
 _SUBNATIONAL_SCOPE_MAP: Final[dict[str, tuple[str, str]]] = {
     # 17 Autonomous Communities (codauto)
     "andalusia": ("ccaa", "01"),
+    "andalucia": ("ccaa", "01"),
     "aragon": ("ccaa", "02"),
     "asturias": ("ccaa", "03"),
+    "principado de asturias": ("ccaa", "03"),
     "balearic islands": ("ccaa", "04"),
+    "illes balears": ("ccaa", "04"),
+    "islas baleares": ("ccaa", "04"),
     "canary islands": ("ccaa", "05"),
+    "canarias": ("ccaa", "05"),
+    "islas canarias": ("ccaa", "05"),
     "cantabria": ("ccaa", "06"),
     "castile and leon": ("ccaa", "07"),
+    "castilla y leon": ("ccaa", "07"),
     "castilla la mancha": ("ccaa", "08"),
     "catalonia": ("ccaa", "09"),
+    "cataluna": ("ccaa", "09"),
+    "catalunya": ("ccaa", "09"),
     "valencian community": ("ccaa", "10"),
+    "comunitat valenciana": ("ccaa", "10"),
+    "comunidad valenciana": ("ccaa", "10"),
     "extremadura": ("ccaa", "11"),
     "galicia": ("ccaa", "12"),
     "madrid": ("ccaa", "13"),
+    "comunidad de madrid": ("ccaa", "13"),
     "murcia": ("ccaa", "14"),
+    "region de murcia": ("ccaa", "14"),
     "navarre": ("ccaa", "15"),
+    "navarra": ("ccaa", "15"),
+    "comunidad foral de navarra": ("ccaa", "15"),
     "basque country": ("ccaa", "16"),
+    "pais vasco": ("ccaa", "16"),
+    "euskadi": ("ccaa", "16"),
     "la rioja": ("ccaa", "17"),
     # Provinces & autonomous cities (cpro)
     "a coruna": ("province", "15"),
@@ -201,9 +240,8 @@ def ensure_wiki_html(
         f"&page={encoded_title}&redirects=1&prop=text&formatversion=2&format=json"
     )
     with make_http_client(timeout=45.0) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        payload = json.loads(resp.content)
+        raw_bytes = stream_download_bytes(client, url, max_bytes=20 * 1024 * 1024)
+        payload = json.loads(raw_bytes)
     if "error" in payload or "parse" not in payload:
         raise FileNotFoundError(
             f"Wikipedia page {title!r} unavailable: {payload.get('error', payload)}"
@@ -212,7 +250,7 @@ def ensure_wiki_html(
     html_body = str(payload["parse"]["text"])
     if resolved_title:
         html_body = f"<!-- elecciones-wiki-title: {resolved_title} -->\n{html_body}"
-    target.write_text(html_body, encoding="utf-8")
+    atomic_write_text(target, html_body)
     return target
 
 
@@ -327,8 +365,13 @@ _POLLSTER_CANONICAL_RULES: Final[tuple[tuple[str, str], ...]] = (
 
 
 def strip_wiki_footnotes(text: str) -> str:
-    """Remove bracketed footnotes like ``[ 1 ]``, ``[ a ]``, ``[12]`` and squeeze spaces."""
-    cleaned = re.sub(r"\[\s*[a-zA-Z0-9]+\s*\]", "", text)
+    """Remove bracketed footnotes like ``[1]``, ``[note 1]``, ``[nb 1]``, ``[lower-alpha 1]``."""
+    cleaned = re.sub(
+        r"\[\s*(?:(?:note|nb|lower-alpha|upper-alpha|lower-roman|n\.?b\.?)\s+)?[a-zA-Z0-9-]+\s*\]",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -344,12 +387,14 @@ def split_pollster_and_media(raw_cell: str) -> tuple[str, str]:
 def is_cis_third_party_reestimation(raw_firm: str) -> bool:
     """Return True for third-party re-cooked CIS rows like ``CIS (Opina 360)``."""
     stripped = strip_wiki_footnotes(raw_firm).strip()
-    return bool(re.match(r"^CIS\s*\(", stripped, flags=re.I))
+    return bool(re.match(r"^CIS\s*\(", stripped, flags=re.IGNORECASE))
 
 
 def normalize_pollster_key(raw_name: str) -> str:
     """Canonicalize pollster firm names consistently across 2015–2026 & external trackers."""
     firm, _ = split_pollster_and_media(raw_name)
+    if is_cis_third_party_reestimation(raw_name) or is_cis_third_party_reestimation(firm):
+        return firm.strip()
     norm = strip_accents(firm).lower().strip(" .")
     norm = re.sub(r"[^a-z0-9&-]+", " ", norm).strip()
     if norm == "cis" or norm.startswith("cis "):
@@ -358,114 +403,15 @@ def normalize_pollster_key(raw_name: str) -> str:
     for pat, canon in _POLLSTER_CANONICAL_RULES:
         if pat == "cis":
             continue
-        if collapsed == pat or collapsed.startswith(f"{pat} ") or firm.lower().startswith(pat):
+        if (
+            collapsed == pat
+            or collapsed.startswith(f"{pat} ")
+            or bool(re.match(rf"^{re.escape(pat)}(?:\b|$)", firm.lower()))
+        ):
             return canon
     if norm == "jm":
         return "JM&A"
     return firm or raw_name.strip()
-
-
-def _normalize_header_party(raw_header: str, *, context: str = "national") -> str | None:
-    """Map a Wikipedia table column title to canonical party ID (or None if metadata)."""
-    clean = strip_wiki_footnotes(raw_header).strip()
-    low = strip_accents(clean).lower()
-    if not low or low in {
-        "polling firm commissioner",
-        "polling firm/commissioner",
-        "fieldwork date",
-        "sample size",
-        "turnout",
-        "lead",
-        "n",
-        "?",
-        "other none",
-        "other/ none",
-    }:
-        return None
-    if "polling firm" in low or "fieldwork" in low or "sample size" in low:
-        return None
-
-    # Exact & fuzzy party matching aligned with congress_*.csv & parties_2026.json
-    compact = re.sub(r"[^a-z0-9]+", " ", low).strip()
-    if compact in {"pp", "partido popular"}:
-        return "PP"
-    if compact in {"psoe", "psc", "pse ee psoe", "pse ee", "psdeg psoe", "psdeg"}:
-        return "PSOE"
-    if compact == "vox":
-        return "VOX"
-    if compact in {"fa", "frente amplio"}:
-        return "FA"
-    if compact == "cha":
-        return "CHA"
-    if compact in {"fv", "front valencia"}:
-        return "COMPROMIS_FV"
-    if compact == "salf":
-        return "SALF"
-    if compact in {"sumar", "sumem per guanyar"}:
-        return "SUMAR"
-    if compact in {"podemos", "podem"}:
-        return "PODEMOS"
-    if compact in {"unidos podemos", "unidas podemos"}:
-        return "UP"
-    if compact in {"iu lv", "iu upec", "iu"}:
-        return "IU"
-    if compact in {"c s", "cs"}:
-        return "CS"
-    if compact == "upyd":
-        return "UPYD"
-    if compact in {"mas pais", "errejon s party"}:
-        return "MP"
-    if compact == "compromis":
-        return "COMPROMIS"
-    if compact in {"erc", "erc catsi", "erc sobiranistes"}:
-        return "ERC"
-    if compact in {"junts", "jxcat", "ciu", "dil", "cdc", "pdecat"}:
-        return "JUNTS"
-    if compact in {"eh bildu", "amaiur", "bildu"}:
-        return "EH_BILDU"
-    if compact in {"pnv", "eaj pnv"}:
-        return "PNV"
-    if compact == "bng":
-        return "BNG"
-    if compact in {"cc", "cca", "cc nca"}:
-        return "CCA"
-    if compact == "nca":
-        return "NC"
-    if compact == "upn":
-        return "UPN"
-    if compact == "upn pp":
-        return "UPN_PP"
-    if compact == "na":
-        return "NA_SUMA"
-    if compact == "cup":
-        return "CUP"
-    if compact == "prc":
-        return "PRC"
-    if compact == "pacma":
-        return "PACMA"
-    if compact in {"gbai", "geroa bai"}:
-        return "GEROA_BAI"
-    if "adelante andalucia" in compact:
-        return "ADELANTE"
-    if compact == "ara mes":
-        return "ARA_MES"
-    if compact in {"teruel existe", "existe", "ev"}:
-        return "TERUEL_EXISTE"
-    if compact == "sy":
-        return "SORIA_YA"
-    if compact == "upc":
-        return "UPC"
-    if compact == "upl":
-        return "UPL"
-    if compact in {"alianca cat", "alianca catalana"}:
-        return "AC"
-    if compact == "cpm":
-        return "CPM"
-    if compact == "ie":
-        return "IE"
-    if context == "subnational" and clean.upper() == "FA":
-        return "FA"
-    return re.sub(r"[^A-Z0-9_]", "_", clean.upper()).strip("_") or None
 
 
 # ---------------------------------------------------------------------------
@@ -487,10 +433,24 @@ def _extract_header_text(cell: Tag) -> str:
     return txt
 
 
+def _parse_span_attr(raw_val: Any, *, max_span: int) -> int:
+    s = str(raw_val or "1").strip()
+    m = re.match(r"^(\d+)", s)
+    if m is None:
+        return 1
+    return min(max_span, max(1, int(m.group(1))))
+
+
+def _clean_cell_text(cell: Tag) -> str:
+    for sup in cell.select("sup.reference"):
+        sup.decompose()
+    return re.sub(r"\s+", " ", cell.get_text(" ", strip=True))
+
+
 def _expand_wikitable_grid(
     table: Tag,
 ) -> tuple[list[dict[int, str]], list[list[tuple[int, int, int, str, bool]]]]:
-    """Expand a wikitable into exact header column names and 2D body rows.
+    """Expand a wikitable into exact header column names and bounded 2D body rows.
 
     Returns ``(header_cols_by_col, rows)``, where each row cell entry is
     ``(start_col, span_cols, rowspan, text, owns_cell)``.
@@ -501,18 +461,18 @@ def _expand_wikitable_grid(
     if not trs:
         return [], []
 
-    # First pass: locate all HTML cells on an infinite (r, c) grid
+    # First pass: locate all HTML cells on a bounded (r, c) grid
     occupied: dict[tuple[int, int], tuple[str, int, int, Tag, bool]] = {}
     max_col = 0
+    n_rows = len(trs)
     for r_idx, tr in enumerate(trs):
         col = 0
         for cell in tr.find_all(["th", "td"], recursive=False):
-            while (r_idx, col) in occupied:
+            while (r_idx, col) in occupied and col < 120:
                 col += 1
-            rs = max(1, int(cell.get("rowspan", "1") or 1))
-            cs = max(1, int(cell.get("colspan", "1") or 1))
-            raw_txt = re.sub(r"\s+", " ", cell.get_text(" ", strip=True))
-            hdr_txt = _extract_header_text(cell) if cell.name == "th" else raw_txt
+            rs = min(n_rows - r_idx, _parse_span_attr(cell.get("rowspan"), max_span=64))
+            cs = _parse_span_attr(cell.get("colspan"), max_span=40)
+            hdr_txt = _extract_header_text(cell) if cell.name == "th" else _clean_cell_text(cell)
             for dr in range(rs):
                 for dc in range(cs):
                     occupied[(r_idx + dr, col + dc)] = (
@@ -523,8 +483,7 @@ def _expand_wikitable_grid(
                         dr == 0 and dc == 0,
                     )
             col += cs
-            if col > max_col:
-                max_col = col
+            max_col = max(max_col, col)
 
     # Identify header row depth (rows before first data row containing Pollster/date td)
     header_rows_end = 1
@@ -540,7 +499,6 @@ def _expand_wikitable_grid(
 
     col_headers: list[dict[int, str]] = [{}]
     for c in range(max_col):
-        # Prefer last non-empty header label across top header rows
         chosen = ""
         for hr in range(header_rows_end - 1, -1, -1):
             entry = occupied.get((hr, c))
@@ -562,11 +520,6 @@ def _expand_wikitable_grid(
             if not txt and cell_tag.name == "th":
                 txt = _extract_header_text(cell_tag)
             raw_text = re.sub(r"\s+", " ", cell_tag.get_text(" ", strip=True))
-            owns_row = (occupied.get((r_idx, c), ("", 1, 1, cell_tag, False))[4]) or (
-                # Keep rowspan origin flag for column 0 to detect scenario groups
-                False
-            )
-            _ = owns_row
             row_cells.append((c, cs, rs, raw_text, owns_origin))
             c += cs
         if row_cells:
@@ -575,40 +528,51 @@ def _expand_wikitable_grid(
     return col_headers, body_rows
 
 
+_MONTH_TOKEN_PATTERN: Final[str] = "|".join(sorted(_MONTHS.keys(), key=len, reverse=True))
+
+
 def _parse_fieldwork_dates(
     raw_date: str,
     default_year: int,
     prev_end_month: int | None,
 ) -> tuple[date, date, int] | None:
-    """Parse Wikipedia fieldwork date strings into ``(start, end, new_year)``."""
-    txt = strip_wiki_footnotes(raw_date).replace("\u2014", "\u2013").replace("-", "\u2013")
-    txt = txt.replace("–", "\u2013").strip()
-    if not txt or txt in {"?", "N/a", "n/a"}:
+    """Parse Wikipedia/ISO fieldwork date strings into ``(start, end, new_year)``."""
+    cleaned = strip_wiki_footnotes(raw_date).strip()
+    if not cleaned or cleaned in {"?", "N/a", "n/a"}:
         return None
-    if re.search(r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b", txt, re.I) is None:
+    m_iso = re.match(r"^(\d{4}-\d{2}-\d{2})(?:\s*(?:to|\u2013|-)\s*(\d{4}-\d{2}-\d{2}))?$", cleaned)
+    if m_iso:
+        try:
+            d_s = date.fromisoformat(m_iso.group(1))
+            d_e = date.fromisoformat(m_iso.group(2) or m_iso.group(1))
+            return (d_s, d_e, d_e.year) if d_e >= d_s else None
+        except ValueError:
+            return None
+
+    txt = cleaned.replace("\u2014", "\u2013").replace("-", "\u2013").replace("–", "\u2013").strip()
+    if re.search(rf"\b(?:{_MONTH_TOKEN_PATTERN})\b", strip_accents(txt), re.IGNORECASE) is None:
         return None
 
-    # Split range on en-dash or " to "
     parts = [p.strip() for p in re.split(r"\u2013|\s+to\s+", txt) if p.strip()]
     if len(parts) == 1:
-        end_str = parts[0]
-        start_str = parts[0]
+        start_str = end_str = parts[0]
     elif len(parts) == 2:
         start_str, end_str = parts
     else:
         return None
 
     def _parse_half(s: str) -> tuple[int, int | None, int | None] | None:
-        m_full = re.match(r"^(\d{1,2})\s+([A-Za-z]{3,9})(?:\s+(\d{4}))?$", s)
+        s_fold = strip_accents(s).strip()
+        m_full = re.match(r"^(\d{1,2})\s+([A-Za-z]{3,12})(?:\s+(\d{4}))?$", s_fold)
         if m_full:
             d_val = int(m_full.group(1))
             m_val = _MONTHS.get(m_full.group(2).lower())
             y_val = int(m_full.group(3)) if m_full.group(3) else None
             return (d_val, m_val, y_val) if m_val is not None else None
-        m_day = re.match(r"^(\d{1,2})$", s)
+        m_day = re.match(r"^(\d{1,2})$", s_fold)
         if m_day:
             return (int(m_day.group(1)), None, None)
-        m_my = re.match(r"^([A-Za-z]{3,9})(?:\s+(\d{4}))?$", s)
+        m_my = re.match(r"^([A-Za-z]{3,12})(?:\s+(\d{4}))?$", s_fold)
         if m_my:
             m_val = _MONTHS.get(m_my.group(1).lower())
             y_val = int(m_my.group(2)) if m_my.group(2) else None
@@ -620,14 +584,15 @@ def _parse_fieldwork_dates(
     if parsed_end is None or parsed_start is None or parsed_end[1] is None:
         return None
 
-    ed, em, ey = parsed_end
-    sd, sm, sy = parsed_start
-    if sm is None:
-        sm = em
+    ed, end_month_opt, ey = parsed_end
+    if end_month_opt is None:
+        return None
+    em: int = end_month_opt
+    sd, start_month_opt, sy = parsed_start
+    sm: int = start_month_opt if start_month_opt is not None else em
 
     cur_year = ey if ey is not None else default_year
-    if ey is None and prev_end_month is not None and em > prev_end_month + 5:
-        # Table scrolled backwards across a Dec -> Jan boundary without explicit year
+    if ey is None and prev_end_month is not None and prev_end_month <= 2 and em >= 11:
         cur_year -= 1
 
     end_year = ey if ey is not None else cur_year
@@ -649,9 +614,11 @@ def _parse_fieldwork_dates(
 
 
 def _parse_sample_size(raw: str) -> int | None:
-    cleaned = strip_wiki_footnotes(raw).replace(",", "").replace(".", "").replace(" ", "")
-    if not cleaned or cleaned in {"?", "-", "–", "—", "Na", "N/a"}:
+    stripped = strip_wiki_footnotes(raw).strip()
+    if not stripped or stripped in {"?", "-", "–", "—", "Na", "N/a"}:
         return None
+    stripped = re.sub(r"\.0+$", "", stripped)
+    cleaned = stripped.replace(",", "").replace(".", "").replace(" ", "")
     m = re.match(r"^(\d+)$", cleaned)
     if not m:
         return None
@@ -753,7 +720,37 @@ def _select_scenario_rows(
 # ---------------------------------------------------------------------------
 
 
-def parse_national_wiki_html(
+_MINOR_NATIONAL_UNOBSERVED: Final[frozenset[str]] = frozenset(
+    {
+        "ERC",
+        "JUNTS",
+        "EH_BILDU",
+        "PNV",
+        "BNG",
+        "CCA",
+        "UPN",
+        "UPN_PP",
+        "NA_SUMA",
+        "CUP",
+        "PRC",
+        "GEROA_BAI",
+        "ADELANTE",
+        "ARA_MES",
+        "TERUEL_EXISTE",
+        "SORIA_YA",
+        "UPC",
+        "UPL",
+        "AC",
+        "CPM",
+        "IE",
+        "COMPROMIS",
+        "COMPROMIS_FV",
+        "PACMA",
+    }
+)
+
+
+def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table parser
     html_path: Path,
     *,
     page_key: str,
@@ -808,18 +805,26 @@ def parse_national_wiki_html(
         for row_cells in body_rows:
             row_order += 1
             by_col = {c: (cs, rs, txt, owns) for c, cs, rs, txt, owns in row_cells}
-            if 0 not in by_col or 1 not in by_col:
+            if 0 not in by_col:
                 continue
 
             cs0, rs0, raw_pollster, owns0 = by_col[0]
             _ = cs0
+            clean_p0 = strip_wiki_footnotes(raw_pollster)
+            if not clean_p0:
+                continue
+            m_year_banner = re.match(r"^(20[12]\d)$", clean_p0)
+            if m_year_banner and (1 not in by_col or clean_p0 == by_col[1][2].strip()):
+                cur_year = int(m_year_banner.group(1))
+                prev_end_month = None
+                continue
+            if 1 not in by_col:
+                continue
+
             _, _, raw_date, _ = by_col[1]
             _, _, raw_n, _ = by_col.get(2, (1, 1, "", False))
             _, _, raw_turnout, _ = by_col.get(3, (1, 1, "", False))
 
-            clean_p0 = strip_wiki_footnotes(raw_pollster)
-            if not clean_p0:
-                continue
             low_p0 = clean_p0.lower()
             if (
                 "general election" in low_p0
@@ -907,6 +912,9 @@ def parse_national_wiki_html(
                     continue
                 pct, has_dec = _parse_party_pct(txt, require_decimal=False)
                 if pct is not None:
+                    if pct == 0.0 and party_id in _MINOR_NATIONAL_UNOBSERVED:
+                        has_decimal_in_row = has_decimal_in_row or has_dec
+                        continue
                     shares[party_id] = shares.get(party_id, 0.0) + (pct / 100.0)
                     has_decimal_in_row = has_decimal_in_row or has_dec
 
@@ -933,11 +941,11 @@ def parse_national_wiki_html(
 
     collapsed = _select_scenario_rows(raw_rows_collected, target_election_id)
 
-    # Deduplicate exact poll signatures (pollster, fieldwork_start, fieldwork_end, shares)
     deduped: list[PollRecord] = []
-    seen_keys: set[tuple[str, date, date, str]] = set()
+    seen_keys: set[tuple[str, str, date, date, str]] = set()
     for item in collapsed:
         sig = (
+            item["election_id"],
             item["pollster"],
             item["fieldwork_start"],
             item["fieldwork_end"],
@@ -981,7 +989,7 @@ def _resolve_subnational_scope(heading: str) -> tuple[str, str] | None:
         return None
 
 
-def parse_regional_wiki_html(
+def parse_regional_wiki_html(  # noqa: C901 — subnational Wikipedia poll table parser
     html_path: Path,
     *,
     min_date: date = date(2023, 7, 24),
@@ -991,7 +999,7 @@ def parse_regional_wiki_html(
     soup = BeautifulSoup(html_path.read_text(encoding="utf-8"), "lxml")
     tables = soup.find_all("table", class_="wikitable")
     records: list[RegionalPollRecord] = []
-    seen: set[tuple[str, str, str, date, date]] = set()
+    seen: set[tuple[str, str, str, date, date, str]] = set()
 
     for tbl in tables:
         prev_h = tbl.find_previous(["h2", "h3", "h4"])
@@ -1019,16 +1027,24 @@ def parse_regional_wiki_html(
 
         for row_cells in body_rows:
             by_col = {c: (cs, rs, txt, owns) for c, cs, rs, txt, owns in row_cells}
-            if 0 not in by_col or 1 not in by_col:
+            if 0 not in by_col:
                 continue
             _, _, raw_p0, _ = by_col[0]
+            clean_p0 = strip_wiki_footnotes(raw_p0)
+            if not clean_p0:
+                continue
+            m_yr = re.match(r"^(20[12]\d)$", clean_p0)
+            if m_yr and (1 not in by_col or clean_p0 == by_col[1][2].strip()):
+                cur_year = int(m_yr.group(1))
+                prev_end_month = None
+                continue
+            if 1 not in by_col:
+                continue
             _, _, raw_date, _ = by_col[1]
             _, _, raw_n, _ = by_col.get(2, (1, 1, "", False))
-            clean_p0 = strip_wiki_footnotes(raw_p0)
             low_p0 = clean_p0.lower()
             if (
-                not clean_p0
-                or "polling firm" in low_p0
+                "polling firm" in low_p0
                 or bool(re.search(r"\b(?:elections?|referendum|exit poll)\b", low_p0))
                 or is_cis_third_party_reestimation(clean_p0)
             ):
@@ -1085,7 +1101,7 @@ def parse_regional_wiki_html(
             pollster = normalize_pollster_key(clean_p0)
             _, media = split_pollster_and_media(clean_p0)
             sample_n = _parse_sample_size(raw_n)
-            sig = (scope_type, scope_code, pollster, d_start, d_end)
+            sig = (scope_type, scope_code, pollster, d_start, d_end, media)
             if sig in seen:
                 continue
             seen.add(sig)
@@ -1197,6 +1213,7 @@ def _write_regional_polls_csv(records: list[RegionalPollRecord], out_path: Path)
         "PNV",
         "BNG",
         "CCA",
+        "UPN_PP",
         "UPN",
         "ADELANTE",
         "COMPROMIS",
@@ -1239,6 +1256,23 @@ def _write_regional_polls_csv(records: list[RegionalPollRecord], out_path: Path)
             w.writerow(row)
 
 
+def _dedupe_polls(records: list[PollRecord]) -> list[PollRecord]:
+    by_key: dict[tuple[str, str, date, date, str], PollRecord] = {}
+    for rec in records:
+        key = (
+            rec.election_id,
+            rec.pollster,
+            rec.fieldwork_start,
+            rec.fieldwork_end,
+            rec.media,
+        )
+        by_key[key] = rec
+    return sorted(
+        by_key.values(),
+        key=lambda r: (r.election_id, r.fieldwork_end, r.fieldwork_start, r.pollster),
+    )
+
+
 def build_national_2015_2023_polls(
     *,
     since: int = 2015,
@@ -1249,8 +1283,13 @@ def build_national_2015_2023_polls(
 ) -> list[PollRecord]:
     """Build ``data/polls/national_2015_2023.csv`` across selected general elections."""
     out_path = (polls_dir or get_polls_dir()) / "national_2015_2023.csv"
+    preserved_older: list[PollRecord] = []
+    if since > 2015 and out_path.is_file():
+        preserved_older = [
+            r for r in load_national_polls(out_path) if int(r.election_id[:4]) < since
+        ]
     try:
-        all_records: list[PollRecord] = []
+        all_records: list[PollRecord] = list(preserved_older)
         if since <= 2015:
             p15 = ensure_wiki_html("2015-12", offline=offline, raw_cache_dir=raw_cache_dir)
             all_records.extend(
@@ -1288,10 +1327,10 @@ def build_national_2015_2023_polls(
             return [r for r in load_national_polls(out_path) if int(r.election_id[:4]) >= since]
         raise
 
-    all_records.sort(key=lambda r: (r.election_id, r.fieldwork_end, r.fieldwork_start, r.pollster))
+    deduped = _dedupe_polls(all_records)
     if write_file:
-        _write_national_polls_csv(all_records, out_path)
-    return all_records
+        _write_national_polls_csv(deduped, out_path)
+    return [r for r in deduped if int(r.election_id[:4]) >= since]
 
 
 def build_national_2026_polls(
@@ -1325,13 +1364,7 @@ def build_national_2026_polls(
         p26_early, page_key="2026-11-early", target_election_id="2026-11"
     )
     live_records = parse_national_wiki_html(p26, page_key="2026-11", target_election_id="2026-11")
-    by_key: dict[tuple[str, date, date], PollRecord] = {}
-    for rec in early_records + live_records:
-        by_key[(rec.pollster, rec.fieldwork_start, rec.fieldwork_end)] = rec
-    records = sorted(
-        by_key.values(),
-        key=lambda r: (r.fieldwork_end, r.fieldwork_start, r.pollster),
-    )
+    records = _dedupe_polls(early_records + live_records)
     if write_file:
         _write_national_polls_csv(records, out_path)
     return records

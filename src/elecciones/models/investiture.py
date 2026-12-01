@@ -290,7 +290,7 @@ def _sum_seat_columns(
     cols = [p_idx[p] for p in parties if p in p_idx]
     if not cols:
         return np.zeros(n_sims, dtype=np.int32)
-    return seats_matrix[:, cols].sum(axis=1, dtype=np.int32)
+    return np.asarray(seats_matrix[:, cols].sum(axis=1), dtype=np.int32)
 
 
 def evaluate_first_ballot(
@@ -359,7 +359,70 @@ def _sum_share_columns(
     cols = [p_idx[p] for p in parties if p in p_idx]
     if not cols:
         return np.zeros(n_sims, dtype=np.float64)
-    return shares_matrix[:, cols].sum(axis=1, dtype=np.float64)
+    return np.asarray(shares_matrix[:, cols].sum(axis=1), dtype=np.float64)
+
+
+def _validate_seats_and_shares(
+    national_seats: np.ndarray,
+    national_shares: np.ndarray,
+    party_ids: Sequence[str],
+) -> tuple[np.ndarray, np.ndarray, int]:
+    seats_mat = np.asarray(national_seats, dtype=np.int32)
+    shares_mat = np.asarray(national_shares, dtype=np.float64)
+    if seats_mat.ndim != 2 or seats_mat.shape[1] != len(party_ids):
+        raise ValueError(
+            f"national_seats shape {seats_mat.shape} incompatible with {len(party_ids)} parties"
+        )
+    if shares_mat.shape != seats_mat.shape:
+        raise ValueError(
+            f"national_shares shape {shares_mat.shape} must match national_seats {seats_mat.shape}"
+        )
+    n_sims = int(seats_mat.shape[0])
+    if n_sims < 1:
+        raise ValueError("national_seats must contain at least 1 simulation")
+    return seats_mat, shares_mat, n_sims
+
+
+def _bin_stacked_histogram(
+    values: np.ndarray,
+    cat_masks: Mapping[str, np.ndarray],
+    stack_order: Sequence[str],
+    *,
+    x_min: float,
+    x_max: float,
+    bw: float,
+    round_edges: int | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Bin 1D simulation values into uniformly spaced stacked category bins."""
+    n_bins = max(1, round((x_max - x_min) / bw))
+    raw_idx = np.floor((values - x_min) / bw).astype(np.int64)
+    at_top = np.isclose(values, x_max, atol=1e-9)
+    raw_idx = np.where(at_top, n_bins - 1, raw_idx)
+    in_range = (raw_idx >= 0) & (raw_idx < n_bins)
+    clipped_low = int(np.sum(raw_idx < 0))
+    clipped_high = int(np.sum(raw_idx >= n_bins))
+    valid_idx = raw_idx[in_range]
+
+    counts_by_cat = {
+        key: np.bincount(valid_idx[cat_masks[key][in_range]], minlength=n_bins)
+        for key in stack_order
+    }
+    bins_out: list[dict[str, Any]] = []
+    for b in range(n_bins):
+        e0 = x_min + b * bw
+        e1 = x_min + (b + 1) * bw
+        x0 = round(e0) if round_edges is None else round(e0, round_edges)
+        x1 = round(e1) if round_edges is None else round(e1, round_edges)
+        b_counts = {key: int(counts_by_cat[key][b]) for key in stack_order}
+        bins_out.append(
+            {
+                "x0": x0,
+                "x1": x1,
+                "total": sum(b_counts.values()),
+                "counts": b_counts,
+            }
+        )
+    return bins_out, clipped_low, clipped_high
 
 
 def compute_majority_histogram(
@@ -380,19 +443,9 @@ def compute_majority_histogram(
       4. ``psoe_socios``: not above and ``PSOE + allies (no Junts) >= 176``
       5. ``en_el_aire``: remainder (hung / depends on Junts or cross-bloc abstentions)
     """
-    seats_mat = np.asarray(national_seats, dtype=np.int32)
-    shares_mat = np.asarray(national_shares, dtype=np.float64)
-    if seats_mat.ndim != 2 or seats_mat.shape[1] != len(party_ids):
-        raise ValueError(
-            f"national_seats shape {seats_mat.shape} incompatible with {len(party_ids)} parties"
-        )
-    if shares_mat.shape != seats_mat.shape:
-        raise ValueError(
-            f"national_shares shape {shares_mat.shape} must match national_seats {seats_mat.shape}"
-        )
-    n_sims = int(seats_mat.shape[0])
-    if n_sims < 1:
-        raise ValueError("national_seats must contain at least 1 simulation")
+    seats_mat, shares_mat, n_sims = _validate_seats_and_shares(
+        national_seats, national_shares, party_ids
+    )
     if bin_width <= 0.0:
         raise ValueError(f"bin_width must be > 0, got {bin_width}")
 
@@ -424,36 +477,35 @@ def compute_majority_histogram(
         "psoe_socios": psoe_socios,
     }
 
-    # Dynamic x-axis window spanning [P0.3, P99.7] snapped to clean bin_width steps
+    # Dynamic x-axis window spanning [P0.3, P99.7] snapped to clean bin_width steps (+bw headroom)
     q_low, q_high = (float(v) for v in np.percentile(x_pct, [0.3, 99.7]))
     eff_bw = float(bin_width)
     x_min = max(0.0, math.floor(q_low / eff_bw) * eff_bw)
     x_max = min(100.0, math.ceil(q_high / eff_bw) * eff_bw)
+    if x_max <= q_high + 1e-9:
+        x_max = min(100.0, x_max + eff_bw)
     if x_max - x_min < eff_bw * 4.0:
         center = 0.5 * (x_min + x_max)
         x_min = max(0.0, math.floor((center - eff_bw * 2.0) / eff_bw) * eff_bw)
         x_max = min(100.0, x_min + eff_bw * 4.0)
-    n_bins = max(1, int(round((x_max - x_min) / eff_bw)))
+    n_bins = max(1, round((x_max - x_min) / eff_bw))
     if n_bins > 80:
         eff_bw = 1.0
         x_min = max(0.0, math.floor(q_low / eff_bw) * eff_bw)
         x_max = min(100.0, math.ceil(q_high / eff_bw) * eff_bw)
-        n_bins = max(1, int(round((x_max - x_min) / eff_bw)))
+        if x_max <= q_high + 1e-9:
+            x_max = min(100.0, x_max + eff_bw)
 
-    # Vectorized bin indexing (include right edge x == x_max in final bin)
-    raw_idx = np.floor((x_pct - x_min) / eff_bw).astype(np.int64)
-    at_top = np.isclose(x_pct, x_max, atol=1e-9)
-    raw_idx = np.where(at_top, n_bins - 1, raw_idx)
-    in_range = (raw_idx >= 0) & (raw_idx < n_bins)
-    clipped_low = int(np.sum(raw_idx < 0))
-    clipped_high = int(np.sum(raw_idx >= n_bins))
-    valid_idx = raw_idx[in_range]
-
-    counts_by_cat: dict[str, np.ndarray] = {}
-    for spec in MAJORITY_HISTOGRAM_CATEGORIES:
-        k = spec["key"]
-        mask_in = cat_masks[k][in_range]
-        counts_by_cat[k] = np.bincount(valid_idx[mask_in], minlength=n_bins)
+    stack_keys = [spec["key"] for spec in MAJORITY_HISTOGRAM_CATEGORIES]
+    bins_out, clipped_low, clipped_high = _bin_stacked_histogram(
+        x_pct,
+        cat_masks,
+        stack_keys,
+        x_min=x_min,
+        x_max=x_max,
+        bw=eff_bw,
+        round_edges=4,
+    )
 
     categories_out: list[dict[str, Any]] = []
     for spec in MAJORITY_HISTOGRAM_CATEGORIES:
@@ -461,6 +513,9 @@ def compute_majority_histogram(
         mask = cat_masks[k]
         cnt = int(np.sum(mask))
         prob = round(cnt / n_sims, 6)
+        c_p10: float | None
+        c_med: float | None
+        c_p90: float | None
         if cnt > 0:
             x_sub = x_pct[mask]
             c_p10, c_med, c_p90 = (
@@ -482,30 +537,16 @@ def compute_majority_histogram(
             }
         )
 
-    bins_out: list[dict[str, Any]] = []
     min_bin_for_thresh = max(15, int(n_sims * 0.0005))
     thresh_pts: list[tuple[float, float]] = []
-    for b in range(n_bins):
-        x0 = round(x_min + b * eff_bw, 4)
-        x1 = round(x_min + (b + 1) * eff_bw, 4)
-        b_counts = {
-            spec["key"]: int(counts_by_cat[spec["key"]][b])
-            for spec in MAJORITY_HISTOGRAM_CATEGORIES
-        }
-        b_total = sum(b_counts.values())
-        bins_out.append(
-            {
-                "x0": x0,
-                "x1": x1,
-                "total": b_total,
-                "counts": b_counts,
-            }
-        )
+    for b_obj in bins_out:
+        b_total = int(b_obj["total"])
         if b_total >= min_bin_for_thresh:
+            b_counts = b_obj["counts"]
             r_share = (
                 b_counts["pp_solo"] + b_counts["pp_sin_vox"] + b_counts["pp_vox"]
             ) / b_total
-            thresh_pts.append((0.5 * (x0 + x1), r_share))
+            thresh_pts.append((0.5 * (float(b_obj["x0"]) + float(b_obj["x1"])), r_share))
 
     threshold_50_x: float | None = None
     for idx_pt in range(1, len(thresh_pts)):
@@ -531,7 +572,7 @@ def compute_majority_histogram(
         "threshold_50_x": threshold_50_x,
         "clipped_low": clipped_low,
         "clipped_high": clipped_high,
-        "stack_order": [spec["key"] for spec in MAJORITY_HISTOGRAM_CATEGORIES],
+        "stack_order": stack_keys,
         "categories": categories_out,
         "bins": bins_out,
     }
@@ -579,7 +620,7 @@ def _select_representative_draws(
     n_extra = max_draws - 1
     quantiles = np.linspace(0.15, 0.85, n_extra)
     for q in quantiles:
-        target_pos = int(round(float(q) * (sorted_core.size - 1)))
+        target_pos = round(float(q) * (sorted_core.size - 1))
         # Search nearest unused index around target_pos
         picked: int | None = None
         for offset in range(sorted_core.size):
@@ -618,19 +659,9 @@ def compute_scenario_simulations(
       4. ``no_hay_sorpresas``: ``176 <= PP+Vox < 200`` and ``PP (+UPN_PP) >= PSOE`` (seats)
       5. ``ola_derecha``: ``PP+Vox >= 200``
     """
-    seats_mat = np.asarray(national_seats, dtype=np.int32)
-    shares_mat = np.asarray(national_shares, dtype=np.float64)
-    if seats_mat.ndim != 2 or seats_mat.shape[1] != len(party_ids):
-        raise ValueError(
-            f"national_seats shape {seats_mat.shape} incompatible with {len(party_ids)} parties"
-        )
-    if shares_mat.shape != seats_mat.shape:
-        raise ValueError(
-            f"national_shares shape {shares_mat.shape} must match national_seats {seats_mat.shape}"
-        )
-    n_sims = int(seats_mat.shape[0])
-    if n_sims < 1:
-        raise ValueError("national_seats must contain at least 1 simulation")
+    seats_mat, shares_mat, n_sims = _validate_seats_and_shares(
+        national_seats, national_shares, party_ids
+    )
     if bin_width < 1:
         raise ValueError(f"bin_width must be >= 1, got {bin_width}")
     if max_draws_per_scenario < 1:
@@ -664,42 +695,27 @@ def compute_scenario_simulations(
         "ola_derecha": s_right >= wave_threshold,
     }
 
-    # Seat axis bounds aligned to bin_width multiples so 176 and 200 sit cleanly on bin edges
+    # Seat axis bounds aligned to bin_width multiples (+bw right headroom so top bin fits)
     bw = int(bin_width)
     q_low, q_high = (float(v) for v in np.percentile(s_right, [0.8, 99.2]))
     x_min = max(0, (math.floor(q_low) // bw) * bw)
     x_max = min(CONGRESS_TOTAL_SEATS, ((math.floor(q_high) // bw) + 1) * bw)
+    if x_max <= q_high:
+        x_max = min(CONGRESS_TOTAL_SEATS, x_max + bw)
     if x_max - x_min < bw * 4:
-        center = int(round(0.5 * (x_min + x_max)))
+        center = round(0.5 * (x_min + x_max))
         x_min = max(0, ((center - bw * 2) // bw) * bw)
         x_max = min(CONGRESS_TOTAL_SEATS, x_min + bw * 4)
-    n_bins = max(1, (x_max - x_min) // bw)
 
-    raw_idx = (s_right - x_min) // bw
-    raw_idx = np.where(s_right == x_max, n_bins - 1, raw_idx)
-    in_range = (raw_idx >= 0) & (raw_idx < n_bins)
-    clipped_low = int(np.sum(raw_idx < 0))
-    clipped_high = int(np.sum(raw_idx >= n_bins))
-    valid_idx = raw_idx[in_range]
-
-    counts_by_scen: dict[str, np.ndarray] = {}
-    for key in SCENARIO_STACK_ORDER:
-        mask_in = scen_masks[key][in_range]
-        counts_by_scen[key] = np.bincount(valid_idx[mask_in], minlength=n_bins)
-
-    bins_out: list[dict[str, Any]] = []
-    for b in range(n_bins):
-        x0 = int(x_min + b * bw)
-        x1 = int(x_min + (b + 1) * bw)
-        b_counts = {key: int(counts_by_scen[key][b]) for key in SCENARIO_STACK_ORDER}
-        bins_out.append(
-            {
-                "x0": x0,
-                "x1": x1,
-                "total": sum(b_counts.values()),
-                "counts": b_counts,
-            }
-        )
+    bins_out, clipped_low, clipped_high = _bin_stacked_histogram(
+        s_right.astype(np.float64),
+        scen_masks,
+        SCENARIO_STACK_ORDER,
+        x_min=float(x_min),
+        x_max=float(x_max),
+        bw=float(bw),
+        round_edges=None,
+    )
 
     # Features for medoid and stratified draw selection
     features = np.column_stack(
@@ -748,6 +764,13 @@ def compute_scenario_simulations(
         sub_indices = np.flatnonzero(mask)
         cnt = int(sub_indices.size)
         prob = round(cnt / n_sims, 6)
+        s_p10: int | None
+        s_med: int | None
+        s_p90: int | None
+        v_p10: float | None
+        v_med: float | None
+        v_p90: float | None
+        med_delta: float | None
         if cnt > 0:
             r_sub = s_right[sub_indices]
             v_sub = right_vote_pct[sub_indices]
@@ -813,6 +836,22 @@ def compute_scenario_simulations(
     }
 
 
+def build_canonical_pact_presets() -> dict[str, Any]:
+    """Return single-source-of-truth Art. 99 coalition presets for UI & investiture engine."""
+    presets: dict[str, Any] = {
+        key: list(members) for key, _, members in DEFAULT_FIRST_BALLOT_SCENARIOS
+    }
+    presets["majority_psoe_allies"] = list(MAJORITY_HISTOGRAM_PSOE_ALLIES)
+    presets["second_ballot"] = {
+        str(spec["key"]): {
+            "yes": list(spec["yes"]),
+            "abstain": list(spec["abstain"]),
+        }
+        for spec in _DEFAULT_SECOND_BALLOT_SPECS
+    }
+    return presets
+
+
 def compute_investiture_summary(
     national_seats: np.ndarray,
     party_ids: Sequence[str],
@@ -857,32 +896,16 @@ def compute_investiture_summary(
             abstain=abs_p,
         )
 
-    # Deadlock (Art. 99.5 CE): neither plausible Right coalition (PP+Vox[+CCa] beating Left+Periph)
-    # nor plausible Progressive/Plurinational coalition (PSOE+Left+partners beating Right even with
-    # Junts abstaining) clears Congress.
-    right_1 = _sum_seat_columns(seats_mat, p_idx, ("PP", "UPN_PP", "VOX")) >= 176
+    # Boolean union across plausible 1st-ballot (>=176) and 2nd-ballot (Sí > No) winning paths
+    right_1 = (
+        _sum_seat_columns(seats_mat, p_idx, ("PP", "UPN_PP", "VOX")) >= CONGRESS_MAJORITY_SEATS
+    )
     right_yes_2 = _sum_seat_columns(seats_mat, p_idx, ("PP", "UPN_PP", "VOX", "CCA"))
-    left_oppos = _sum_seat_columns(
+    right_2 = right_yes_2 > _sum_seat_columns(
         seats_mat,
         p_idx,
-        (
-            "PSOE",
-            "FA",
-            "PODEMOS",
-            "COMPROMIS_FV",
-            "UPC",
-            "ARA_MES",
-            "ADELANTE",
-            "ERC",
-            "EH_BILDU",
-            "PNV",
-            "GEROA_BAI",
-            "BNG",
-            "JUNTS",
-        ),
+        (*MAJORITY_HISTOGRAM_PSOE_ALLIES[:-3], "BNG", "JUNTS"),
     )
-    right_2 = right_yes_2 > left_oppos
-
     left_yes_parties = (
         "PSOE",
         "FA",
@@ -899,13 +922,17 @@ def compute_investiture_summary(
         "TERUEL_EXISTE",
         "SORIA_YA",
     )
-    left_1 = _sum_seat_columns(seats_mat, p_idx, (*left_yes_parties, "JUNTS", "CCA")) >= 176
-    left_yes_2 = _sum_seat_columns(seats_mat, p_idx, left_yes_parties)
-    right_oppos = _sum_seat_columns(seats_mat, p_idx, ("PP", "UPN_PP", "VOX", "SALF"))
-    left_2 = left_yes_2 > right_oppos
+    left_1 = (
+        _sum_seat_columns(seats_mat, p_idx, (*left_yes_parties, "JUNTS", "CCA"))
+        >= CONGRESS_MAJORITY_SEATS
+    )
+    left_2 = _sum_seat_columns(seats_mat, p_idx, left_yes_parties) > _sum_seat_columns(
+        seats_mat, p_idx, ("PP", "UPN_PP", "VOX", "SALF")
+    )
 
     governable = right_1 | right_2 | left_1 | left_2
-    deadlock_prob = float(np.mean(~governable))
+    any_majority_prob = round(float(np.mean(governable)), 6)
+    deadlock_prob = round(max(0.0, min(1.0, 1.0 - any_majority_prob)), 6)
 
     majority_histogram = (
         compute_majority_histogram(seats_mat, national_shares, party_ids)
@@ -917,11 +944,14 @@ def compute_investiture_summary(
         if national_shares is not None
         else None
     )
+    pact_presets = build_canonical_pact_presets()
+    pact_presets["any_majority_prob"] = any_majority_prob
 
     return InvestitureSummary(
         first_ballot=first_ballot,
         second_ballot=second_ballot,
-        deadlock_prob=round(deadlock_prob, 6),
+        deadlock_prob=deadlock_prob,
         majority_histogram=majority_histogram,
         scenario_simulations=scenario_simulations,
+        pact_presets=pact_presets,
     )

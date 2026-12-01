@@ -1,0 +1,66 @@
+    <!-- TAB 4: SIMULADOR Y PACTOS -->
+    <div class="tab-panel" id="panel-simulador" role="tabpanel" aria-labelledby="tab-simulador" data-tab-panel="simulador">
+      <section id="sec-whatif">
+        <div class="section-head">
+          <h2>Simulador Interactivo "What-If" (52 Provincias LOREG) &amp; Pactómetro Art. 99 CE</h2>
+          <button class="btn-outline" id="btn-reset-sliders" type="button">Restablecer escenario base</button>
+        </div>
+
+        <div class="grid-2-eq">
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+              <h3 class="card-title" style="margin:0;">Desplazamiento nacional de voto (&Delta; pp)</h3>
+              <span class="muted tabular" style="font-size:12px;" id="whatif-summary">Escenario base intacto</span>
+            </div>
+            <div class="slider-grid" id="whatif-sliders"></div>
+            <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
+              <h4 class="card-title" style="font-size:11.5px;">Reparto LOREG Art. 163 en vivo (escenario simulado vs base)</h4>
+              <div class="table-wrap">
+                <table id="whatif-table" class="sticky-col-table">
+                  <thead>
+                    <tr>
+                      <th>Partido</th>
+                      <th class="num">Voto Base</th>
+                      <th class="num">Voto Sim.</th>
+                      <th class="num">Esc. Sim.</th>
+                      <th class="num">Diferencia</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Constructor de Investidura Art. 99 CE (1.ª y 2.ª Vuelta)</h3>
+            <div class="pact-presets" id="pact-presets">
+              <button class="btn-outline" data-preset="pp_vox" type="button">PP + Vox</button>
+              <button class="btn-outline" data-preset="pp_minority" type="button">PP minoría (abst. Vox/PNV)</button>
+              <button class="btn-outline" data-preset="prog_sin_junts" type="button">PSOE + FA + Socios (abst. Junts)</button>
+              <button class="btn-outline" data-preset="plurinacional" type="button">Bloque Plurinacional</button>
+              <button class="btn-outline" data-preset="gran_coalicion" type="button">Gran Coalición</button>
+            </div>
+
+            <div class="pact-result-grid" id="custom-pact-result"></div>
+
+            <div id="pact-builder-rows" class="pact-rows-box"></div>
+
+            <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Escenarios Monte Carlo precalculados (50.000 tiradas)</h4>
+            <div class="table-wrap">
+              <table id="investiture-mc-table">
+                <thead>
+                  <tr>
+                    <th>Votación</th>
+                    <th>Escenario</th>
+                    <th class="num">Prob.</th>
+                    <th class="num">Mediana</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>

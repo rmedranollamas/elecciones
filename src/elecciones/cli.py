@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 import typer.rich_utils as rich_utils
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 from typer.core import TyperCommand, TyperGroup
 
@@ -21,9 +22,11 @@ from elecciones.config import (
     ELECTION_DATE_2026,
     HISTORICAL_ELECTION_DATES,
     SIMULATION_SEED,
+    evaluate_lifecycle,
     get_docs_dir,
     get_elections_dir,
     get_forecast_output_path,
+    get_metadata_dir,
     get_outputs_dir,
     get_polls_dir,
     is_in_blackout_window,
@@ -80,6 +83,39 @@ def _parse_strict_cli_iso_date(raw: str, flag_name: str) -> date:
         ) from exc
 
 
+def _parse_optional_cli_datetime(now: str | None) -> datetime | None:
+    if now is None:
+        return None
+    return evaluate_lifecycle(now).timestamp_cet
+
+
+def _backtest_cache_is_fresh(
+    bt_path: Path,
+    *,
+    elections_dir: Path,
+    polls_dir: Path,
+    metadata_dir: Path,
+) -> bool:
+    """Return True if cached ``backtest_summary.json`` parses and is >= historical inputs."""
+    if not bt_path.is_file():
+        return False
+    try:
+        from elecciones.schemas import BacktestSummary
+
+        BacktestSummary.load_json(bt_path)
+    except (OSError, ValueError, SchemaValidationError):
+        return False
+
+    bt_mtime = bt_path.stat().st_mtime
+    deps: list[Path] = [
+        polls_dir / "national_2015_2023.csv",
+        metadata_dir / "constituencies_2026.json",
+    ]
+    if elections_dir.is_dir():
+        deps.extend(sorted(elections_dir.glob("*.csv")))
+    return all(not (dep.is_file() and dep.stat().st_mtime > bt_mtime + 1e-6) for dep in deps)
+
+
 def _resolve_effective_cycle(cycle: str | None, as_of: date | None) -> str:
     """Resolve CLI cycle option, defaulting to post-29N tracker unless pre-29N date given."""
     if cycle is not None:
@@ -107,7 +143,11 @@ def _read_json_input(input_path: Path | None) -> Any:
 
 
 def _render_single_table(console: Console, res: AllocationResult) -> None:
-    title = f"LOREG Art. 163 Allocation ({res.cpro})" if res.cpro else "LOREG Art. 163 Allocation"
+    title = (
+        f"LOREG Art. 163 Allocation ({rich_escape(str(res.cpro))})"
+        if res.cpro
+        else "LOREG Art. 163 Allocation"
+    )
     table = Table(title=title, show_header=True, header_style="bold cyan")
     table.add_column("Party", style="bold")
     table.add_column("Eligible", justify="center")
@@ -115,7 +155,7 @@ def _render_single_table(console: Console, res: AllocationResult) -> None:
     elig_set = set(res.eligible_parties)
     ordered = sorted(res.seats.items(), key=lambda kv: (-kv[1], kv[0]))
     for party, seats in ordered:
-        table.add_row(party, "yes" if party in elig_set else "no", str(seats))
+        table.add_row(rich_escape(party), "yes" if party in elig_set else "no", str(seats))
     console.print(table)
     console.print(
         f"Valid votes: {res.valid_votes} | Cutoff quotient: {res.cutoff_quotient} | "
@@ -133,7 +173,7 @@ def _render_batch_table(console: Console, batch: BatchAllocationResult) -> None:
     table.add_column("Seats", justify="right")
     for party, seats in sorted(batch.national_seats.items(), key=lambda kv: (-kv[1], kv[0])):
         if seats > 0:
-            table.add_row(party, str(seats))
+            table.add_row(rich_escape(party), str(seats))
     console.print(table)
     console.print(
         f"Total seats allocated: {batch.total_seats} | Ties broken: {batch.total_ties_broken}"
@@ -240,16 +280,18 @@ def fetch_command(
     ] = None,
 ) -> None:
     """Ingest election results, Wikipedia polls, and CIS #3584 into data/ snapshots."""
-    if cycle is not None:
-        try:
-            resolve_cycle_id(cycle)
-        except ValueError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-    if respect_blackout and is_in_blackout_window(now, cycle=cycle):
-        typer.echo(BLACKOUT_BANNER)
-        return
     try:
+        if cycle is not None:
+            resolve_cycle_id(cycle)
+        if respect_blackout and is_in_blackout_window(now, cycle=cycle):
+            typer.echo(BLACKOUT_BANNER)
+            return
+        if now is not None:
+            lifecycle = evaluate_lifecycle(now)
+            if respect_blackout and lifecycle.post_election and not offline:
+                typer.echo("Post-election archival state (29-N complete); skipping live fetch.")
+                return
+
         from elecciones.ingest import fetch_all
 
         summary = fetch_all(since=since, offline=offline)
@@ -338,8 +380,8 @@ def ratings_command(
         table.add_column("dVOX", justify="right")
         for r in ratings[:20]:
             table.add_row(
-                r.pollster,
-                r.grade,
+                rich_escape(r.pollster),
+                rich_escape(r.grade),
                 str(r.n_elections),
                 str(r.n_polls_2026),
                 f"{r.shrunk_mae:.2f}",
@@ -350,7 +392,7 @@ def ratings_command(
                 f"{r.delta_VOX:+.2f}",
             )
         console.print(table)
-        console.print(f"Saved pollster ratings -> {out_path}")
+        console.print(f"Saved pollster ratings -> {rich_escape(str(out_path))}")
     except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -360,11 +402,16 @@ def ratings_command(
 def backtest_command(
     horizons: Annotated[
         str,
-        typer.Option("--horizons", help="Comma-separated pre-election horizons in days."),
+        typer.Option("--horizons", help="Comma-separated pre-election horizons (>= 1 day)."),
     ] = "15,6,1",
     n_sims: Annotated[
         int,
-        typer.Option("--n-sims", help="Monte Carlo draws per race in backtest."),
+        typer.Option(
+            "--n-sims",
+            min=1,
+            max=1_000_000,
+            help="Monte Carlo draws per race in backtest (1..1,000,000).",
+        ),
     ] = 250,
     seed: Annotated[
         int,
@@ -375,12 +422,12 @@ def backtest_command(
         typer.Option("--output", "-o", help="Output JSON path for backtest_summary.json."),
     ] = None,
 ) -> None:
-    """Run leave-one-election-out calibration across 2015-D through 2026-N."""
+    """Run nested leave-one-election-out calibration across 2015-D through 2026-N."""
     resolved_output = output or (get_outputs_dir() / "backtest_summary.json")
     try:
         parsed_horizons = [int(x.strip()) for x in horizons.split(",") if x.strip()]
-        if not parsed_horizons:
-            raise ValueError("Provide at least one integer horizon in --horizons")
+        if not parsed_horizons or any(h < 1 for h in parsed_horizons):
+            raise ValueError("Provide >= 1 integer horizons (each >= 1) in --horizons")
 
         from elecciones.backtest.runner import run_backtest
 
@@ -409,7 +456,7 @@ def backtest_command(
         table.add_column("Seat Cov 80/95 (N)", justify="right")
         for m_name, m in summary.models.items():
             table.add_row(
-                m_name,
+                rich_escape(m_name),
                 f"{m.vote_mae_provincial:.2f}/{m.vote_mae_national:.2f}",
                 f"{m.seat_mae_provincial:.3f}/{m.seat_mae_national:.2f}",
                 f"{m.brier_score:.4f}",
@@ -439,7 +486,7 @@ def backtest_command(
             f"{cp.get('ensemble_weight_state_space')} | df={cov.get('student_t_df')} | "
             f"nat={cov.get('nat_scale')} ccaa={cov.get('ccaa_scale')} prov={cov.get('prov_scale')}"
         )
-        console.print(f"Saved backtest summary -> {resolved_output}")
+        console.print(f"Saved backtest summary -> {rich_escape(str(resolved_output))}")
     except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -466,12 +513,17 @@ def forecast_command(
         bool,
         typer.Option(
             "--exclude-cis-headline/--no-exclude-cis-headline",
-            help="Exclude CIS from Stage 1 national headline aggregation.",
+            help="Exclude CIS from Stage 1 national headline and Stage 2 Step 3A.",
         ),
     ] = False,
     n_sims: Annotated[
         int,
-        typer.Option("--n-sims", help="Number of Monte Carlo election simulations."),
+        typer.Option(
+            "--n-sims",
+            min=1,
+            max=1_000_000,
+            help="Number of Monte Carlo election simulations (1..1,000,000).",
+        ),
     ] = DEFAULT_N_SIMS,
     seed: Annotated[
         int,
@@ -481,36 +533,46 @@ def forecast_command(
         Path | None,
         typer.Option("--manual-polls", help="Optional override path for manual polls CSV."),
     ] = None,
+    backtest_path: Annotated[
+        Path | None,
+        typer.Option("--backtest", help="Path to calibrated backtest_summary.json."),
+    ] = None,
+    respect_blackout: Annotated[
+        bool,
+        typer.Option(
+            "--respect-blackout/--no-respect-blackout",
+            help="Abort forecast generation during LOREG Art. 69.7 blackout window.",
+        ),
+    ] = False,
+    now: Annotated[
+        str | None,
+        typer.Option("--now", help="Override timestamp (ISO-8601) for lifecycle checks."),
+    ] = None,
     output: Annotated[
         Path | None,
         typer.Option("--output", "-o", help="Output JSON path (defaults to cycle forecast file)."),
     ] = None,
 ) -> None:
     """Run Stages 1-4 across all 52 constituencies and save forecast JSON."""
-    parsed_as_of: date | None = None
-    if as_of is not None:
-        try:
+    try:
+        parsed_as_of: date | None = None
+        if as_of is not None:
             parsed_as_of = _parse_strict_cli_iso_date(as_of, "--as-of")
-        except SchemaValidationError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
 
-    try:
         eff_cycle = _resolve_effective_cycle(cycle, parsed_as_of)
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        resolved_output = output or get_forecast_output_path(eff_cycle)
 
-    resolved_output = output or get_forecast_output_path(eff_cycle)
+        if engine not in {"ensemble", "kernel", "state_space"}:
+            raise ValueError(
+                f"Invalid --engine {engine!r}; expected ensemble, kernel, or state_space"
+            )
 
-    if engine not in {"ensemble", "kernel", "state_space"}:
-        typer.echo(
-            f"Error: Invalid --engine {engine!r}; expected ensemble, kernel, or state_space",
-            err=True,
-        )
-        raise typer.Exit(code=1)
+        blackout_cycle = cycle if (cycle is not None or parsed_as_of is None) else eff_cycle
+        if respect_blackout and is_in_blackout_window(now, cycle=blackout_cycle):
+            typer.echo(BLACKOUT_BANNER)
+            return
+        ref_now = _parse_optional_cli_datetime(now)
 
-    try:
         from elecciones.models.simulator import run_forecast_simulation
         from elecciones.schemas import ForecastEngine
 
@@ -527,7 +589,9 @@ def forecast_command(
             n_sims=n_sims,
             seed=seed,
             manual_polls_path=manual_polls,
+            backtest_summary_path=backtest_path,
             output_path=resolved_output,
+            now=ref_now,
         )
         console = Console()
         title_prefix = (
@@ -558,7 +622,7 @@ def forecast_command(
             if s_obj["p95"] == 0 and vs.get("mean", 0.0) < 0.005:
                 continue
             table.add_row(
-                pid,
+                rich_escape(pid),
                 f"{vs['mean'] * 100:.1f}% ({vs['p10'] * 100:.1f}–{vs['p90'] * 100:.1f})",
                 f"{s_obj['mean']:.1f}",
                 f"{s_obj['p10']}–{s_obj['p90']} (med {s_obj['median']})",
@@ -580,14 +644,14 @@ def forecast_command(
         for pact in bundle.investiture.first_ballot.values():
             inv_table.add_row(
                 "1st (>=176)",
-                pact.label,
+                rich_escape(pact.label),
                 f"{pact.prob:.1%}",
                 f"{pact.median_seats} ({pact.p10}–{pact.p90})",
             )
         for scen in bundle.investiture.second_ballot.values():
             inv_table.add_row(
                 "2nd (Sí>No)",
-                scen.label,
+                rich_escape(scen.label),
                 f"{scen.prob:.1%}",
                 f"{scen.median_margin:+d} margin",
             )
@@ -595,7 +659,7 @@ def forecast_command(
         console.print(
             f"Art. 99.5 Deadlock Risk: {bundle.investiture.deadlock_prob:.1%} | "
             f"MC Runtime: {bundle.metadata.simulation_runtime_ms:.1f} ms | "
-            f"Saved -> {resolved_output}"
+            f"Saved -> {rich_escape(str(resolved_output))}"
         )
     except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -623,6 +687,17 @@ def dashboard_command(
         Path | None,
         typer.Option("--ratings", help="Path to pollster_ratings.csv."),
     ] = None,
+    respect_blackout: Annotated[
+        bool,
+        typer.Option(
+            "--respect-blackout/--no-respect-blackout",
+            help="Abort dashboard build during LOREG Art. 69.7 blackout window.",
+        ),
+    ] = False,
+    now: Annotated[
+        str | None,
+        typer.Option("--now", help="Override timestamp (ISO-8601) for lifecycle checks."),
+    ] = None,
     output: Annotated[
         Path | None,
         typer.Option("--output", "-o", help="Output HTML path for standalone dashboard."),
@@ -643,9 +718,13 @@ def dashboard_command(
             tracker_json if tracker_json.is_file() else get_forecast_output_path("2026-11")
         )
     resolved_backtest = backtest_path or (get_outputs_dir() / "backtest_summary.json")
-    resolved_ratings = ratings_path or (get_outputs_dir() / "pollster_ratings.csv")
+    resolved_ratings = ratings_path
     resolved_output = output or (get_docs_dir() / "index.html")
     try:
+        if respect_blackout and is_in_blackout_window(now):
+            typer.echo(BLACKOUT_BANNER)
+            return
+
         from elecciones.viz.dashboard import generate_dashboard
 
         out_path = generate_dashboard(
@@ -656,7 +735,8 @@ def dashboard_command(
         )
         size_kb = out_path.stat().st_size / 1024.0
         Console().print(
-            f"Generated standalone editorial dashboard -> {out_path} ({size_kb:.1f} KB)"
+            f"Generated standalone editorial dashboard -> {rich_escape(str(out_path))} "
+            f"({size_kb:.1f} KB)"
         )
     except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -680,7 +760,7 @@ def run_all_command(
         bool,
         typer.Option(
             "--respect-blackout/--no-respect-blackout",
-            help="Skip live poll fetch during LOREG Art. 69.7 blackout window.",
+            help="Skip pipeline execution during LOREG Art. 69.7 blackout window.",
         ),
     ] = True,
     now: Annotated[
@@ -699,16 +779,41 @@ def run_all_command(
         bool,
         typer.Option(
             "--exclude-cis-headline/--no-exclude-cis-headline",
-            help="Exclude CIS from Stage 1 national headline aggregation.",
+            help="Exclude CIS from Stage 1 national headline and Stage 2 Step 3A.",
+        ),
+    ] = False,
+    manual_polls: Annotated[
+        Path | None,
+        typer.Option("--manual-polls", help="Optional override path for manual_polls_2026.csv."),
+    ] = None,
+    backtest_path: Annotated[
+        Path | None,
+        typer.Option("--backtest", help="Path to cached/output backtest_summary.json."),
+    ] = None,
+    recalibrate_backtest: Annotated[
+        bool,
+        typer.Option(
+            "--recalibrate-backtest/--no-recalibrate-backtest",
+            help="Force fresh LOOCV backtest recalibration instead of reusing fresh cache.",
         ),
     ] = False,
     n_sims: Annotated[
         int,
-        typer.Option("--n-sims", help="Number of Monte Carlo election simulations."),
+        typer.Option(
+            "--n-sims",
+            min=1,
+            max=1_000_000,
+            help="Number of Monte Carlo election simulations (1..1,000,000).",
+        ),
     ] = DEFAULT_N_SIMS,
     backtest_sims: Annotated[
         int,
-        typer.Option("--backtest-sims", help="Monte Carlo draws per race during backtest."),
+        typer.Option(
+            "--backtest-sims",
+            min=1,
+            max=1_000_000,
+            help="Monte Carlo draws per race during backtest (1..1,000,000).",
+        ),
     ] = 250,
     seed: Annotated[
         int,
@@ -716,33 +821,24 @@ def run_all_command(
     ] = SIMULATION_SEED,
 ) -> None:
     """Execute full pipeline: fetch -> ratings -> backtest -> forecast -> dashboard."""
-    parsed_as_of: date | None = None
-    if as_of is not None:
-        try:
+    try:
+        parsed_as_of: date | None = None
+        if as_of is not None:
             parsed_as_of = _parse_strict_cli_iso_date(as_of, "--as-of")
-        except SchemaValidationError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
 
-    try:
         eff_cycle = _resolve_effective_cycle(cycle, parsed_as_of)
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
 
-    blackout_cycle = cycle if (cycle is not None or parsed_as_of is None) else eff_cycle
-    if respect_blackout and is_in_blackout_window(now, cycle=blackout_cycle):
-        typer.echo(BLACKOUT_BANNER)
-        return
+        blackout_cycle = cycle if (cycle is not None or parsed_as_of is None) else eff_cycle
+        if respect_blackout and is_in_blackout_window(now, cycle=blackout_cycle):
+            typer.echo(BLACKOUT_BANNER)
+            return
 
-    if engine not in {"ensemble", "kernel", "state_space"}:
-        typer.echo(
-            f"Error: Invalid --engine {engine!r}; expected ensemble, kernel, or state_space",
-            err=True,
-        )
-        raise typer.Exit(code=1)
+        if engine not in {"ensemble", "kernel", "state_space"}:
+            raise ValueError(
+                f"Invalid --engine {engine!r}; expected ensemble, kernel, or state_space"
+            )
+        ref_now = _parse_optional_cli_datetime(now)
 
-    try:
         from elecciones.backtest.runner import run_backtest
         from elecciones.ingest import fetch_all
         from elecciones.models.pollster_ratings import (
@@ -761,14 +857,25 @@ def run_all_command(
         ratings = compute_pollster_ratings()
         ratings_out = save_pollster_ratings(ratings)
 
-        console.print("[bold cyan]3/5[/] Running out-of-sample LOOCV calibration (2015–2026)…")
-        bt_out = get_outputs_dir() / "backtest_summary.json"
-        run_backtest(
-            horizons=(15, 6, 1),
-            n_sims=backtest_sims,
-            seed=seed,
-            output_path=bt_out,
-        )
+        bt_out = backtest_path or (get_outputs_dir() / "backtest_summary.json")
+        if not recalibrate_backtest and _backtest_cache_is_fresh(
+            bt_out,
+            elections_dir=get_elections_dir(),
+            polls_dir=get_polls_dir(),
+            metadata_dir=get_metadata_dir(),
+        ):
+            console.print(
+                f"[bold cyan]3/5[/] Reusing cached LOOCV calibration -> "
+                f"{rich_escape(str(bt_out))}"
+            )
+        else:
+            console.print("[bold cyan]3/5[/] Running out-of-sample LOOCV calibration (2015–2026)…")
+            run_backtest(
+                horizons=(15, 6, 1),
+                n_sims=backtest_sims,
+                seed=seed,
+                output_path=bt_out,
+            )
 
         console.print(
             f"[bold cyan]4/5[/] Simulating {n_sims:,} elections "
@@ -787,8 +894,10 @@ def run_all_command(
             exclude_cis_headline=exclude_cis_headline,
             n_sims=n_sims,
             seed=seed,
+            manual_polls_path=manual_polls,
             backtest_summary_path=bt_out,
             output_path=fc_out,
+            now=ref_now,
         )
 
         console.print("[bold cyan]5/5[/] Compiling standalone HTML dashboard…")
@@ -801,7 +910,8 @@ def run_all_command(
         console.print(
             f"[bold green]Pipeline complete[/] | Cycle {bundle.metadata.cycle_id} | "
             f"As of {bundle.metadata.as_of_date} | "
-            f"MC {bundle.metadata.simulation_runtime_ms:.1f} ms | Dashboard -> {dash_out}"
+            f"MC {bundle.metadata.simulation_runtime_ms:.1f} ms | "
+            f"Dashboard -> {rich_escape(str(dash_out))}"
         )
     except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)

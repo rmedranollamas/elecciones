@@ -320,14 +320,39 @@ def test_tie_broken_by_total_votes_loreg_art_163_1_d() -> None:
 
 
 def test_exact_equal_votes_tie_uses_canonical_order_alternation() -> None:
-    # Identical vote totals alternate in canonical_order
+    # LOREG Art. 163.1.d: Tie #1 -> B (canonical first); Seat #2 -> A; Tie #2 -> A alternately
     res = allocate_dhondt_loreg(
         {"A": 50_000, "B": 50_000},
         seats=3,
         canonical_order=["B", "A"],
     )
-    assert res.seats == {"B": 2, "A": 1}
+    assert res.seats == {"B": 1, "A": 2}
     assert res.ties_broken == 2
+
+    res3 = allocate_dhondt_loreg(
+        {"A": 50_000, "B": 50_000, "C": 50_000},
+        seats=4,
+        canonical_order=["B", "A", "C"],
+    )
+    assert res3.seats == {"B": 1, "A": 1, "C": 2}
+    assert res3.ties_broken == 3
+
+    zero_city = allocate_batch_vectorized(
+        np.zeros((2, 1, 3), dtype=np.float64),
+        [1],
+        is_autonomous_city=[True],
+        blank_votes_or_shares=0.0,
+    )
+    assert zero_city.tolist() == [[[0, 0, 0]], [[0, 0, 0]]]
+
+    gap_res = allocate_dhondt_loreg(
+        {"PP": 10_000, "PSOE": 10_000},
+        seats=2,
+        threshold=0.05,
+        canonical_order=["PP", "PSOE"],
+    )
+    assert gap_res.last_seat_battle is not None
+    assert gap_res.last_seat_battle.runners_up[0].vote_gap_abs >= 1
 
 
 def test_non_cutoff_ties_above_seat_limit_do_not_increment_ties_broken() -> None:
@@ -440,7 +465,7 @@ def test_d1_extreme_float_overflow_and_underflow_safe() -> None:
         vec_hi = allocate_batch_vectorized(np.array([[[1e308, 1e308]]], dtype=np.float64), [3])[
             0, 0
         ].tolist()
-        assert [det_hi.seats["A"], det_hi.seats["B"]] == vec_hi == [2, 1]
+        assert [det_hi.seats["A"], det_hi.seats["B"]] == vec_hi == [1, 2]
 
         det_asym = allocate_dhondt_loreg({"A": 0.5e308, "B": 1e308}, seats=3)
         vec_asym = allocate_batch_vectorized(
@@ -610,6 +635,28 @@ def test_fuzz_dirichlet_scalar_vs_vectorized_parity() -> None:
             assert vec[m, c].tolist() == [det.seats[p] for p in parties]
 
 
+def test_5000_draws_52_constituencies_invariants() -> None:
+    catalog = ConstituenciesCatalog.from_dict(_build_52_catalog_dict())
+    seats_vec = np.array([c.seats_2026 for c in catalog.constituencies], dtype=np.int32)
+    city_vec = np.array([c.is_autonomous_city for c in catalog.constituencies], dtype=bool)
+
+    rng = np.random.Generator(np.random.PCG64(SIMULATION_SEED))
+    mask = np.zeros((52, 20), dtype=bool)
+    mask[:, :6] = True
+    for c in range(52):
+        mask[c, rng.choice(np.arange(6, 20), size=3, replace=False)] = True
+    raw = rng.uniform(0.01, 0.35, size=(5_000, 52, 20)) * mask[np.newaxis, :, :]
+    shares = raw / raw.sum(axis=2, keepdims=True) * 0.985
+
+    out = allocate_batch_vectorized(
+        shares, seats_vec, is_autonomous_city=city_vec, active_mask=mask, n_workers=2
+    )
+    assert out.shape == (5_000, 52, 20)
+    assert np.all(out.sum(axis=(1, 2)) == CONGRESS_TOTAL_SEATS)
+    assert np.all(out[:, ~mask] == 0)
+
+
+@pytest.mark.benchmark
 def test_50000_draws_52_constituencies_under_1500ms() -> None:
     catalog = ConstituenciesCatalog.from_dict(_build_52_catalog_dict())
     seats_vec = np.array([c.seats_2026 for c in catalog.constituencies], dtype=np.int32)
@@ -668,13 +715,15 @@ def test_constituencies_catalog_52_and_senate_208() -> None:
 
 def test_constituencies_duplicate_coords_and_invalid_madrid_rejected() -> None:
     d = _build_52_catalog_dict()
-    bad_coords = [dict(x) for x in d["constituencies"]]  # type: ignore[index]
+    raw_items = d["constituencies"]
+    assert isinstance(raw_items, list)
+    bad_coords = [dict(x) for x in raw_items]
     bad_coords[0]["cartogram_row"] = bad_coords[1]["cartogram_row"]
     bad_coords[0]["cartogram_col"] = bad_coords[1]["cartogram_col"]
     with pytest.raises(SchemaValidationError, match="Duplicate"):
         ConstituenciesCatalog.from_dict({**d, "constituencies": bad_coords})
 
-    bad_madrid = [dict(x) for x in d["constituencies"]]  # type: ignore[index]
+    bad_madrid = [dict(x) for x in raw_items]
     mad_idx = next(i for i, x in enumerate(bad_madrid) if x["cpro"] == "28")
     cad_idx = next(i for i, x in enumerate(bad_madrid) if x["cpro"] == "11")
     bad_madrid[mad_idx]["seats_2026"] = 37
@@ -935,7 +984,7 @@ def test_cli_allocate_invalid_input_exits_nonzero(tmp_path: Path) -> None:
 
 def test_cli_all_eight_helps_have_zero_ellipsis_without_columns() -> None:
     clean_env = {k: v for k, v in os.environ.items() if k not in ("COLUMNS", "TERMINAL_WIDTH")}
-    subs = (
+    subs: tuple[list[str], ...] = (
         [],
         ["allocate"],
         ["fetch"],

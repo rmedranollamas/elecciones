@@ -29,14 +29,17 @@ from elecciones.config import (
     MADRID_TZ,
     ModelHyperparameters,
     get_elections_dir,
+    get_polls_dir,
 )
 from elecciones.ingest.elections import load_congress_results
+from elecciones.models.pollster_ratings import (
+    compute_wave_overlap_penalties as compute_wave_overlap_penalties,
+)
 from elecciones.models.pollster_ratings import is_benchmark_or_excluded_pollster
 from elecciones.schemas import (
     ForecastEngine,
     PollRecord,
     PollsterRatingRecord,
-    RegionalPollRecord,
 )
 
 NATIONAL_2026_TRACKED_PARTIES: Final[tuple[str, ...]] = (
@@ -130,6 +133,24 @@ def resolve_target_election_date(election_id: str, as_of: date | None = None) ->
     if election_id in HISTORICAL_ELECTION_DATES:
         return HISTORICAL_ELECTION_DATES[election_id]
     raise ValueError(f"Unknown election_id {election_id!r}")
+
+
+def load_effective_national_2026_polls(
+    polls_dir: Path | None = None,
+    *,
+    include_manual: bool = True,
+) -> list[PollRecord]:
+    """Load ``national_2026.csv`` with optional ``manual_polls_2026.csv`` overlays."""
+    from elecciones.ingest.cross_check import apply_manual_poll_overlay, load_manual_overlays
+    from elecciones.ingest.wikipedia import load_national_polls
+
+    polls_root = polls_dir or get_polls_dir()
+    base = load_national_polls(polls_root / "national_2026.csv")
+    if not include_manual:
+        return base
+    manual_csv = polls_root / "manual_polls_2026.csv"
+    overlays = load_manual_overlays(manual_csv) if manual_csv.is_file() else []
+    return apply_manual_poll_overlay(base, overlays) if overlays else base
 
 
 def build_29n_baseline_poll(elections_dir: Path | None = None) -> PollRecord:
@@ -238,46 +259,6 @@ def summarize_latest_poll(
     )
 
 
-def compute_wave_overlap_penalties(polls: Sequence[PollRecord | RegionalPollRecord]) -> np.ndarray:
-    """Compute within-pollster fieldwork overlap discount ``u_i = 1 / sum_j overlap(i, j)``.
-
-    For each pollster, every pair ``(i, j)`` sharing ``d >= 1`` overlapping fieldwork days
-    contributes ``d / max(len_i, len_j)`` to the overlap denominator. Duplicate identical
-    windows sum to exact effective weight ``1.0`` and expanding rolling trackers are bounded
-    near ~``1.0 - 1.5`` polls regardless of daily publication cadence.
-    """
-    n = len(polls)
-    if n == 0:
-        return np.zeros(0, dtype=np.float64)
-
-    by_pollster: dict[str, list[int]] = defaultdict(list)
-    for idx, p in enumerate(polls):
-        by_pollster[p.pollster].append(idx)
-
-    penalties = np.ones(n, dtype=np.float64)
-    for idxs in by_pollster.values():
-        if len(idxs) <= 1:
-            continue
-        for i in idxs:
-            pi = polls[i]
-            si, ei = pi.fieldwork_start, pi.fieldwork_end
-            li = max(1, (ei - si).days + 1)
-            denom = 0.0
-            for j in idxs:
-                if i == j:
-                    denom += 1.0
-                    continue
-                pj = polls[j]
-                sj, ej = pj.fieldwork_start, pj.fieldwork_end
-                ov = (min(ei, ej) - max(si, sj)).days + 1
-                if ov <= 0:
-                    continue
-                lj = max(1, (ej - sj).days + 1)
-                denom += ov / float(max(li, lj))
-            penalties[i] = 1.0 / max(1.0, denom)
-    return penalties
-
-
 def _non_recency_poll_weight(
     poll: PollRecord,
     overlap_u_i: float,
@@ -302,7 +283,7 @@ def _non_recency_poll_weight(
     if rating is not None:
         w_qual = max(0.10, rating.grade_weight) * max(0.25, rating.herding_penalty)
     else:
-        w_qual = 0.45 if poll.is_cis else 1.0
+        w_qual = 0.45 if poll.is_cis else 0.78
 
     return w_sample * w_qual * overlap_u_i
 
@@ -337,9 +318,7 @@ def compute_poll_weights(
             weights[i] = 0.0
             continue
         age_days = max(0.0, float((as_of - poll.midpoint_date).days))
-        # Trim ancient noise (> 12 half-lives) cleanly
-        eff_age = min(240.0, age_days)
-        w_time = math.exp(-decay_rate * eff_age)
+        w_time = math.exp(-decay_rate * age_days)
         weights[i] = w_time * _non_recency_poll_weight(
             poll, float(overlap_u[i]), ratings_map, hyperparams
         )
@@ -465,22 +444,42 @@ def _local_trend_matrix(
     adj_y: np.ndarray,
     obs_mask: np.ndarray,
     bandwidth_days: float,
+    row_pol_indices: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Evaluate leave-one-poll-free local weighted trend at each poll midpoint."""
+    """Evaluate leave-one-pollster-out local weighted trend at each poll midpoint."""
     n_p, k = adj_y.shape
     dt = np.abs(mid_ord[:, None] - mid_ord[None, :])
     k_mat = np.exp(-0.5 * (dt / max(4.0, bandwidth_days)) ** 2) * weights[None, :]
+    if row_pol_indices is not None:
+        same_pol = (row_pol_indices[:, None] == row_pol_indices[None, :]) & (
+            row_pol_indices[:, None] >= 0
+        )
+        k_loo = np.where(same_pol, 0.0, k_mat)
+    else:
+        k_loo = k_mat
+
     trend = np.full((n_p, k), np.nan, dtype=np.float64)
     for col in range(k):
         m = obs_mask[:, col]
         if not np.any(m):
             continue
-        kw = k_mat[:, m]
+        kw = k_loo[:, m]
         ys = adj_y[m, col]
         den = kw.sum(axis=1)
         num = kw @ ys
         valid = den > 1e-12
         trend[valid, col] = num[valid] / den[valid]
+        # Global LOO fallback when local Gaussian kernel weight vanishes
+        missing = ~valid
+        if np.any(missing) and row_pol_indices is not None:
+            for row_i in np.flatnonzero(missing):
+                col_mask = m & (row_pol_indices != row_pol_indices[row_i])
+                if not np.any(col_mask):
+                    col_mask = m
+                ws_g = weights[col_mask]
+                w_sum_g = float(ws_g.sum())
+                if w_sum_g > 1e-12:
+                    trend[row_i, col] = float(np.sum(ws_g * adj_y[col_mask, col]) / w_sum_g)
     return trend
 
 
@@ -588,7 +587,9 @@ def estimate_house_effects(
                 ref_w[i] *= 0.25
         if ref_w.sum() <= 1e-12:
             ref_w = weights.copy()
-        trend = _local_trend_matrix(mid_ord, ref_w, adj_y, obs_mask, bandwidth_days)
+        trend = _local_trend_matrix(
+            mid_ord, ref_w, adj_y, obs_mask, bandwidth_days, row_pol_indices
+        )
 
         new_delta = np.zeros_like(delta_mat)
         for h_i in pol_idx.values():
@@ -608,9 +609,10 @@ def estimate_house_effects(
                         prior_mat[h_i, col] * (0.5 if center_house_effects else 1.0)
                     )
                     continue
+                eff_tau = tau_eff * (2.0 if rr.size == 1 else 1.0)
                 diff_sum = float(np.sum(ws * (y_mat[rr, col] - trend[rr, col])))
-                new_delta[h_i, col] = (diff_sum + tau_eff * prior_mat[h_i, col]) / (
-                    w_sum + tau_eff
+                new_delta[h_i, col] = (diff_sum + eff_tau * prior_mat[h_i, col]) / (
+                    w_sum + eff_tau
                 )
 
         if ref_indices:
@@ -653,7 +655,7 @@ def _infer_tracked_parties(
     return tuple(ordered)
 
 
-def aggregate_kernel(
+def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-effect estimator
     polls: Sequence[PollRecord],
     as_of: date,
     *,
@@ -749,7 +751,7 @@ def aggregate_kernel(
         var_vec[col] = max(srs_var + rw_var, 0.5 * srs_var + 0.5 * emp_var + rw_var)
 
     # Rescale cleanly if tracked parties exceed allowable valid candidacy share
-    max_cand_share = max(0.85, 1.0 - blank_share - _MIN_OTHER_SHARE)
+    max_cand_share = max(0.0, 1.0 - blank_share - _MIN_OTHER_SHARE)
     tracked_sum = float(mean_vec.sum())
     if tracked_sum > max_cand_share and tracked_sum > 0.0:
         mean_vec *= max_cand_share / tracked_sum
@@ -762,25 +764,46 @@ def aggregate_kernel(
         mean_shares["OTROS"] = otros_share
         sd_shares["OTROS"] = 0.0045
 
-    # Diagonal-plus-weak-negative-sum covariance matrix over full_parties
+    # Pairwise observed covariance structure over tracked parties + zero-sum OTROS column
     sd_arr = np.array([sd_shares[p] for p in full_parties], dtype=np.float64)
     cov_shares = np.diag(sd_arr**2)
-    # Enforce subtle simplex off-diagonal structure from weighted cross-poll residuals
     if est_y.shape[0] >= 5 and k >= 2:
-        obs_both = np.all(est_obs[:, : min(4, k)], axis=1)
-        if np.sum(obs_both) >= 5:
-            res_sub = adj_y[obs_both, :k] - mean_vec[:k][None, :]
-            res_sub = np.nan_to_num(res_sub, nan=0.0)
-            ws_sub = est_w[obs_both]
-            ws_norm = ws_sub / max(1e-12, float(ws_sub.sum()))
-            w_cov = (res_sub.T * ws_norm) @ res_sub
-            for a in range(k):
-                for b in range(k):
-                    if a == b:
-                        continue
-                    denom_ab = math.sqrt(max(1e-12, float(w_cov[a, a] * w_cov[b, b])))
-                    corr = max(-0.7, min(0.7, float(w_cov[a, b] / denom_ab)))
-                    cov_shares[a, b] = 0.5 * corr * sd_arr[a] * sd_arr[b]
+        for a in range(k):
+            for b in range(a + 1, k):
+                both = (
+                    est_obs[:, a]
+                    & est_obs[:, b]
+                    & ~np.isnan(adj_y[:, a])
+                    & ~np.isnan(adj_y[:, b])
+                )
+                if np.sum(both) < 5:
+                    continue
+                ws_ab = est_w[both]
+                w_sum_ab = float(ws_ab.sum())
+                w_sq_ab = float(np.sum(ws_ab**2))
+                if w_sum_ab <= 1e-12 or w_sq_ab <= 1e-24:
+                    continue
+                n_eff_ab = (w_sum_ab * w_sum_ab) / w_sq_ab
+                bessel = n_eff_ab / max(1.0, n_eff_ab - 1.0) if n_eff_ab > 1.5 else 1.0
+                ws_norm = ws_ab / w_sum_ab
+                ra = adj_y[both, a] - float(np.sum(ws_norm * adj_y[both, a]))
+                rb = adj_y[both, b] - float(np.sum(ws_norm * adj_y[both, b]))
+                va = float(np.sum(ws_norm * ra * ra)) * bessel
+                vb = float(np.sum(ws_norm * rb * rb)) * bessel
+                cab = float(np.sum(ws_norm * ra * rb)) * bessel
+                denom_ab = math.sqrt(max(1e-12, va * vb))
+                corr = max(-0.7, min(0.7, cab / denom_ab))
+                val_cov = 0.5 * corr * sd_arr[a] * sd_arr[b]
+                cov_shares[a, b] = val_cov
+                cov_shares[b, a] = val_cov
+
+    if "OTROS" not in parties:
+        otros_idx = len(full_parties) - 1
+        cross_otros = -cov_shares[:k, :k].sum(axis=0)
+        cov_shares[otros_idx, :k] = cross_otros
+        cov_shares[:k, otros_idx] = cross_otros
+        cov_shares[otros_idx, otros_idx] = max(1e-6, float(cov_shares[:k, :k].sum()))
+        sd_shares["OTROS"] = float(math.sqrt(cov_shares[otros_idx, otros_idx]))
 
     # Build daily trend ribbon for UI / diagnostics over final trend_days up to as_of
     raw_trend_start = as_of - timedelta(days=trend_days)
@@ -795,7 +818,7 @@ def aggregate_kernel(
     else:
         n_grid = max(15, span_days // 3 + 1)
         grid_dates = [
-            trend_start + timedelta(days=int(round(i * span_days / max(1, n_grid - 1))))
+            trend_start + timedelta(days=round(i * span_days / max(1, n_grid - 1)))
             for i in range(n_grid)
         ]
         if grid_dates[-1] != as_of:

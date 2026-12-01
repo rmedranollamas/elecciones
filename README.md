@@ -108,6 +108,7 @@ uv run elecciones fetch --offline --cycle 2026-11 --respect-blackout --now 2026-
 
 ```bash
 uv run ruff check .
+uv run mypy src tests
 uv run pytest
 ```
 

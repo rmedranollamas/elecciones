@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
+import pytest
 from typer.testing import CliRunner
 
 from elecciones.cli import app
@@ -104,7 +105,12 @@ def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) ->
         assert js_match is not None
         js_file = tmp_path / "dash.js"
         js_file.write_text(js_match.group(1), encoding="utf-8")
-        proc = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         assert proc.returncode == 0, proc.stderr
 
         harness = tmp_path / "verify_dom.js"
@@ -414,11 +420,15 @@ console.log("JS harness passed:", {{ kernelSeats, ssSeats }});
 """,
             encoding="utf-8",
         )
-        run_res = subprocess.run([node_bin, str(harness)], capture_output=True, text=True)
+        run_res = subprocess.run(
+            [node_bin, str(harness)], capture_output=True, text=True, check=False
+        )
         assert run_res.returncode == 0, run_res.stdout + "\n" + run_res.stderr
 
 
-def test_dashboard_blackout_phases_server_side(tmp_path: Path, monkeypatch) -> None:
+def test_dashboard_blackout_phases_server_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from datetime import datetime as real_datetime
 
     import elecciones.viz.dashboard as dash_mod
@@ -428,8 +438,18 @@ def test_dashboard_blackout_phases_server_side(tmp_path: Path, monkeypatch) -> N
         current: real_datetime = real_datetime(2026, 11, 25, 10, 0, tzinfo=MADRID_TZ)
 
         @classmethod
-        def now(cls, tz=None):
-            return cls.current if tz is None else cls.current.astimezone(tz)
+        def now(cls, tz: Any = None) -> _FrozenDateTime:
+            dt = cls.current if tz is None else cls.current.astimezone(tz)
+            return cls(
+                dt.year,
+                dt.month,
+                dt.day,
+                dt.hour,
+                dt.minute,
+                dt.second,
+                dt.microsecond,
+                tzinfo=dt.tzinfo,
+            )
 
     monkeypatch.setattr(dash_mod, "datetime", _FrozenDateTime)
 
@@ -474,7 +494,9 @@ def test_dashboard_missing_optional_files_falls_back_cleanly(tmp_path: Path) -> 
     assert 'id="elecciones-data"' in text
 
 
-def test_cli_dashboard_and_run_all_and_blackout_guard(tmp_path: Path, monkeypatch) -> None:
+def test_cli_dashboard_and_run_all_and_blackout_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runner = CliRunner()
 
     # 1. LOREG Art. 69.7 blackout guard on `run-all`
@@ -496,7 +518,7 @@ def test_cli_dashboard_and_run_all_and_blackout_guard(tmp_path: Path, monkeypatc
     repo_root = Path(get_docs_dir()).parent
     iso_root = tmp_path / "repo"
     iso_root.mkdir()
-    os.symlink(repo_root / "pyproject.toml", iso_root / "pyproject.toml")
+    (iso_root / "pyproject.toml").symlink_to(repo_root / "pyproject.toml")
     shutil.copytree(
         repo_root / "data",
         iso_root / "data",
@@ -542,7 +564,9 @@ def test_cli_dashboard_and_run_all_and_blackout_guard(tmp_path: Path, monkeypatc
         assert js_match is not None
         js_file = tmp_path / "tracker_dash.js"
         js_file.write_text(js_match.group(1), encoding="utf-8")
-        proc = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)], check=False, capture_output=True, text=True
+        )
         assert proc.returncode == 0, proc.stderr
 
     # 4. 29-N historical replay (`forecast --cycle 2026-11` + `dashboard`)

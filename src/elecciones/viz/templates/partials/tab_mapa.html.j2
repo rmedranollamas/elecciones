@@ -1,0 +1,78 @@
+    <!-- TAB 3: MAPA PROVINCIAL -->
+    <div class="tab-panel" id="panel-mapa" role="tabpanel" aria-labelledby="tab-mapa" data-tab-panel="mapa">
+      <section id="sec-cartograma">
+        <div class="section-head">
+          <h2>Mapa de las 52 Circunscripciones &amp; Inspector LOREG Art. 163</h2>
+          <div class="seg-group" id="map-mode-toggle">
+            <button type="button" class="seg-btn active" data-mapmode="winner">Ganador</button>
+            <button type="button" class="seg-btn" data-mapmode="margin">Margen último escaño</button>
+            <button type="button" class="seg-btn" data-mapmode="en_juego">Escaños en juego</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+              <h3 class="card-title" style="margin:0;">Cartograma proporcional de Congreso (toca una provincia)</h3>
+              <span class="muted" style="font-size:11.5px;">Madrid 38 · Barcelona 32 · Valencia 16 · Cádiz 8</span>
+            </div>
+            <div class="district-select-row">
+              <label for="district-select" class="muted" style="font-size:12px;font-weight:600;">Selector rápido:</label>
+              <select id="district-select" class="district-select" aria-label="Seleccionar circunscripción"></select>
+            </div>
+            <div class="cartogram-grid" id="cartogram-grid"></div>
+            <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+              <h3 class="card-title">Escaños más reñidos (Top 8 circunscripciones)</h3>
+              <div class="table-scroll-hint">Desliza horizontalmente para ver todas las columnas →</div>
+              <div class="table-wrap">
+                <table id="battlegrounds-table" class="sticky-col-table">
+                  <thead>
+                    <tr>
+                      <th>Provincia</th>
+                      <th class="num">Esc.</th>
+                      <th>Titular</th>
+                      <th>Aspirante</th>
+                      <th class="num">Margen %</th>
+                      <th class="num">~Votos</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" id="district-inspector">
+            <div class="inspector-head">
+              <div>
+                <div class="muted" style="font-size:11px;text-transform:uppercase;letter-spacing:0.04em;" id="insp-ccaa">—</div>
+                <h3 style="margin:2px 0 0;font-family:var(--font-serif);font-size:1.35rem;" id="insp-title">Madrid — 38 escaños</h3>
+              </div>
+              <div class="tabular inspector-meta" id="insp-meta">—</div>
+            </div>
+
+            <div id="insp-battle-box" class="battle-box"></div>
+
+            <div class="table-wrap">
+              <table id="insp-party-table" class="sticky-col-table">
+                <thead>
+                  <tr>
+                    <th>Candidatura</th>
+                    <th class="num">Voto % (P10–P90)</th>
+                    <th class="num">Media</th>
+                    <th class="num">P10–P90</th>
+                    <th class="num">Seg / Prob / Jue</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+
+            <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
+              <h4 class="card-title" style="font-size:11.5px;margin-bottom:6px;">Cocientes D'Hondt y cifra de reparto (voto esperado)</h4>
+              <div id="insp-quotients"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>

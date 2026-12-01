@@ -19,7 +19,8 @@ import math
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Final
 
 import numpy as np
@@ -29,13 +30,15 @@ from elecciones.config import (
     DEFAULT_N_SIMS,
     SIMULATION_SEED,
     ModelHyperparameters,
+    get_outputs_dir,
 )
+from elecciones.models.dhondt import allocate_active_matrix_chunk
 from elecciones.models.kernel_aggregator import Stage1Result
 from elecciones.models.provincial import Stage2Projection
-from elecciones.schemas import PartiesCatalog
+from elecciones.schemas import BacktestSummary, PartiesCatalog
 
 _RIGHT_BLOC_PARTIES: Final[frozenset[str]] = frozenset(
-    {"PP", "UPN_PP", "VOX", "SALF", "NA_SUMA", "UPN"}
+    {"PP", "UPN_PP", "VOX", "SALF", "NA_SUMA", "UPN", "JUNTS", "AC", "PAR", "CCA"}
 )
 _LEFT_BLOC_PARTIES: Final[frozenset[str]] = frozenset(
     {
@@ -51,6 +54,10 @@ _LEFT_BLOC_PARTIES: Final[frozenset[str]] = frozenset(
         "MP",
         "IU",
         "COMPROMIS",
+        "ERC",
+        "EH_BILDU",
+        "BNG",
+        "CUP",
     }
 )
 
@@ -199,8 +206,14 @@ def build_stage1_log_factor(
     keep = eigvals > 1e-10
     if not np.any(keep):
         return np.zeros((n_p, 1), dtype=np.float32)
-    factor = eigvecs[:, keep] * np.sqrt(eigvals[keep])[None, :]
-    return factor.astype(np.float32)
+    eigvecs_k = eigvecs[:, keep]
+    eigvals_k = eigvals[keep]
+    # Deterministic sign canonicalization so BLAS eigenvector sign flips never alter RNG projections
+    max_rows = np.argmax(np.abs(eigvecs_k), axis=0)
+    signs = np.where(eigvecs_k[max_rows, np.arange(eigvecs_k.shape[1])] < 0.0, -1.0, 1.0)
+    eigvecs_k = eigvecs_k * signs[None, :]
+    factor = eigvecs_k * np.sqrt(eigvals_k)[None, :]
+    return np.asarray(factor, dtype=np.float32)
 
 
 def estimate_empirical_error_hierarchy(
@@ -210,8 +223,11 @@ def estimate_empirical_error_hierarchy(
 ) -> dict[str, float]:
     """Decompose out-of-sample log-ratio errors into National + CCAA + Provincial scales."""
     nat_errs: list[float] = []
-    ccaa_errs: list[float] = []
-    prov_errs: list[float] = []
+    ccaa_raw_means: list[float] = []
+    ccaa_group_sizes: list[int] = []
+    ss_within = 0.0
+    df_within = 0
+    prov_errs_centered: list[float] = []
 
     for proj, act_by_cpro in pred_actual_pairs:
         p_list = proj.party_ids
@@ -238,17 +254,22 @@ def estimate_empirical_error_hierarchy(
             mu_n = float(np.average(col[ok], weights=w[ok]))
             nat_errs.append(mu_n)
             res = col - mu_n
-            for cod in set(proj.codautos):
+            for cod in sorted(set(proj.codautos)):
                 idx = [
                     i for i, c in enumerate(proj.codautos) if c == cod and np.isfinite(res[i])
                 ]
                 if len(idx) >= 2:
                     cm = float(np.average(res[idx], weights=w[idx]))
-                    ccaa_errs.append(cm)
+                    ccaa_raw_means.append(cm)
+                    ccaa_group_sizes.append(len(idx))
+                    df_within += len(idx) - 1
+                    dof_scale = math.sqrt(len(idx) / float(len(idx) - 1))
                     for ii in idx:
-                        prov_errs.append(float(res[ii] - cm))
+                        diff = float(res[ii] - cm)
+                        ss_within += diff * diff
+                        prov_errs_centered.append(diff * dof_scale)
                 elif len(idx) == 1:
-                    prov_errs.append(float(res[idx[0]]))
+                    prov_errs_centered.append(float(res[idx[0]]))
 
     def _safe_sd(vals: list[float], default: float) -> float:
         return float(np.std(vals, ddof=1)) if len(vals) >= 3 else default
@@ -256,16 +277,35 @@ def estimate_empirical_error_hierarchy(
     def _safe_mad(vals: list[float], default: float) -> float:
         return float(1.4826 * np.median(np.abs(vals))) if vals else default
 
+    prov_var = (
+        ss_within / float(df_within)
+        if df_within >= 2
+        else (_safe_sd(prov_errs_centered, 0.05) ** 2)
+    )
+    prov_rmse = math.sqrt(max(1e-6, prov_var))
+
+    if len(ccaa_raw_means) >= 3:
+        var_means = float(np.var(ccaa_raw_means, ddof=1))
+        inv_mean_n = sum(1.0 / float(sz) for sz in ccaa_group_sizes) / float(len(ccaa_group_sizes))
+        # Nested-ANOVA unbiasing: Var(bar_e_r) = sigma_ccaa^2 + sigma_prov^2 * mean(1/n_r)
+        ccaa_var = max(1e-6, var_means - prov_var * inv_mean_n)
+        ccaa_rmse = math.sqrt(ccaa_var)
+        mad_raw = _safe_mad(ccaa_raw_means, 0.06)
+        ccaa_mad_adj = max(0.01, mad_raw * math.sqrt(ccaa_var / max(1e-6, var_means)))
+    else:
+        ccaa_rmse = 0.08
+        ccaa_mad_adj = 0.06
+
     return {
         "n_nat_obs": float(len(nat_errs)),
-        "n_ccaa_obs": float(len(ccaa_errs)),
-        "n_prov_obs": float(len(prov_errs)),
+        "n_ccaa_obs": float(len(ccaa_raw_means)),
+        "n_prov_obs": float(len(prov_errs_centered)),
         "nat_rmse": round(_safe_sd(nat_errs, 0.14), 5),
         "nat_mad": round(_safe_mad(nat_errs, 0.11), 5),
-        "ccaa_rmse": round(_safe_sd(ccaa_errs, 0.08), 5),
-        "ccaa_mad": round(_safe_mad(ccaa_errs, 0.06), 5),
-        "prov_rmse": round(_safe_sd(prov_errs, 0.05), 5),
-        "prov_mad": round(_safe_mad(prov_errs, 0.04), 5),
+        "ccaa_rmse": round(ccaa_rmse, 5),
+        "ccaa_mad": round(ccaa_mad_adj, 5),
+        "prov_rmse": round(prov_rmse, 5),
+        "prov_mad": round(_safe_mad(prov_errs_centered, 0.04), 5),
     }
 
 
@@ -273,22 +313,23 @@ def _resolve_bloc_vectors(
     party_ids: Sequence[str],
     parties_catalog: PartiesCatalog | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return boolean indicator vectors for right-bloc and left-bloc correlated shifts."""
+    """Return indicator vectors for right/right_regional and left/left_regional swings."""
     n_p = len(party_ids)
     r_vec = np.zeros(n_p, dtype=np.float32)
     l_vec = np.zeros(n_p, dtype=np.float32)
     cat_map = {p.id: p for p in parties_catalog.parties} if parties_catalog is not None else {}
 
     for j, pid in enumerate(party_ids):
-        if pid in _RIGHT_BLOC_PARTIES:
+        if pid in cat_map:
+            bloc_name = cat_map[pid].bloc
+            if bloc_name in {"right", "right_regional"}:
+                r_vec[j] = 1.0
+            elif bloc_name in {"left", "left_regional"}:
+                l_vec[j] = 1.0
+        elif pid in _RIGHT_BLOC_PARTIES:
             r_vec[j] = 1.0
         elif pid in _LEFT_BLOC_PARTIES:
             l_vec[j] = 1.0
-        elif pid in cat_map:
-            if cat_map[pid].bloc == "right":
-                r_vec[j] = 1.0
-            elif cat_map[pid].bloc == "left":
-                l_vec[j] = 1.0
     return r_vec, l_vec
 
 
@@ -303,6 +344,7 @@ def run_hierarchical_monte_carlo(
     hyperparams: ModelHyperparameters = DEFAULT_HYPERPARAMETERS,
     n_workers: int | None = None,
     non_seat_parties: Sequence[str] = ("OTROS",),
+    sorteo_rng: np.random.Generator | None = None,
 ) -> SimulationArrays:
     """Execute hierarchical Student-t Monte Carlo draws + exact LOREG D'Hondt across 52 districts.
 
@@ -311,7 +353,7 @@ def run_hierarchical_monte_carlo(
     - Catch-all residual buckets in ``non_seat_parties`` (default ``("OTROS",)``) stay in
       valid vote shares/denominators without eligibility to clear thresholds or win seats
     - Reproducible across identical ``(seed, n_sims, config)`` calls via ``SeedSequence``
-    - Completes ``50,000`` draws x ``52`` constituencies in ``< 1.5s`` on standard CPUs.
+    - Delegates seat allocation strictly to ``dhondt.allocate_packed_chunk_inplace``.
     """
     if n_sims < 1:
         raise ValueError(f"n_sims must be >= 1, got {n_sims}")
@@ -347,14 +389,8 @@ def run_hierarchical_monte_carlo(
 
     is_city_arr = np.asarray(proj.city_vec, dtype=bool)
     seats_vec = np.asarray(proj.seats_vec, dtype=np.int32)
-    seats_a = seats_vec[act_r][:, None]
     non_seat_set = frozenset(non_seat_parties)
-    non_seat_a = np.array([proj.party_ids[j] in non_seat_set for j in act_c], dtype=bool)
-    thresh_a = np.where(
-        non_seat_a,
-        np.float32(1.01),
-        np.where(is_city_arr[act_r], np.float32(0.0), np.float32(0.03)),
-    )[:, None]
+    non_seat_a = np.array([proj.party_ids[int(j)] in non_seat_set for j in act_c], dtype=bool)
 
     base_log_a = np.log(np.maximum(1e-9, proj.final_matrix[act_r, act_c])).astype(np.float32)
     base_blank_32 = np.maximum(1e-4, proj.final_blank).astype(np.float32)
@@ -370,7 +406,7 @@ def run_hierarchical_monte_carlo(
         proj,
         extra_days=extra_days,
         cov_weight=cfg.stage1_cov_weight,
-        rw_var_per_day=hyperparams.state_space_rw_var_per_day,
+        rw_var_per_day=cfg.blackout_rw_var_per_day,
     ).T  # (K, P)
 
     r_vec, l_vec = _resolve_bloc_vectors(proj.party_ids, parties_catalog)
@@ -379,6 +415,8 @@ def run_hierarchical_monte_carlo(
 
     nu = max(2.5, float(cfg.student_t_df))
     nu_32 = np.float32(nu)
+    # Rescale t_nu = Z * sqrt(nu / chi2_nu) by sqrt((nu-2)/nu) so marginal variance == 1.0
+    unit_t_scale_32 = np.float32(math.sqrt((nu - 2.0) / nu))
     nat_scale_32 = np.float32(cfg.nat_scale)
     ccaa_scale_32 = np.float32(cfg.ccaa_scale)
     prov_scale_32 = np.float32(cfg.prov_scale)
@@ -386,15 +424,26 @@ def run_hierarchical_monte_carlo(
     turn_prov_32 = np.float32(cfg.turnout_prov_sd)
     blank_sd_32 = np.float32(cfg.blank_log_sd)
 
-    prov_seats_out = np.zeros((n_sims, n_c, n_p), dtype=np.int8)
+    # Log-normal -0.5 * sigma_eff^2 drift centering so E[exp(log p + shock)] == p
+    s1_diag_p = np.sum(l_s1_t * l_s1_t, axis=0, dtype=np.float32)
+    party_var_p = (
+        s1_diag_p + nat_scale_32 * nat_scale_32 + r_shift * r_shift + l_shift * l_shift
+    )
+    sigma_eff_sq_a = (
+        party_var_p[act_c] + ccaa_scale_32 * ccaa_scale_32 + prov_scale_32 * prov_scale_32
+    ).astype(np.float32)
+    base_log_centered_a = base_log_a - np.float32(0.5) * sigma_eff_sq_a
+
+    prov_seats_out = np.zeros((n_sims, n_c, n_p), dtype=np.int16)
     nat_seats_out = np.zeros((n_sims, n_p), dtype=np.int16)
     nat_shares_out = np.zeros((n_sims, n_p), dtype=np.float32)
+    q_samples_t = np.zeros((n_act, n_sims), dtype=np.float32)
 
-    q_stride = max(1, n_sims // 4_000)
-    q_indices = np.arange(0, n_sims, q_stride, dtype=np.intp)
-    q_samples_a = np.zeros((q_indices.size, n_act), dtype=np.float32)
-
-    batch_size = 5000 if n_sims >= 10_000 else max(1, min(n_sims, 2500))
+    batch_size = (
+        12_500
+        if n_sims >= 25_000
+        else (5000 if n_sims >= 10_000 else max(1, min(n_sims, 2500)))
+    )
     ranges = [(i, min(n_sims, i + batch_size)) for i in range(0, n_sims, batch_size)]
     n_chunks = len(ranges)
 
@@ -407,10 +456,14 @@ def run_hierarchical_monte_carlo(
         m = e_i - s_i
         rng = np.random.default_rng(c_seed)
 
-        # Heavy-tailed Student-t radial multipliers: sqrt(nu / chi2_nu)
-        g_nat = np.sqrt(nu_32 / rng.chisquare(nu, size=(m, 1)).astype(np.float32))
-        g_cc = np.sqrt(nu_32 / rng.chisquare(nu, size=(m, n_ccaa)).astype(np.float32))
-        g_pr = np.sqrt(nu_32 / rng.chisquare(nu, size=(m, n_c)).astype(np.float32))
+        # Unit-variance Student-t radial multipliers: sqrt((nu - 2) / chi2_nu)
+        g_nat = unit_t_scale_32 * np.sqrt(nu_32 / rng.chisquare(nu, size=(m, 1)).astype(np.float32))
+        g_cc = unit_t_scale_32 * np.sqrt(
+            nu_32 / rng.chisquare(nu, size=(m, n_ccaa)).astype(np.float32)
+        )
+        g_pr = unit_t_scale_32 * np.sqrt(
+            nu_32 / rng.chisquare(nu, size=(m, n_c)).astype(np.float32)
+        )
 
         # Party-level national total shift (Stage 1 covariance + blocs + national t shock)
         s1_lat = rng.standard_normal((m, l_s1_t.shape[0]), dtype=np.float32)
@@ -426,7 +479,7 @@ def run_hierarchical_monte_carlo(
         z_pr = rng.standard_normal((m, n_act), dtype=np.float32) * prov_scale_32
         z_pr *= g_pr[:, act_r]
 
-        eta = base_log_a[None, :] + nat_tot[:, act_c] + z_cc[:, act_ccaa_pair] + z_pr
+        eta = base_log_centered_a[None, :] + nat_tot[:, act_c] + z_cc[:, act_ccaa_pair] + z_pr
         np.clip(eta, np.float32(-22.0), np.float32(5.0), out=eta)
         np.exp(eta, out=eta)
 
@@ -438,14 +491,6 @@ def run_hierarchical_monte_carlo(
         rsums = np.add.reduceat(eta, c_starts[:-1], axis=1)
         scale_c = (np.float32(1.0) - blank_mat) / np.maximum(np.float32(1e-12), rsums)
         eta *= scale_c[:, act_r]
-
-        # Exact active-cell sum for mean shares + strided slice for provincial p10/p90
-        chunk_share_sums[c_idx] = eta.sum(axis=0, dtype=np.float64)
-        q_start = int(np.searchsorted(q_indices, s_i, side="left"))
-        q_end = int(np.searchsorted(q_indices, e_i, side="left"))
-        if q_end > q_start:
-            local_q = q_indices[q_start:q_end] - s_i
-            q_samples_a[q_start:q_end] = eta[local_q]
 
         # Stochastic provincial turnout weights -> exact national valid-vote weighted shares
         t_nat = rng.standard_normal((m, 1), dtype=np.float32) * turn_nat_32
@@ -459,71 +504,36 @@ def run_hierarchical_monte_carlo(
                 "ma,ma->m", eta[:, p_acts[j]], w_dist[:, p_rows[j]]
             )
 
-        # Contiguous active-row D'Hondt apportionment (zero 3D buffer allocations)
+        # Transpose once for contiguous share quantiles and packed D'Hondt apportionment
+        eta_t = np.ascontiguousarray(eta.T)
+        chunk_share_sums[c_idx] = eta_t.sum(axis=1, dtype=np.float64)
+        q_samples_t[:, s_i:e_i] = eta_t
         if n_act == 0:
             return
-        eta_t = np.ascontiguousarray(eta.T, dtype=np.float32)  # (n_act, m)
-        val_t = np.add.reduceat(eta_t, c_starts[:-1], axis=0) + blank_mat.T
-        q_all = np.where(eta_t >= thresh_a * val_t[act_r], eta_t, np.float32(0.0))
-        q_sums = np.add.reduceat(q_all, c_starts[:-1], axis=0)
-        q_safe = np.maximum(np.float32(1e-30), q_sums)
-        s_all = np.maximum(
-            0,
-            np.floor(q_all * (seats_a / q_safe[act_r]) - np.float32(1e-4)).astype(np.int32),
+        valid_t = np.add.reduceat(eta_t, c_starts[:-1], axis=0) + blank_mat.T
+        allocate_active_matrix_chunk(
+            eta_t,
+            valid_t,
+            prov_seats_out[s_i:e_i],
+            nat_seats_out[s_i:e_i],
+            seats_vec,
+            is_city_arr,
+            active_cols,
+            c_starts,
+            act_r,
+            non_seat_a,
+            threshold=0.03,
+            sorteo_rng=sorteo_rng,
         )
-        s_all[:, :] = np.where(q_all > np.float32(0.0), s_all, 0)
-        rem_all = seats_vec[:, None] - np.add.reduceat(s_all, c_starts[:-1], axis=0)
-        cq_all = q_all / (s_all + 1)
-
-        nat_acc = np.zeros((n_p, m), dtype=np.int16)
-        row_arange = np.arange(m, dtype=np.intp)
-        for c in range(n_c):
-            cs, ce = int(c_starts[c]), int(c_starts[c + 1])
-            if cs == ce:
-                continue
-            aj = active_cols[c]
-            sc = int(seats_vec[c])
-            if bool(is_city_arr[c]):
-                city_sub = np.where(non_seat_a[cs:ce, None], np.float32(-1.0), eta_t[cs:ce])
-                if not np.any(city_sub > np.float32(0.0)):
-                    continue
-                w = np.argmax(city_sub, axis=0)
-                prov_seats_out[s_i + row_arange, c, aj[w]] = np.int8(sc)
-                nat_acc[aj[w], row_arange] += np.int16(sc)
-                continue
-            nz_c = q_sums[c] > np.float32(0.0)
-            if not np.any(nz_c):
-                continue
-            s = s_all[cs:ce]
-            if not np.all(nz_c):
-                s[:, ~nz_c] = 0
-                rem = np.where(nz_c, rem_all[c], 0)
-            else:
-                rem = rem_all[c]
-            mr = int(rem.max())
-            if mr > 0:
-                cq = cq_all[cs:ce]
-                v_c = q_all[cs:ce]
-                q1 = cq.ravel()
-                v1 = v_c.ravel()
-                s1_a = s.ravel()
-                for st in range(mr):
-                    nd = np.flatnonzero(rem > st)
-                    if nd.size == 0:
-                        break
-                    w = np.argmax(cq[:, nd], axis=0)
-                    f = w * m + nd
-                    ns = s1_a[f] + 1
-                    s1_a[f] = ns
-                    q1[f] = v1[f] / (ns + 1)
-            prov_seats_out[s_i:e_i, c, aj] = s.T.astype(np.int8)
-            nat_acc[aj] += s.astype(np.int16)
-        nat_seats_out[s_i:e_i] = nat_acc.T
 
     eff_workers = (
-        max(1, int(n_workers))
-        if n_workers is not None
-        else (min(2, n_chunks) if n_sims >= 2500 else 1)
+        1
+        if sorteo_rng is not None
+        else (
+            max(1, int(n_workers))
+            if n_workers is not None
+            else (min(2, n_chunks) if n_sims >= 2500 else 1)
+        )
     )
     tasks = [(i, r[0], r[1], child_seeds[i]) for i, r in enumerate(ranges)]
     if eff_workers == 1 or n_chunks == 1:
@@ -537,15 +547,35 @@ def run_hierarchical_monte_carlo(
     prov_share_mean = np.zeros((n_c, n_p), dtype=np.float64)
     prov_share_mean[act_r, act_c] = mean_a
 
-    q_a = np.percentile(q_samples_a, [2.5, 10.0, 90.0, 97.5], axis=0)
+    if n_sims == 1:
+        q_a = np.tile(q_samples_t[:, 0].astype(np.float64), (4, 1))
+    else:
+        probs_q = (0.025, 0.10, 0.90, 0.975)
+        pos_q = [q * float(n_sims - 1) for q in probs_q]
+        kth_set: set[int] = set()
+        for p_q in pos_q:
+            kth_set.add(math.floor(p_q))
+            kth_set.add(math.ceil(p_q))
+        q_samples_t.partition(sorted(kth_set), axis=1)
+        q_a = np.empty((4, n_act), dtype=np.float64)
+        for qi, p_q in enumerate(pos_q):
+            lo = math.floor(p_q)
+            hi = math.ceil(p_q)
+            frac = p_q - float(lo)
+            v_lo = q_samples_t[:, lo].astype(np.float64)
+            q_a[qi] = (
+                v_lo
+                if lo == hi
+                else (1.0 - frac) * v_lo + frac * q_samples_t[:, hi].astype(np.float64)
+            )
     prov_share_p2_5 = np.zeros((n_c, n_p), dtype=np.float64)
     prov_share_p10 = np.zeros((n_c, n_p), dtype=np.float64)
     prov_share_p90 = np.zeros((n_c, n_p), dtype=np.float64)
     prov_share_p97_5 = np.zeros((n_c, n_p), dtype=np.float64)
-    prov_share_p2_5[act_r, act_c] = np.minimum(mean_a, q_a[0].astype(np.float64))
-    prov_share_p10[act_r, act_c] = np.minimum(mean_a, q_a[1].astype(np.float64))
-    prov_share_p90[act_r, act_c] = np.maximum(mean_a, q_a[2].astype(np.float64))
-    prov_share_p97_5[act_r, act_c] = np.maximum(mean_a, q_a[3].astype(np.float64))
+    prov_share_p2_5[act_r, act_c] = q_a[0]
+    prov_share_p10[act_r, act_c] = q_a[1]
+    prov_share_p90[act_r, act_c] = q_a[2]
+    prov_share_p97_5[act_r, act_c] = q_a[3]
 
     runtime_ms = (time.perf_counter() - t_start) * 1000.0
     return SimulationArrays(
@@ -562,3 +592,30 @@ def run_hierarchical_monte_carlo(
         prov_share_p2_5=prov_share_p2_5,
         prov_share_p97_5=prov_share_p97_5,
     )
+
+
+def load_calibrated_config(
+    backtest_summary_path: Path | None = None,
+    *,
+    base_hyperparams: ModelHyperparameters = DEFAULT_HYPERPARAMETERS,
+) -> tuple[ModelHyperparameters, HierarchicalCovarianceConfig]:
+    """Load backtest-calibrated hyperparameters & Stage 3 scales if JSON exists."""
+    target = backtest_summary_path or (get_outputs_dir() / "backtest_summary.json")
+    if not target.is_file():
+        return base_hyperparams, HierarchicalCovarianceConfig()
+
+    summary = BacktestSummary.load_json(target)
+    cp = summary.calibrated_parameters
+    wk = float(cp.get("ensemble_weight_kernel", base_hyperparams.ensemble_weight_kernel))
+    ws = float(
+        cp.get("ensemble_weight_state_space", base_hyperparams.ensemble_weight_state_space)
+    )
+    cov_raw = cp.get("covariance", {})
+    cov_cfg = HierarchicalCovarianceConfig.from_dict(cov_raw)
+    hp = replace(
+        base_hyperparams,
+        ensemble_weight_kernel=wk,
+        ensemble_weight_state_space=ws,
+        student_t_df=cov_cfg.student_t_df,
+    )
+    return hp, cov_cfg

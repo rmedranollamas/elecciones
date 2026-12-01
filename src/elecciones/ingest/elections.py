@@ -14,22 +14,41 @@ import csv
 import io
 import json
 import re
+import shutil
 import subprocess
 import unicodedata
 import urllib.parse
-import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
+import defusedxml.ElementTree as ET
+
 from elecciones.config import (
     CONGRESS_TOTAL_SEATS,
+    atomic_write_bytes,
     get_elections_dir,
     get_metadata_dir,
     get_raw_cache_dir,
     make_http_client,
+    stream_download_bytes,
+)
+from elecciones.ingest.party_registry import (
+    classify_boe_2026_candidacy as _classify_boe_2026_candidacy,
+)
+from elecciones.ingest.party_registry import (
+    map_boe_2023_party as _map_boe_2023_party,
+)
+from elecciones.ingest.party_registry import (
+    map_dat_candidacy_to_canonical as _map_dat_candidacy_to_canonical,
+)
+from elecciones.ingest.party_registry import (
+    map_ep_2024_party as _map_ep_2024_party,
+)
+from elecciones.ingest.party_registry import (
+    map_regional_party_token as _map_regional_party_token,
 )
 from elecciones.schemas import (
     ALL_CPROS,
@@ -61,11 +80,24 @@ BOE_URLS: Final[dict[str, str]] = {
     "boe_2024_ep_errata.xml": "https://www.boe.es/diario_boe/xml.php?id=BOE-A-2024-15344",
 }
 
+_INFOELECTORAL_COMMIT: Final[str] = "c5d565178574a6b6e5b7b509265a9c45d804751b"
 INFOELECTORAL_DAT_URLS: Final[dict[str, str]] = {
-    "02201512": "https://raw.githubusercontent.com/JaimeObregon/infoelectoral/main/archivos/02_201512_1.zip",
-    "02201606": "https://raw.githubusercontent.com/JaimeObregon/infoelectoral/main/archivos/02_201606_1.zip",
-    "02201904": "https://raw.githubusercontent.com/JaimeObregon/infoelectoral/main/archivos/02_201904_1.zip",
-    "02201911": "https://raw.githubusercontent.com/JaimeObregon/infoelectoral/main/archivos/02_201911_1.zip",
+    "02201512": (
+        f"https://raw.githubusercontent.com/JaimeObregon/infoelectoral/{_INFOELECTORAL_COMMIT}/"
+        "archivos/02_201512_1.zip"
+    ),
+    "02201606": (
+        f"https://raw.githubusercontent.com/JaimeObregon/infoelectoral/{_INFOELECTORAL_COMMIT}/"
+        "archivos/02_201606_1.zip"
+    ),
+    "02201904": (
+        f"https://raw.githubusercontent.com/JaimeObregon/infoelectoral/{_INFOELECTORAL_COMMIT}/"
+        "archivos/02_201904_1.zip"
+    ),
+    "02201911": (
+        f"https://raw.githubusercontent.com/JaimeObregon/infoelectoral/{_INFOELECTORAL_COMMIT}/"
+        "archivos/02_201911_1.zip"
+    ),
 }
 
 RTVE_CONGRESS_2026_INDEX_URL: Final[str] = (
@@ -252,11 +284,36 @@ SPANISH_NUMBER_WORDS: Final[dict[str, int]] = {
     "dieciocho": 18,
     "diecinueve": 19,
     "veinte": 20,
+    "veintiuno": 21,
+    "veintidos": 22,
+    "veintitres": 23,
+    "veinticuatro": 24,
+    "veinticinco": 25,
+    "veintiseis": 26,
+    "veintisiete": 27,
+    "veintiocho": 28,
+    "veintinueve": 29,
+    "treinta": 30,
     "treinta y uno": 31,
     "treinta y dos": 32,
+    "treinta y tres": 33,
+    "treinta y cuatro": 34,
+    "treinta y cinco": 35,
     "treinta y seis": 36,
     "treinta y siete": 37,
     "treinta y ocho": 38,
+    "treinta y nueve": 39,
+    "cuarenta": 40,
+    "cuarenta y uno": 41,
+    "cuarenta y dos": 42,
+    "cuarenta y tres": 43,
+    "cuarenta y cuatro": 44,
+    "cuarenta y cinco": 45,
+    "cuarenta y seis": 46,
+    "cuarenta y siete": 47,
+    "cuarenta y ocho": 48,
+    "cuarenta y nueve": 49,
+    "cincuenta": 50,
 }
 
 
@@ -270,11 +327,10 @@ def normalize_province_key(raw: str) -> str:
     """Normalize arbitrary Spanish/Wikipedia/BOE province string to a lookup token."""
     cleaned = re.sub(r"\.\d+$", "", raw.strip())
     cleaned = re.sub(
-        r"^(?:junta\s+electoral\s+(?:provincial\s+)?de\s+)", "", cleaned, flags=re.I
+        r"^(?:junta\s+electoral\s+(?:provincial\s+)?de\s+)", "", cleaned, flags=re.IGNORECASE
     )
     cleaned = strip_accents(cleaned).lower()
-    cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
-    return cleaned
+    return re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
 
 
 _PROVINCE_ALIASES: Final[dict[str, str]] = {
@@ -359,14 +415,49 @@ _PROVINCE_ALIASES: Final[dict[str, str]] = {
     "melilla": "52",
 }
 
+_MULTI_PROVINCE_CCAA_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "andalucia",
+        "andalusia",
+        "aragon",
+        "castilla y leon",
+        "castile and leon",
+        "castilla la mancha",
+        "cataluna",
+        "catalunya",
+        "catalonia",
+        "comunitat valenciana",
+        "comunidad valenciana",
+        "valencian community",
+        "extremadura",
+        "galicia",
+        "pais vasco",
+        "euskadi",
+        "basque country",
+        "canarias",
+        "islas canarias",
+        "canary islands",
+    }
+)
+
+_SORTED_PROVINCE_ALIASES: Final[tuple[tuple[str, str], ...]] = tuple(
+    sorted(_PROVINCE_ALIASES.items(), key=lambda kv: (-len(kv[0]), kv[0]))
+)
+
+_INFOELECTORAL_DAT_RE: Final[re.Pattern[str]] = re.compile(r"^0[378][0-9A-Za-z_.-]+\.DAT$")
+
 
 def resolve_cpro_from_name(raw_name: str) -> str:
     """Resolve an arbitrary province/city name to INE ``cpro`` ``'01'..'52'``."""
     tok = normalize_province_key(raw_name)
     if tok in _PROVINCE_ALIASES:
         return _PROVINCE_ALIASES[tok]
-    for alias, cpro in _PROVINCE_ALIASES.items():
-        if alias in tok:
+    if tok in _MULTI_PROVINCE_CCAA_NAMES:
+        raise SchemaValidationError(
+            f"Multi-province CCAA name {raw_name!r} is ambiguous as a province cpro"
+        )
+    for alias, cpro in _SORTED_PROVINCE_ALIASES:
+        if re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", tok):
             return cpro
     raise SchemaValidationError(f"Unable to map province name {raw_name!r} to INE cpro")
 
@@ -374,8 +465,13 @@ def resolve_cpro_from_name(raw_name: str) -> str:
 def _parse_es_int(raw: str | None) -> int:
     if raw is None:
         return 0
-    cleaned = re.sub(r"[.\s,\xa0]", "", raw.strip())
-    if not cleaned or cleaned in {"-", "—", "–"}:
+    s = raw.strip()
+    if not s or s in {"-", "—", "–"}:
+        return 0
+    if re.search(r",\d{1,2}$", s):
+        raise ValueError(f"Unexpected Spanish decimal comma in integer token: {raw!r}")
+    cleaned = re.sub(r"[.\s,\xa0]", "", s)
+    if not cleaned:
         return 0
     return int(cleaned)
 
@@ -397,11 +493,9 @@ def ensure_cached_file(
         raise FileNotFoundError(
             f"Missing cached file {target} in offline mode (URL: {url})."
         )
-    target.parent.mkdir(parents=True, exist_ok=True)
     with make_http_client(timeout=45.0) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        target.write_bytes(resp.content)
+        data = stream_download_bytes(client, url, max_bytes=30 * 1024 * 1024)
+    atomic_write_bytes(target, data)
     return target
 
 
@@ -422,10 +516,26 @@ def _ensure_infoelectoral_dir(
     subdir.mkdir(parents=True, exist_ok=True)
     url = INFOELECTORAL_DAT_URLS[election_code]
     with make_http_client(timeout=60.0) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-        zf.extractall(subdir)
+        zip_bytes = stream_download_bytes(client, url, max_bytes=25 * 1024 * 1024)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        infos = zf.infolist()
+        if len(infos) > 64:
+            raise SchemaValidationError(f"Zip archive too many members ({len(infos)} > 64): {url}")
+        total_uncompressed = 0
+        for info in infos:
+            if info.is_dir():
+                continue
+            member_path = Path(info.filename)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise SchemaValidationError(f"Unsafe zip member path: {info.filename!r}")
+            base = member_path.name
+            if not _INFOELECTORAL_DAT_RE.match(base):
+                raise SchemaValidationError(f"Unexpected zip member name: {info.filename!r}")
+            total_uncompressed += max(0, info.file_size)
+            if total_uncompressed > 100 * 1024 * 1024:
+                raise SchemaValidationError(f"Zip uncompressed size exceeds 100 MB: {url}")
+            with zf.open(info) as src:
+                atomic_write_bytes(subdir / base, src.read())
     return subdir
 
 
@@ -437,6 +547,8 @@ def _ensure_infoelectoral_dir(
 def parse_boe_2026_seats(xml_path: Path) -> dict[str, int]:
     """Parse exact 52-district Congress apportionment from ``BOE-A-2026-20742`` XML."""
     root = ET.parse(xml_path).getroot()
+    if root is None:
+        raise SchemaValidationError(f"Empty XML document: {xml_path}")
     seats_map: dict[str, int] = {}
     for tb in root.findall(".//table"):
         for tr in tb.findall(".//tr"):
@@ -460,12 +572,19 @@ def parse_boe_2026_seats(xml_path: Path) -> dict[str, int]:
 
 def parse_boe_2023_cuadro_uno(pdf_path: Path) -> dict[str, dict[str, int]]:
     """Extract exact 23-J ``censo, votantes, validos, blancos, nulos`` via ``pdftotext``."""
-    proc = subprocess.run(
-        ["pdftotext", "-layout", str(pdf_path), "-"],
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin is None:
+        raise FileNotFoundError("Required external tool 'pdftotext' is not available on PATH.")
+    resolved_pdf = pdf_path.resolve()
+    proc = subprocess.run(  # noqa: S603 — executable resolved via shutil.which and args hardcoded
+        [pdftotext_bin, "-layout", "--", str(resolved_pdf), "-"],
         capture_output=True,
         text=True,
+        timeout=15.0,
         check=True,
     )
+    if len(proc.stdout) > 20_000_000:
+        raise SchemaValidationError(f"Unexpected oversized pdftotext stdout for {pdf_path}")
     out: dict[str, dict[str, int]] = {}
     line_re = re.compile(
         r"^\s*([^\d]+?)\s+"
@@ -599,84 +718,14 @@ def build_constituencies_catalog(
     return catalog
 
 
-def _classify_boe_2026_candidacy(raw_name: str) -> str:
-    """Classify a proclaimed 29-N BOE Congress list string to a canonical party ID."""
-    up = strip_accents(raw_name).upper().strip()
-    up = re.sub(r"^\d+\.\s*", "", up)
-
-    if "UPN-PP" in up or ("UNION DEL PUEBLO NAVARRO" in up and "PARTIDO POPULAR" in up):
-        return "UPN_PP"
-    if "COMPROMIS" in up and "FRONT VALENCIA" in up:
-        return "COMPROMIS_FV"
-    if "UNIDAD DEL PUEBLO CANARIO" in up or "(NC-BC, PODEMOS" in up or "UPC (" in up:
-        return "UPC"
-    if "ARA MES" in up or "ARAMES" in up:
-        return "ARA_MES"
-    if "ADELANTE ANDALUCIA" in up:
-        return "ADELANTE"
-    if "ALHORA" in up:
-        return "ALHORA"
-    if (
-        "FRENTE AMPLIO" in up
-        or "FRENTE AMPLIU" in up
-        or "COMUNS-FRONT AMPLI" in up
-        or "FRONTE AMPLA" in up
-        or "FRONTE ZABALA" in up
-    ):
-        return "FA"
-    if "PODEMOS" in up:
-        return "PODEMOS"
-    if "PARTIDO POPULAR" in up or "PARTIT POPULAR" in up or up.endswith("(PP)"):
-        return "PP"
-    if (
-        "SOCIALISTA OBRERO ESPANOL" in up
-        or "SOCIALISTES DE CATALUNYA" in up
-        or "SOCIALISTA DE EUSKADI" in up
-        or "SOCIALISTAS DE GALICIA" in up
-        or "SOCIALISTA DE LAS ISLAS BALEARES" in up
-        or "SOCIALISTA DE NAVARRA" in up
-        or "(PSOE)" in up
-        or "(PSC)" in up
-        or "PSDEG-PSOE" in up
-        or "PSIB-PSOE" in up
-        or "PSN-PSOE" in up
-    ):
-        return "PSOE"
-    if up == "VOX" or "(VOX)" in up or up.startswith("VOX "):
-        return "VOX"
-    if "SE ACABO LA FIESTA" in up or "(SALF)" in up:
-        return "SALF"
-    if "ESQUERRA REPUBLICANA DE CATALUNYA" in up or "(ERC)" in up:
-        return "ERC"
-    if "JUNTS PER CATALUNYA" in up or "(JXCAT)" in up or "(JUNTS)" in up:
-        return "JUNTS"
-    if "EUSKAL HERRIA BILDU" in up or "(EH BILDU)" in up:
-        return "EH_BILDU"
-    if "PARTIDO NACIONALISTA VASCO" in up or "(EAJ-PNV)" in up:
-        return "PNV"
-    if "GEROA BAI" in up or "(GBAI)" in up:
-        return "GEROA_BAI"
-    if "BLOQUE NACIONALISTA GALEGO" in up or "(BNG)" in up:
-        return "BNG"
-    if "COALICION CANARIA" in up or "CCA-1" in up or "MUNICIPALISTAS PRIMERO CANARIAS" in up:
-        return "CCA"
-    if "TERUEL EXISTE" in up:
-        return "TERUEL_EXISTE"
-    if "SORIA" in up and "YA" in up:
-        return "SORIA_YA"
-    if "PARTIDO ANIMALISTA" in up or "(PACMA)" in up:
-        return "PACMA"
-    if "FRENTE OBRERO" in up or "(FO)" in up:
-        return "FO"
-    return "OTROS"
-
-
 def parse_boe_2026_candidacy_mask(
     cand_xml: Path,
     corr_xml: Path | None = None,
 ) -> dict[str, dict[str, int]]:
     """Parse exact 52-district ``M_{c,p}`` candidacy mask from BOE Nov 3 + Nov 7 XML."""
     root = ET.parse(cand_xml).getroot()
+    if root is None:
+        raise SchemaValidationError(f"Empty XML document in {cand_xml}")
     txt = root.find("texto")
     if txt is None:
         raise SchemaValidationError(f"Missing <texto> in {cand_xml}")
@@ -723,7 +772,7 @@ def parse_boe_2026_candidacy_mask(
     # Apply BOE-A-2026-23383 errata / label corrections (e.g. Navarra EH BILDU-ERC -> EH BILDU)
     if corr_xml is not None and corr_xml.is_file():
         croot = ET.parse(corr_xml).getroot()
-        ctxt = croot.find("texto")
+        ctxt = croot.find("texto") if croot is not None else None
         if ctxt is not None:
             cur_cpro = None
             cur_chamber = None
@@ -741,8 +790,12 @@ def parse_boe_2026_candidacy_mask(
                 if cls == "centro_negrita" and "JUNTA ELECTORAL" in strip_accents(line).upper():
                     cur_cpro = resolve_cpro_from_name(line)
                     cur_chamber = None
+                    waiting_debe = False
+                    replace_target = None
                 elif cls == "centro_cursiva" and cur_cpro is not None:
                     cur_chamber = strip_accents(line).upper()
+                    waiting_debe = False
+                    replace_target = None
                 elif cur_cpro is not None and cur_chamber and "CONGRESO" in cur_chamber:
                     low = strip_accents(line).lower()
                     if low.startswith("donde dice"):
@@ -1027,7 +1080,7 @@ def build_parties_catalog(
     catalog = PartiesCatalog(
         parties=tuple(specs),
         election_date="2026-11-29",
-        boe_source="BOE-A-2026-23103",
+        boe_source="BOE-A-2026-23103 + BOE-A-2026-23383",
     )
     if write_file:
         out_path = (metadata_dir or get_metadata_dir()) / "parties_2026.json"
@@ -1038,165 +1091,6 @@ def build_parties_catalog(
 # ---------------------------------------------------------------------------
 # Historical Congress Builders (2015-D, 2016-J, 2019-A, 2019-N, 2023-J)
 # ---------------------------------------------------------------------------
-
-
-def _map_dat_candidacy_to_canonical(
-    election_id: str,
-    cpro: str,
-    siglas: str,
-    denom: str,
-    seats_won: int,
-) -> str:
-    """Map an Interior ``03*.DAT`` candidacy row onto canonical historical party IDs."""
-    s = strip_accents(siglas).upper().strip()
-    d = strip_accents(denom).upper().strip()
-    comb = f"{s} || {d}"
-
-    # Navarre joint lists match Wikipedia polling columns directly
-    if cpro == "31":
-        if election_id in ("2019-04", "2019-11") and ("NA+" in s or "NAVARRA SUMA" in d):
-            return "NA_SUMA"
-        if "UPN" in s or "UNION DEL PUEBLO NAVARRO" in d:
-            return "PP" if election_id in ("2015-12", "2016-06") else "UPN"
-
-    if (
-        "PARTIDO POPULAR" in d
-        or "PARTIT POPULAR" in d
-        or s in {"PP", "PP-PAR", "PP-FORO", "UPN-PP"}
-        or s.startswith("PP-")
-    ):
-        return "PP"
-    if (
-        "PARTIDO SOCIALISTA" in d
-        or "PARTIT DELS SOCIALISTES" in d
-        or "PARTIDO DOS SOCIALISTAS" in d
-        or s in {
-            "PSOE",
-            "PSC-PSOE",
-            "PSC",
-            "PSDEG-PSOE",
-            "PSE-EE (PSOE)",
-            "PSE-EE (PSO",
-            "PSE-EE",
-            "PSOE-NCA",
-        }
-        or s.startswith("PSOE")
-    ):
-        return "PSOE"
-    if s == "VOX" or d == "VOX":
-        return "VOX"
-    s_norm = re.sub(r"[´`’]", "'", s)
-    if (
-        s_norm in {"C'S", "CS", "C S"}
-        or "CIUDADANOS-PARTIDO" in d
-        or "CIUDADANOS - PARTIDO" in d
-        or "CIUDADANOS, PARTIDO" in d
-        or "CIUDADANOS PARTIDO" in d
-        or ("CIUTADANS" in d and "CENTRO DEMOCRATICO" not in d)
-        or d == "CIUDADANOS"
-    ):
-        return "CS"
-
-    # Left / Unidas Podemos / IU / En Comú / En Marea / Compromís / Más País
-    if election_id == "2015-12":
-        if "PODEMOS" in d or "EN COMU PODEM" in d or "EN MAREA" in d or "ES EL MOMENT" in d:
-            return "PODEMOS"
-        if "UNIDAD POPULAR" in d or "IZQUIERDA UNIDA" in d or "UNITAT POPULAR" in d or "UPEC" in s:
-            return "IU"
-        if "UNION PROGRESO Y DEMOCRACIA" in d or s == "UPYD":
-            return "UPYD"
-    else:
-        if "MAS PAIS" in d or s.startswith("MAS PAIS") or s.startswith("MÁS PAÍS"):
-            return "MP"
-        if (
-            "MES COMPROMIS" in d
-            or "MÉS COMPROMÍS" in d
-            or "COMPROMIS 2019" in d
-            or s.startswith("COMPROMIS")
-            or s.startswith("MES COMPROM")
-        ):
-            return "COMPROMIS"
-        if election_id == "2019-04" and s == "EN MAREA":
-            return "EN_MAREA"
-        if (
-            "UNIDOS PODEMOS" in d
-            or "UNIDAS PODEMOS" in d
-            or "EN COMU PODEM" in d
-            or "EN COMUN-UNIDAS" in d
-            or "A LA VALENCIANA" in d
-            or (election_id == "2016-06" and "EN MAREA" in d)
-            or "ELKARREKIN PODEMOS" in d
-            or s.startswith("PODEMOS")
-            or s.startswith("ECP")
-        ):
-            return "UP"
-
-    if "ESQUERRA REPUBLICANA" in d or s.startswith("ERC"):
-        return "ERC"
-    if (
-        "JUNTS" in d
-        or "CONVERGENCIA DEMOCRATICA DE CATALUNYA" in d
-        or "DEMOCRACIA I LLIBERTAT" in d
-        or s in {"CDC", "DL", "JXCAT-JUNTS", "JXCAT"}
-    ):
-        return "JUNTS"
-    if "EUSKAL HERRIA BILDU" in d or "BILDU" in s:
-        return "EH_BILDU"
-    if "NACIONALISTA VASCO" in d or s == "EAJ-PNV":
-        return "PNV"
-    if "BLOQUE NACIONALISTA GALEGO" in d or "BNG" in s or s == "NOS":
-        return "BNG"
-    if s in {"NC", "NCA"} or ("NUEVA CANARIAS" in d and "COALICION CANARIA" not in d):
-        return "NC"
-    if (
-        "COALICION CANARIA" in d
-        or "NUEVA CANARIAS" in d
-        or "CCA-PNC" in s
-        or "NC-CCA" in s
-    ):
-        return "CCA"
-    if "PARTIDO REGIONALISTA DE CANTABRIA" in d or s == "PRC":
-        return "PRC"
-    if "CANDIDATURA D'UNITAT POPULAR" in d or "CUP-PR" in s:
-        return "CUP"
-    if "TERUEL EXISTE" in comb:
-        return "TERUEL_EXISTE"
-    if "PLATAFORMA DEL PUEBLO SORIANO" in d or "PPSO" in s:
-        return "SORIA_YA"
-    if "CHUNTA ARAGONESISTA" in d or s == "CHA":
-        return "CHA"
-    if "UNION DEL PUEBLO LEONES" in d or s == "UPL":
-        return "UPL"
-    if "POR AVILA" in d or s == "XAV":
-        return "XAV"
-    if (
-        s in {"MES", "ARA-MES-ESQ", "MES-ESQUERR"}
-        or "VEUS PROGRESSISTES" in d
-        or "MES ESQUERRA" in d
-    ):
-        return "MES"
-    if "EL PI" in s or "PROPOSTA PER LES ILLES" in d:
-        return "EL_PI"
-    if "UNIO.CAT" in s or "UNIO DEMOCRATICA DE CATALUNYA" in d:
-        return "UNIO"
-    if "FRONT REPUB" in s or "POBLE LLIURE" in d:
-        return "FRONT_REPUB"
-    if "COALICION POR MELILLA" in d or s == "CPM":
-        return "CPM"
-    if "DIGNIDAD Y LA CIUDADANIA" in d or s == "MDYC":
-        return "MDYC"
-    if "PACMA" in s or "ANIMALISTA" in d:
-        return "PACMA"
-    if "GEROA BAI" in comb:
-        return "GEROA_BAI"
-    if "FRENTE OBRERO" in comb:
-        return "FO"
-
-    if seats_won > 0:
-        raise SchemaValidationError(
-            f"Unmapped seat-winning candidacy in {election_id} cpro={cpro}: {comb}"
-        )
-    return "OTROS"
 
 
 def build_congress_from_dat(
@@ -1319,61 +1213,6 @@ def build_congress_from_dat(
     return results
 
 
-def _map_boe_2023_party(header_label: str) -> str:
-    """Map BOE-A-2023-18907 table header label onto canonical 2023 Congress party ID."""
-    up = strip_accents(header_label).upper().strip()
-    if "PARTIDO POPULAR (PP)" in up:
-        return "PP"
-    if (
-        "PARTIDO SOCIALISTA OBRERO ESPANOL (PSOE)" in up
-        or "PARTIT DELS SOCIALISTES DE CATALUNYA" in up
-    ):
-        return "PSOE"
-    if "VOX" in up:
-        return "VOX"
-    if "SUMAR" in up:
-        return "SUMAR"
-    if "ESQUERRA REPUBLICANA DE CATALUNYA" in up:
-        return "ERC"
-    if "JUNTS" in up:
-        return "JUNTS"
-    if "EUSKAL HERRIA BILDU" in up:
-        return "EH_BILDU"
-    if "EUZKO ALDERDI JELTZALEA" in up or "EAJ-PNV" in up:
-        return "PNV"
-    if "BLOQUE NACIONALISTA GALEGO" in up or "(BNG)" in up:
-        return "BNG"
-    if "COALICION CANARIA" in up or "(CCA)" in up:
-        return "CCA"
-    if "UNION DEL PUEBLO NAVARRO" in up or "(UPN)" in up:
-        return "UPN"
-    if "NUEVA CANARIAS" in up or "(NC-BC)" in up:
-        return "NC"
-    if "CANDIDATURA D'UNITAT POPULAR" in up or "(CUP-PR)" in up:
-        return "CUP"
-    if "PARTIDO ANIMALISTA" in up or "(PACMA)" in up:
-        return "PACMA"
-    if "FRENTE OBRERO" in up or "(FO)" in up:
-        return "FO"
-    if "COALICION EXISTE" in up or "(EXISTE)" in up:
-        return "TERUEL_EXISTE"
-    if "SORIA" in up and "YA" in up:
-        return "SORIA_YA"
-    if "ADELANTE ANDALUCIA" in up:
-        return "ADELANTE"
-    if "GEROA BAI" in up:
-        return "GEROA_BAI"
-    if "UNION DEL PUEBLO LEONES" in up or "(UPL)" in up:
-        return "UPL"
-    if "JAEN MERECE MAS" in up or "(JM+)" in up:
-        return "JM"
-    if "POR AVILA" in up or "(XAV)" in up:
-        return "XAV"
-    if "PARTIT DEMOCRATA EUROPEU CATALA" in up or "(PDECAT" in up:
-        return "PDECAT"
-    return "OTROS"
-
-
 def build_congress_2023_from_boe(
     *,
     offline: bool = False,
@@ -1403,6 +1242,8 @@ def build_congress_2023_from_boe(
     cuadro = parse_boe_2023_cuadro_uno(pdf_path)
 
     root = ET.parse(xml_path).getroot()
+    if root is None:
+        raise SchemaValidationError(f"Empty XML document in {xml_path}")
     party_votes_by_cpro: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     party_seats_by_cpro: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     seats_total_by_cpro: dict[str, int] = {}
@@ -1533,38 +1374,7 @@ def _write_congress_csv(results: Sequence[ConstituencyElectionResult], out_path:
 # ---------------------------------------------------------------------------
 
 
-def _map_ep_2024_party(acronym_or_title: str) -> str:
-    up = strip_accents(acronym_or_title).upper().strip()
-    if up == "PP" or "PARTIDO POPULAR" in up:
-        return "PP"
-    if up == "PSOE" or "SOCIALISTA OBRERO ESPANOL" in up:
-        return "PSOE"
-    if up == "VOX":
-        return "VOX"
-    if "AHORA REPUBLICAS" in up:
-        return "AHORA_REPUBLICAS"
-    if "SUMAR" in up:
-        return "SUMAR"
-    if "SE ACABO LA FIESTA" in up or up == "SALF":
-        return "SALF"
-    if up == "PODEMOS":
-        return "PODEMOS"
-    if "JUNTS" in up:
-        return "JUNTS"
-    if "CEUS" in up or "EUROPA SOLIDARIA" in up:
-        return "CEUS"
-    if "PACMA" in up or "ANIMALISTA" in up:
-        return "PACMA"
-    if up == "CS" or "CIUDADANOS" in up:
-        return "CS"
-    if up == "FO" or "FRENTE OBRERO" in up:
-        return "FO"
-    if "EXISTE" in up:
-        return "EXISTE"
-    return "OTROS"
-
-
-def build_europarl_2024(
+def build_europarl_2024(  # noqa: C901 — multi-source EUROPARL parser pipeline
     *,
     offline: bool = False,
     raw_cache_dir: Path | None = None,
@@ -1606,9 +1416,13 @@ def build_europarl_2024(
                 ) from None
             return loaded
         raise
-    _ = ET.parse(err_xml)
+    err_root = ET.parse(err_xml).getroot()
+    if err_root is None:
+        raise SchemaValidationError(f"Empty XML errata document: {err_xml}")
 
     root = ET.parse(ep_xml).getroot()
+    if root is None:
+        raise SchemaValidationError(f"Empty XML document: {ep_xml}")
     tables = root.findall(".//table")
     if len(tables) < 3:
         raise SchemaValidationError(f"Expected >= 3 tables in {ep_xml}, got {len(tables)}")
@@ -1645,10 +1459,12 @@ def build_europarl_2024(
         has_total_esc = len(r0) > 1 and "total escanos" in strip_accents(r0[1]).lower()
         start_idx = 2 if has_total_esc else 1
         col_specs: list[tuple[str, int]] = []
-        for pos, idx in enumerate(range(start_idx, len(ths0))):
-            hint = r1[pos] if pos < len(r1) and r1[pos] else r0[idx]
-            cs = int(ths0[idx].attrib.get("colspan", "1"))
+        r1_pos = 0
+        for idx in range(start_idx, len(ths0)):
+            cs = max(1, int(ths0[idx].attrib.get("colspan", "1")))
+            hint = r1[r1_pos] if r1_pos < len(r1) and r1[r1_pos] else r0[idx]
             col_specs.append((_map_ep_2024_party(hint), cs))
+            r1_pos += cs
 
         tbody_rows = tb.findall(".//tbody/tr")
         if not tbody_rows:
@@ -1677,6 +1493,29 @@ def build_europarl_2024(
     if psoe_sum != 5_291_102 or junts_sum != 442_140:
         raise SchemaValidationError(
             f"2024-06 EP errata verification failed: PSOE={psoe_sum}, JUNTS={junts_sum}"
+        )
+
+    from elecciones.models.dhondt import allocate_dhondt_loreg
+    from elecciones.schemas import AllocationInput
+
+    nat_ep_votes: dict[str, int] = defaultdict(int)
+    for c in ALL_CPROS:
+        for pid, v in votes_by_cpro[c].items():
+            if pid != "OTROS":
+                nat_ep_votes[pid] += v
+    tot_blancos = sum(cuadro[c]["blancos"] for c in ALL_CPROS)
+    ep_alloc = allocate_dhondt_loreg(
+        AllocationInput(
+            cpro=None,
+            seats=61,
+            party_votes=dict(nat_ep_votes),
+            blank_votes=tot_blancos,
+            threshold=0.0,
+        )
+    )
+    if sum(ep_alloc.seats.values()) != 61:
+        raise SchemaValidationError(
+            f"2024-06 EP 61-seat national D'Hondt sum invalid: {sum(ep_alloc.seats.values())}"
         )
 
     spec_by_cpro = {row[0]: row for row in PROVINCE_SPECS}
@@ -1745,94 +1584,6 @@ _REGIONAL_META: Final[dict[str, tuple[str, str, str]]] = {
 }
 
 
-def _map_regional_party_token(raw: str, title: str) -> str | None:
-    up = strip_accents(raw).upper().strip()
-    if not up or any(
-        k in up
-        for k in (
-            "INVALID",
-            "BLANK",
-            "TOTAL",
-            "REGISTERED",
-            "TURNOUT",
-            "SOURCE",
-            "VALID VOTES",
-            "ABSTENTION",
-            "FOOTNOTE",
-            "{{HIDDEN",
-        )
-    ):
-        return None
-    if "PP" in re.findall(r"[A-Z]+", up) or "PEOPLE'S PARTY" in up:
-        return "PP"
-    if (
-        "PSOE" in up
-        or "PSC" in up
-        or "PSDEG" in up
-        or "PSE" in up
-        or "SOCIALIST" in up
-    ):
-        return "PSOE"
-    if "VOX" in up:
-        return "VOX"
-    if "SE ACABO" in up or "THE PARTY IS OVER" in up or "SALF" in up:
-        return "SALF"
-    if "ALIANCA" in up or "CATALAN ALLIANCE" in up or "ALIANZA CATALANA" in up:
-        return "AC"
-    if (
-        "COMUNS" in up
-        or "POR ANDALUCIA" in up
-        or "FOR ANDALUSIA" in up
-        or "PORA" in up
-        or "UNIDAS POR EXTREMADURA" in up
-        or "UNITED FOR EXTREMADURA" in up
-        or "UXE" in up
-    ):
-        return "FA"
-    if "CHUNTA ARAGONESISTA" in up or up == "CHA" or "CHA" in re.findall(r"[A-Z]+", up):
-        return "FA"
-    if ("UNITED LEFT" in up or "IU" in re.findall(r"[A-Z]+", up)) and "PODEMOS" not in up:
-        return "FA"
-    if "SUMAR" in up:
-        return "FA" if "2026" in title or "2025" in title else "SUMAR"
-    if "WE CAN" in up or "PODEMOS" in up or "PODEM" in up:
-        return "PODEMOS"
-    if "ADELANTE" in up or up == "AA":
-        return "ADELANTE"
-    if "JUNTS" in up or "TOGETHER FOR CATALONIA" in up:
-        return "JUNTS"
-    if "ERC" in re.findall(r"[A-Z]+", up) or "REPUBLICAN LEFT OF CATALONIA" in up:
-        return "ERC"
-    if "CUP" in re.findall(r"[A-Z]+", up) or "POPULAR UNITY CANDIDACY" in up:
-        return "CUP"
-    if "BILDU" in up:
-        return "EH_BILDU"
-    if "PNV" in up or "BASQUE NATIONALIST" in up:
-        return "PNV"
-    if "BNG" in up or "GALICIAN NATIONALIST" in up:
-        return "BNG"
-    if (
-        "TERUEL EXISTE" in up
-        or "ARAGON EXISTE" in up
-        or "EXISTS COALITION" in up
-        or up in {"EXISTE", "EXISTS"}
-    ):
-        return "TERUEL_EXISTE"
-    if ("SORIA" in up and ("YA" in up or "NOW" in up)) or up == "SY" or "(SY)" in up:
-        return "SORIA_YA"
-    if up == "UPL" or "LEONESE PEOPLE" in up:
-        return "UPL"
-    if "OURENSAN" in up or up == "DO":
-        return "DO"
-    if "FOR AVILA" in up or up == "XAV":
-        return "XAV"
-    if "ARAGONESE PARTY" in up or up == "PAR":
-        return "PAR"
-    if "PACMA" in up or "ANIMALIST" in up:
-        return "PACMA"
-    return "OTROS"
-
-
 def _wikitext_cell_value(raw_cell: str) -> str:
     """Split optional wikitext cell attributes before ``|`` at bracket depth 0, then strip."""
     depth_curly = 0
@@ -1868,19 +1619,30 @@ def _wikitext_cell_value(raw_cell: str) -> str:
 
 
 def _strip_wiki_markup(cell: str) -> str:
-    txt = re.sub(r"<ref[^>]*>.*?</ref>", "", cell, flags=re.S)
-    txt = re.sub(r"<sup[^>]*>.*?</sup>", "", txt, flags=re.S)
+    txt = re.sub(r"<ref[^>]*>.*?</ref>", "", cell, flags=re.DOTALL)
+    txt = re.sub(r"<sup[^>]*>.*?</sup>", "", txt, flags=re.DOTALL)
     txt = re.sub(r"'''?", "", txt)
     txt = re.sub(r"\[\[[^|\]]+\|([^\]]+)\]\]", r"\1", txt)
     txt = re.sub(r"\[\[([^\]]+)\]\]", r"\1", txt)
-    txt = re.sub(r"\{\{[^}]+\}\}", "", txt)
+    for _ in range(5):
+        nxt = re.sub(r"\{\{[^{}]*\}\}", "", txt)
+        if nxt == txt:
+            break
+        txt = nxt
+    txt = re.sub(r"\{\{[^}]*\}\}", "", txt)
     return re.sub(r"\s+", " ", txt).strip()
+
+
+_DISPLAY_SCOPE_RENAMES: Final[dict[str, str]] = {
+    "Biscay": "Bizkaia",
+    "Seville": "Sevilla",
+}
 
 
 def _parse_wikitext_regional_constituencies(
     title: str, rev: str, election_date: str, codauto: str
 ) -> list[dict[str, Any]]:
-    m_dist = re.search(r"===Distribution by constituency===(.*?)(?=\n==[^=]|\Z)", rev, re.S)
+    m_dist = re.search(r"===Distribution by constituency===(.*?)(?=\n==[^=]|\Z)", rev, re.DOTALL)
     if not m_dist:
         raise SchemaValidationError(f"Missing Distribution by constituency in {title}")
     block = m_dist.group(1)
@@ -1900,11 +1662,12 @@ def _parse_wikitext_regional_constituencies(
             continue
         if r_idx == 0 or (lines[0].startswith("!") and not header_parties):
             for ln in lines:
-                if 'colspan="2"' in ln and "background:" not in ln:
-                    label = _wikitext_cell_value(ln.lstrip("!"))
-                    if label:
-                        pid = _map_regional_party_token(label, title) or "OTROS"
-                        header_parties.append(pid)
+                for hdr_part in ln.lstrip("!").split("!!"):
+                    if 'colspan="2"' in hdr_part and "background:" not in hdr_part:
+                        label = _wikitext_cell_value(hdr_part)
+                        if label:
+                            pid = _map_regional_party_token(label, title) or "OTROS"
+                            header_parties.append(pid)
             continue
         if lines[0].startswith("!"):
             continue
@@ -1917,23 +1680,26 @@ def _parse_wikitext_regional_constituencies(
             for pt in parts:
                 cs_m = re.search(r'colspan="(\d+)"', pt)
                 rs_m = re.search(r'rowspan="(\d+)"', pt)
-                cs = int(cs_m.group(1)) if cs_m else 1
-                rs = int(rs_m.group(1)) if rs_m else 1
+                cs = min(40, max(1, int(cs_m.group(1)))) if cs_m else 1
+                rs = min(64, max(1, int(rs_m.group(1)))) if rs_m else 1
                 cells.append((cs, rs, _wikitext_cell_value(pt)))
         if cells:
             data_cells_by_row.append(cells)
 
-    # Expand 2D occupancy grid across rowspan & colspan
+    # Expand bounded 2D occupancy grid across rowspan & colspan
     grid: dict[tuple[int, int], str] = {}
+    max_rows = len(data_cells_by_row)
     for dr, cells in enumerate(data_cells_by_row):
         col = 0
         for cs, rs, txt in cells:
-            while (dr, col) in grid:
+            while (dr, col) in grid and col < 120:
                 col += 1
-            for r_off in range(rs):
-                for c_off in range(cs):
+            rs_lim = min(rs, max_rows - dr + 64)
+            cs_lim = min(cs, 40)
+            for r_off in range(rs_lim):
+                for c_off in range(cs_lim):
                     grid[(dr + r_off, col + c_off)] = txt
-            col += cs
+            col += cs_lim
 
     out_rows: list[dict[str, Any]] = []
     for dr in range(len(data_cells_by_row)):
@@ -1941,6 +1707,7 @@ def _parse_wikitext_regional_constituencies(
         if not label0 or any(k in strip_accents(label0).lower() for k in ("total", "source")):
             continue
         cpro = resolve_cpro_from_name(label0)
+        scope_name = _DISPLAY_SCOPE_RENAMES.get(label0, label0)
         shares: dict[str, float] = {}
         seats: dict[str, int] = {}
         for idx, pid in enumerate(header_parties):
@@ -1959,7 +1726,7 @@ def _parse_wikitext_regional_constituencies(
                     "election_date": election_date,
                     "scope_type": "province",
                     "scope_code": cpro,
-                    "scope_name": label0,
+                    "scope_name": scope_name,
                     "shares": shares,
                     "seats": seats,
                 }
@@ -1970,7 +1737,7 @@ def _parse_wikitext_regional_constituencies(
 def _parse_wikitext_regional_overall(
     title: str, rev: str, election_date: str, codauto: str, ccaa_name: str
 ) -> dict[str, Any] | None:
-    m_ov = re.search(r"===Overall===(.*?)(?=\n===|\Z)", rev, re.S)
+    m_ov = re.search(r"===Overall===(.*?)(?=\n===|\Z)", rev, re.DOTALL)
     if not m_ov:
         return None
     raw_rows = re.split(r"\n\|-\s*", m_ov.group(1))
@@ -2002,20 +1769,21 @@ def _parse_wikitext_regional_overall(
         pid = _map_regional_party_token(party_txt, title)
         if pid is None:
             continue
-        # First strictly numeric non-negative cell containing '.' in [0, 100] is vote %
+        # First strictly numeric non-negative decimal cell in [0, 100] is vote %;
+        # seat count must appear strictly after the vote % cell.
         pct_val: float | None = None
-        int_vals: list[int] = []
+        int_vals_after_pct: list[int] = []
         for txt in cell_texts:
-            if re.match(r"^\d+\.\d+$", txt):
+            if pct_val is None and re.match(r"^\d+\.\d+$", txt):
                 fv = float(txt)
-                if 0.0 <= fv <= 100.0 and pct_val is None:
+                if 0.0 <= fv <= 100.0:
                     pct_val = fv
-            elif re.match(r"^\d{1,3}$", txt):
-                int_vals.append(int(txt))
+            elif pct_val is not None and re.match(r"^\d{1,3}$", txt):
+                int_vals_after_pct.append(int(txt))
         if pct_val is not None:
             shares[pid] = shares.get(pid, 0.0) + pct_val
-        if int_vals:
-            seats[pid] = seats.get(pid, 0) + int_vals[0]
+        if int_vals_after_pct:
+            seats[pid] = seats.get(pid, 0) + int_vals_after_pct[0]
 
     if not shares:
         return None
@@ -2057,11 +1825,9 @@ def build_regional_2024_2026(
             "https://en.wikipedia.org/w/api.php?action=query&prop=revisions"
             f"&titles={titles_q}&rvslots=main&rvprop=content&formatversion=2&format=json"
         )
-        cache_dir.mkdir(parents=True, exist_ok=True)
         with make_http_client(timeout=45.0) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            cache_file.write_bytes(resp.content)
+            raw_bytes = stream_download_bytes(client, url, max_bytes=20 * 1024 * 1024)
+        atomic_write_bytes(cache_file, raw_bytes)
 
     payload = json.loads(cache_file.read_text(encoding="utf-8"))
     pages = payload["query"]["pages"]

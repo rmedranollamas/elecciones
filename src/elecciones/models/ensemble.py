@@ -68,12 +68,25 @@ def _blend_trend_series(
         sp_mean = _interpolate_series_onto_dates(k_dates, s_dates, sp["mean"])
         sp_p10 = _interpolate_series_onto_dates(k_dates, s_dates, sp["p10"])
         sp_p90 = _interpolate_series_onto_dates(k_dates, s_dates, sp["p90"])
+        z80 = 1.2815515655446004
+        means_b: list[float] = []
+        p10s_b: list[float] = []
+        p90s_b: list[float] = []
+        for i in range(len(k_dates)):
+            mk = float(kp["mean"][i])
+            ms = float(sp_mean[i])
+            sdk = max(0.0, float(kp["p90"][i]) - float(kp["p10"][i])) / (2.0 * z80)
+            sds = max(0.0, float(sp_p90[i]) - float(sp_p10[i])) / (2.0 * z80)
+            var_mix = wk * (sdk * sdk) + ws * (sds * sds) + (wk * ws) * ((mk - ms) ** 2)
+            sd_mix = math.sqrt(max(0.0, var_mix))
+            m_mix = wk * mk + ws * ms
+            means_b.append(round(m_mix, 5))
+            p10s_b.append(round(max(0.0, m_mix - z80 * sd_mix), 5))
+            p90s_b.append(round(min(1.0, m_mix + z80 * sd_mix), 5))
         blended_parties[party] = {
-            "mean": [
-                round(wk * kp["mean"][i] + ws * sp_mean[i], 5) for i in range(len(k_dates))
-            ],
-            "p10": [round(wk * kp["p10"][i] + ws * sp_p10[i], 5) for i in range(len(k_dates))],
-            "p90": [round(wk * kp["p90"][i] + ws * sp_p90[i], 5) for i in range(len(k_dates))],
+            "mean": means_b,
+            "p10": p10s_b,
+            "p90": p90s_b,
         }
     return {
         "dates": k_dates,
@@ -101,8 +114,9 @@ def combine_stage1_results(
 
     target_sum = 1.0 - kernel_res.blank_share
     cur_sum = float(mu_mix.sum())
+    renorm = (target_sum / cur_sum) if cur_sum > 0.0 else 1.0
     if cur_sum > 0.0:
-        mu_mix *= target_sum / cur_sum
+        mu_mix *= renorm
 
     # Align SS covariance columns onto kernel_res.parties order
     s_idx = {p: i for i, p in enumerate(ss_res.parties)}
@@ -120,6 +134,7 @@ def combine_stage1_results(
 
     diff = mu_k - mu_s
     cov_mix = wk * kernel_res.cov_shares + ws * cov_s_aligned + (wk * ws) * np.outer(diff, diff)
+    cov_mix *= renorm * renorm
     cov_mix = 0.5 * (cov_mix + cov_mix.T)
 
     mean_shares = {parties[i]: float(mu_mix[i]) for i in range(k_n)}
@@ -201,22 +216,26 @@ def run_stage1(
         blank_share=blank_share,
     )
 
+    need_ss = engine != "kernel" or compute_cis_sensitivity
+    ss_res = (
+        smooth_state_space(
+            polls,
+            as_of,
+            election_id=election_id,
+            target_election_date=target_election_date,
+            ratings=ratings,
+            tracked_parties=tuple(p for p in kernel_res.parties if p != "OTROS"),
+            hyperparams=hyperparams,
+            exclude_cis_headline=exclude_cis_headline,
+            reference_pollsters=reference_pollsters,
+            blank_share=blank_share,
+        )
+        if need_ss
+        else None
+    )
+
     if engine == "kernel":
-        # Populate state_space/ensemble comparison in headline mode;
-        # skip extra work in fast backtests
-        if compute_cis_sensitivity:
-            ss_res = smooth_state_space(
-                polls,
-                as_of,
-                election_id=election_id,
-                target_election_date=target_election_date,
-                ratings=ratings,
-                tracked_parties=tuple(p for p in kernel_res.parties if p != "OTROS"),
-                hyperparams=hyperparams,
-                exclude_cis_headline=exclude_cis_headline,
-                reference_pollsters=reference_pollsters,
-                blank_share=blank_share,
-            )
+        if ss_res is not None:
             ens_res = combine_stage1_results(
                 kernel_res,
                 ss_res,
@@ -233,18 +252,8 @@ def run_stage1(
         else:
             chosen = kernel_res
     elif engine == "state_space":
-        ss_res = smooth_state_space(
-            polls,
-            as_of,
-            election_id=election_id,
-            target_election_date=target_election_date,
-            ratings=ratings,
-            tracked_parties=tuple(p for p in kernel_res.parties if p != "OTROS"),
-            hyperparams=hyperparams,
-            exclude_cis_headline=exclude_cis_headline,
-            reference_pollsters=reference_pollsters,
-            blank_share=blank_share,
-        )
+        if ss_res is None:
+            raise RuntimeError("state_space stage1 result is missing")
         comp = {
             "kernel": kernel_res.to_summary_dict(),
             "state_space": ss_res.to_summary_dict(),
@@ -260,18 +269,8 @@ def run_stage1(
             comp["ensemble"] = ens_res.to_summary_dict()
         chosen = replace(ss_res, stage1_comparison=comp)
     else:
-        ss_res = smooth_state_space(
-            polls,
-            as_of,
-            election_id=election_id,
-            target_election_date=target_election_date,
-            ratings=ratings,
-            tracked_parties=tuple(p for p in kernel_res.parties if p != "OTROS"),
-            hyperparams=hyperparams,
-            exclude_cis_headline=exclude_cis_headline,
-            reference_pollsters=reference_pollsters,
-            blank_share=blank_share,
-        )
+        if ss_res is None:
+            raise RuntimeError("state_space stage1 result is missing")
         chosen = combine_stage1_results(
             kernel_res,
             ss_res,

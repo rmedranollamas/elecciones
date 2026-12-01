@@ -12,23 +12,36 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
 from typing import Any, Final
 
+import httpx
 import numpy as np
 import openpyxl
+from bs4 import BeautifulSoup
+from openpyxl.worksheet.worksheet import Worksheet
 
 from elecciones.config import (
+    atomic_write_bytes,
     get_elections_dir,
     get_metadata_dir,
     get_polls_dir,
     get_raw_cache_dir,
     make_http_client,
+    stream_download_bytes,
 )
 from elecciones.ingest.elections import resolve_cpro_from_name, strip_accents
+from elecciones.ingest.party_registry import (
+    CIS_LABEL_TO_PARTY as CIS_LABEL_TO_PARTY,
+)
+from elecciones.ingest.party_registry import (
+    canon_cis_label,
+)
 from elecciones.schemas import (
     ALL_CPROS,
     ConstituenciesCatalog,
@@ -45,49 +58,23 @@ CIS_FALLBACK_XLSX_URL: Final[str] = (
     "https://www.cis.es/documents/d/cis/3584_multi_a-xlsx"
 )
 
-# Row labels in CIS #3584 Provincia / RV EG23 P5aR -> canonical 27-party IDs
-CIS_LABEL_TO_PARTY: Final[dict[str, str]] = {
-    "psoe": "PSOE",
-    "pp": "PP",
-    "vox": "VOX",
-    "frente amplio (cha-fa en aragon y comuns-fa en cataluna)": "FA",
-    "frente amplio": "FA",
-    "erc": "ERC",
-    "erc-podemos**": "ERC",
-    "eh bildu": "EH_BILDU",
-    "eh-bildu": "EH_BILDU",
-    "se acabo la fiesta": "SALF",
-    "salf": "SALF",
-    "podemos": "PODEMOS",
-    "compromis: front valencia": "COMPROMIS_FV",
-    "adelante andalucia": "ADELANTE",
-    "bng": "BNG",
-    "junts": "JUNTS",
-    "eaj-pnv": "PNV",
-    "upc (unidad del pueblo canario)": "UPC",
-    "upc": "UPC",
-    "upn-pp": "UPN_PP",
-    "pacma": "PACMA",
-    "ara mes-front ampli": "ARA_MES",
-    "coalicion canaria-municipalistas primero canarias": "CCA",
-    "cc-municipalistas primero canarias": "CCA",
-    "frente obrero": "FO",
-    "falange espanola de las jons": "OTROS",
-    "democracia 21": "OTROS",
-    "soria ya": "SORIA_YA",
-    "teruel existe": "TERUEL_EXISTE",
-    "geroa bai": "GEROA_BAI",
-    "escanos en blanco": "OTROS",
-    "drago canarias verdes": "OTROS",
-    "otro partido": "OTROS",
-    "otros partidos": "OTROS",
-    "en blanco": "BLANK",
-}
-
 
 def _norm_cis_label(raw: Any) -> str:
     txt = strip_accents(str(raw or "")).lower().strip()
     return re.sub(r"\s+", " ", txt)
+
+
+def _cis_float(val: Any) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else 0.0
+    s = str(val).strip()
+    if not s or s in {"-", "—", "–", "*"}:
+        return 0.0
+    fval = float(s.replace(",", "."))
+    return fval if math.isfinite(fval) else 0.0
 
 
 def ensure_cis_3584_xlsx(
@@ -108,28 +95,29 @@ def ensure_cis_3584_xlsx(
     download_url: str | None = None
     with make_http_client(timeout=60.0) as client:
         try:
-            idx_resp = client.get(CIS_AVANCE_INDEX_URL)
-            idx_resp.raise_for_status()
-            m = re.search(
-                r'href="([^"]*3584[^"]*multi[^"]*\.xlsx[^"]*|[^"]*3584_multi[^"]*)"',
-                idx_resp.text,
-                flags=re.I,
+            idx_bytes = stream_download_bytes(
+                client, CIS_AVANCE_INDEX_URL, max_bytes=10 * 1024 * 1024
             )
-            if m:
-                href = m.group(1)
-                download_url = (
-                    href
-                    if href.startswith("http")
-                    else f"https://www.cis.es{href}"
-                )
-        except Exception:
+            soup = BeautifulSoup(idx_bytes.decode("utf-8", errors="replace"), "lxml")
+            for a_tag in soup.find_all("a", href=True):
+                href = str(a_tag["href"]).strip()
+                if "3584" in href and ("multi" in href.lower() or "xlsx" in href.lower()):
+                    candidate = urllib.parse.urljoin(CIS_AVANCE_INDEX_URL, href)
+                    parsed = urllib.parse.urlparse(candidate)
+                    if (
+                        parsed.scheme == "https"
+                        and not parsed.username
+                        and not parsed.password
+                        and (parsed.hostname or "").lower() == "www.cis.es"
+                    ):
+                        download_url = candidate
+                        break
+        except (httpx.HTTPError, ValueError):
             download_url = None
 
         url_to_try = download_url or CIS_FALLBACK_XLSX_URL
-        resp = client.get(url_to_try)
-        resp.raise_for_status()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(resp.content)
+        xlsx_bytes = stream_download_bytes(client, url_to_try, max_bytes=25 * 1024 * 1024)
+    atomic_write_bytes(target, xlsx_bytes)
     return target
 
 
@@ -138,7 +126,7 @@ def parse_cis_3584_weights(wb: openpyxl.Workbook) -> dict[str, dict[str, Any]]:
     ws = wb["Tabla ponderaciones"]
     weights: dict[str, dict[str, Any]] = {}
     in_cuadro1 = False
-    for row in ws.iter_rows(min_row=1, max_row=75, values_only=True):
+    for row in ws.iter_rows(min_row=1, max_row=75, max_col=12, values_only=True):
         c0 = str(row[0] or "").strip() if len(row) > 0 else ""
         c1 = str(row[1] or "").strip() if len(row) > 1 else ""
         if "Cuadro 2" in c0 or "Cuadro 2" in c1:
@@ -150,10 +138,10 @@ def parse_cis_3584_weights(wb: openpyxl.Workbook) -> dict[str, dict[str, Any]]:
             cpro = f"{int(c0):02d}"
             weights[cpro] = {
                 "province": c1,
-                "n_designed": int(round(float(row[2] or 0))),
-                "n_realized": int(round(float(row[3] or 0))),
-                "pond_weight": float(row[4] or 1.0),
-                "error_pct": float(row[5] or 0.0),
+                "n_designed": round(_cis_float(row[2])),
+                "n_realized": round(_cis_float(row[3])),
+                "pond_weight": _cis_float(row[4] if row[4] is not None else 1.0),
+                "error_pct": _cis_float(row[5]),
             }
     if len(weights) != 52:
         raise SchemaValidationError(
@@ -167,19 +155,18 @@ def parse_cis_3584_headline(wb: openpyxl.Workbook) -> dict[str, dict[str, float]
     ws = wb["Estimación de Voto"]
     direct_census_pct: dict[str, float] = {}
     estimacion_valid_pct: dict[str, float] = {}
-    for row in ws.iter_rows(min_row=8, max_row=40, values_only=True):
+    for row in ws.iter_rows(min_row=8, max_row=45, max_col=10, values_only=True):
         label = str(row[0] or "").strip() if len(row) > 0 else ""
         if not label:
             continue
-        norm = _norm_cis_label(label)
-        pid = CIS_LABEL_TO_PARTY.get(norm)
-        if pid is None:
+        pid = canon_cis_label(label)
+        if pid in {"EXCLUDE", "BLANK"} or pid.startswith("UNPROCLAIMED:"):
             continue
         v_dir = row[1] if len(row) > 1 else None
         v_est = row[3] if len(row) > 3 else None
-        if isinstance(v_dir, (int, float)):
+        if isinstance(v_dir, (int, float)) and math.isfinite(float(v_dir)):
             direct_census_pct[pid] = direct_census_pct.get(pid, 0.0) + float(v_dir)
-        if isinstance(v_est, (int, float)):
+        if isinstance(v_est, (int, float)) and math.isfinite(float(v_est)):
             estimacion_valid_pct[pid] = estimacion_valid_pct.get(pid, 0.0) + float(v_est)
 
     if "PP" not in estimacion_valid_pct or "PSOE" not in estimacion_valid_pct:
@@ -191,11 +178,11 @@ def parse_cis_3584_headline(wb: openpyxl.Workbook) -> dict[str, dict[str, float]
 
 
 def _find_cis_question_block(
-    ws: openpyxl.worksheet.worksheet.Worksheet,
+    ws: Worksheet,
     header_hint: str,
 ) -> tuple[list[str], list[tuple[str, list[float]]], list[float]]:
     """Locate ``Pregunta 5aR`` table on ``Provincia`` or ``RV EG23`` sheet."""
-    all_rows = list(ws.iter_rows(min_row=1, values_only=True))
+    all_rows = list(ws.iter_rows(min_row=1, max_row=2000, max_col=80, values_only=True))
     p5_start: int | None = None
     for idx, row in enumerate(all_rows):
         txt = " ".join(str(x or "") for x in row[:3])
@@ -222,22 +209,27 @@ def _find_cis_question_block(
     if hdr_idx is None:
         raise SchemaValidationError(f"Could not locate column headers near row {p5_start}")
 
-    col_names = [str(x).strip() for x in all_rows[hdr_idx][1:] if x is not None and str(x).strip()]
-    n_cols = len(col_names)
+    col_pairs = [
+        (col_idx, str(x).strip())
+        for col_idx, x in enumerate(all_rows[hdr_idx][1:], start=1)
+        if x is not None and str(x).strip()
+    ]
+    col_names = [name for _, name in col_pairs]
+    col_indices = [idx for idx, _ in col_pairs]
 
     party_rows: list[tuple[str, list[float]]] = []
     n_row: list[float] = []
-    for k in range(hdr_idx + 1, min(len(all_rows), hdr_idx + 50)):
+    for k in range(hdr_idx + 1, min(len(all_rows), hdr_idx + 60)):
         r = all_rows[k]
-        lbl = str(r[0] or "").strip()
+        lbl = str(r[0] or "").strip() if r else ""
         if not lbl:
             if party_rows:
                 break
             continue
         if lbl == "(N)":
-            n_row = [float(r[1 + c] or 0.0) for c in range(n_cols)]
+            n_row = [_cis_float(r[c] if c < len(r) else None) for c in col_indices]
             break
-        vals = [float(r[1 + c] or 0.0) for c in range(n_cols)]
+        vals = [_cis_float(r[c] if c < len(r) else None) for c in col_indices]
         party_rows.append((lbl, vals))
 
     if not party_rows or not n_row:
@@ -270,19 +262,26 @@ def parse_cis_3584_provincial(
     for j, cpro in enumerate(col_cpros):
         raw_pct: dict[str, float] = {pid: 0.0 for pid in party_ids}
         for label, vals in party_rows:
-            norm = _norm_cis_label(label)
-            pid = CIS_LABEL_TO_PARTY.get(norm, "OTROS")
-            if pid == "BLANK" or pid not in raw_pct:
+            pid = canon_cis_label(label)
+            if pid in {"EXCLUDE", "BLANK"} or pid.startswith("UNPROCLAIMED:"):
+                continue
+            if pid not in raw_pct:
                 continue
             raw_pct[pid] += float(vals[j])
 
-        # Enforce strict BOE candidacy mask (e.g., PACMA/OTROS zeroed where not proclaimed)
+        # Enforce strict BOE candidacy mask + small Jeffreys prior on active proclaimed zero cells
+        active_pids = [pid for pid in party_ids if mask_map[pid][cpro] == 1]
+        jeffreys = 1e-4 / max(1, len(active_pids))
         masked_shares = {
-            pid: (raw_pct[pid] / 100.0 if mask_map[pid][cpro] == 1 else 0.0)
+            pid: (
+                ((raw_pct[pid] / 100.0) if raw_pct[pid] > 0.0 else jeffreys)
+                if mask_map[pid][cpro] == 1
+                else 0.0
+            )
             for pid in party_ids
         }
         tot = sum(masked_shares.values())
-        if tot <= 0.0:
+        if tot <= 0.0 or not math.isfinite(tot):
             raise SchemaValidationError(f"Zero total masked CIS share in cpro={cpro}")
         norm_shares = {pid: v / tot for pid, v in masked_shares.items()}
 
@@ -315,6 +314,7 @@ def compute_non_cis_national_consensus(
         if not p.is_cis
         and not is_benchmark_or_excluded_pollster(p.pollster)
         and p.fieldwork_end <= as_of
+        and (p.pub_date is None or p.pub_date <= as_of)
         and (as_of - p.fieldwork_end).days <= window_days
     ]
     if not eligible:
@@ -324,6 +324,7 @@ def compute_non_cis_national_consensus(
             if not p.is_cis
             and not is_benchmark_or_excluded_pollster(p.pollster)
             and p.fieldwork_end <= as_of
+            and (p.pub_date is None or p.pub_date <= as_of)
         ]
 
     overlap_u = compute_wave_overlap_penalties(eligible) if eligible else np.zeros(0)
@@ -337,6 +338,9 @@ def compute_non_cis_national_consensus(
         wt = recency * (n_eff / 31.6227766) * float(overlap_u[idx]) * partisan_factor
         for pid, val in poll.party_shares.items():
             if pid == "FA_FV":
+                for sub_pid, frac in (("FA", 0.78), ("COMPROMIS_FV", 0.22)):
+                    sums[sub_pid] = sums.get(sub_pid, 0.0) + wt * val * frac
+                    weights[sub_pid] = weights.get(sub_pid, 0.0) + wt
                 continue
             sums[pid] = sums.get(pid, 0.0) + wt * val
             weights[pid] = weights.get(pid, 0.0) + wt
@@ -347,6 +351,18 @@ def compute_non_cis_national_consensus(
         if pid in valid_ids and weights.get(pid, 0.0) > 0.0:
             consensus[pid] = s_val / weights[pid]
     return consensus
+
+
+_TERRITORIAL_PROTECTED_PARTIES: Final[frozenset[str]] = frozenset(
+    {
+        "UPC",
+        "ARA_MES",
+        "TERUEL_EXISTE",
+        "SORIA_YA",
+        "GEROA_BAI",
+        "ALHORA",
+    }
+)
 
 
 def debias_cis_provincial_ipf(
@@ -398,8 +414,6 @@ def debias_cis_provincial_ipf(
     cons = dict(national_consensus or {})
     target = raw_nat.copy()
 
-    # Keep micro-parties unpolled nationally at their empirical CIS baseline
-    # while anchoring national & main regional polled parties to consensus.
     pp_upn_raw = raw_nat[p_idx["PP"]] + raw_nat[p_idx["UPN_PP"]]
     if "PP" in cons and cons["PP"] > 0.0 and pp_upn_raw > 0.0:
         pp_share_of_duo = raw_nat[p_idx["PP"]] / pp_upn_raw
@@ -425,20 +439,23 @@ def debias_cis_provincial_ipf(
         if pid in cons and cons[pid] > 0.0 and raw_nat[p_idx[pid]] > 0.0:
             target[p_idx[pid]] = float(cons[pid])
 
-    # Zero any party that has 0 BOE support nationally (e.g. AC, CUP, UPL, ALHORA if absent in CIS)
+    # Zero any party that has 0 BOE support nationally (e.g. unproclaimed parties)
     for j in range(len(party_ids)):
         if raw_nat[j] <= 0.0:
             target[j] = 0.0
 
-    # Rescale un-overridden micro-parties slightly so sum(target) == 1.0 cleanly,
-    # keeping overridden polled parties exact up to minor residual renormalization.
-    overridden = {p_idx[p] for p in ("PP", "UPN_PP", *direct_override_parties) if p in p_idx}
-    overridden = {j for j in overridden if target[j] > 0.0}
-    other_idx = [j for j in range(len(party_ids)) if j not in overridden and target[j] > 0.0]
-    over_sum = float(target[list(overridden)].sum()) if overridden else 0.0
+    # Protect overridden polled parties + single-region territorial lists from nationwide scaling
+    protected = {
+        p_idx[p]
+        for p in ("PP", "UPN_PP", *direct_override_parties, *_TERRITORIAL_PROTECTED_PARTIES)
+        if p in p_idx
+    }
+    protected = {j for j in protected if target[j] > 0.0}
+    other_idx = [j for j in range(len(party_ids)) if j not in protected and target[j] > 0.0]
+    prot_sum = float(target[list(protected)].sum()) if protected else 0.0
     other_sum = float(target[other_idx].sum()) if other_idx else 0.0
-    if other_idx and other_sum > 0.0 and over_sum < 0.99:
-        scale_other = (1.0 - over_sum) / other_sum
+    if other_idx and other_sum > 0.0 and prot_sum < 0.99:
+        scale_other = (1.0 - prot_sum) / other_sum
         for j in other_idx:
             target[j] *= scale_other
     else:
@@ -486,9 +503,8 @@ def parse_cis_3584_rv_eg23(wb: openpyxl.Workbook) -> dict[str, Any]:
     raw_matrix: dict[str, dict[str, float]] = {col: {} for col in col_names}
 
     for label, vals in party_rows:
-        norm = _norm_cis_label(label)
-        dest_pid = CIS_LABEL_TO_PARTY.get(norm, "OTROS")
-        if dest_pid == "BLANK":
+        dest_pid = canon_cis_label(label)
+        if dest_pid in {"EXCLUDE", "BLANK"} or dest_pid.startswith("UNPROCLAIMED:"):
             continue
         for idx, origin in enumerate(col_names):
             raw_matrix[origin][dest_pid] = raw_matrix[origin].get(dest_pid, 0.0) + float(
@@ -805,13 +821,21 @@ def load_cis_3584_provincial(
             deb_s: dict[str, float] = {}
             for k, v in row.items():
                 if k.startswith("raw_"):
-                    raw_s[k[4:]] = float(v)
+                    val = float(v)
+                    if not (0.0 <= val <= 1.0):
+                        raise SchemaValidationError(f"Invalid CIS {k} value {v!r} in cpro={cpro}")
+                    raw_s[k[4:]] = val
                 elif k.startswith("debias_"):
-                    deb_s[k[7:]] = float(v)
-            if abs(sum(raw_s.values()) - 1.0) > 1e-6:
-                raise SchemaValidationError(f"CIS raw_shares sum != 1 in cpro={cpro}")
-            if abs(sum(deb_s.values()) - 1.0) > 1e-6:
-                raise SchemaValidationError(f"CIS debias_shares sum != 1 in cpro={cpro}")
+                    val = float(v)
+                    if not (0.0 <= val <= 1.0):
+                        raise SchemaValidationError(f"Invalid CIS {k} value {v!r} in cpro={cpro}")
+                    deb_s[k[7:]] = val
+            raw_tot = sum(raw_s.values())
+            deb_tot = sum(deb_s.values())
+            if not (abs(raw_tot - 1.0) <= 1e-6):
+                raise SchemaValidationError(f"CIS raw_shares sum != 1 in cpro={cpro}: {raw_tot}")
+            if not (abs(deb_tot - 1.0) <= 1e-6):
+                raise SchemaValidationError(f"CIS debias_shares sum != 1 in cpro={cpro}: {deb_tot}")
             out[cpro] = {
                 "cpro": cpro,
                 "constituency": row["constituency"],
