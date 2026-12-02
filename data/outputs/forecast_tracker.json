@@ -1,6 +1,6 @@
 {
   "metadata": {
-    "generated_at": "2026-12-02T11:27:11+01:00",
+    "generated_at": "2026-12-02T20:19:51+01:00",
     "as_of_date": "2026-12-02",
     "election_date": "2026-12-02",
     "n_sims": 50000,
@@ -8,7 +8,7 @@
     "engine": "ensemble",
     "exclude_cis_headline": false,
     "blackout_active": false,
-    "simulation_runtime_ms": 1251.85,
+    "simulation_runtime_ms": 1346.68,
     "n_polls_2026": 664,
     "cycle_id": "next",
     "tracker_mode": true,
