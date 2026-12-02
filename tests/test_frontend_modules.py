@@ -62,22 +62,29 @@ const classListProto = () => ({{
   contains(c) {{ return this._set.has(c); }},
 }});
 
-const makeEl = (id, text = "") => ({{
-  id,
-  textContent: text,
-  innerHTML: "",
-  value: "",
-  classList: classListProto(),
-  style: {{}},
-  attributes: {{}},
-  setAttribute(k, v) {{ this.attributes[k] = String(v); }},
-  setAttributeNS(_ns, k, v) {{ this.attributes[k] = String(v); }},
-  getAttribute(k) {{ return this.attributes[k] || null; }},
-  addEventListener() {{}},
-  appendChild() {{}},
-  querySelectorAll() {{ return []; }},
-  querySelector(sel) {{ return doc.getElementById("qs:" + sel); }},
-}});
+const allEls = [];
+const makeEl = (id, text = "") => {{
+  const el = {{
+    id,
+    textContent: text,
+    innerHTML: "",
+    value: "",
+    classList: classListProto(),
+    style: {{}},
+    attributes: {{}},
+    listeners: {{}},
+    children: [],
+    setAttribute(k, v) {{ this.attributes[k] = String(v); }},
+    setAttributeNS(_ns, k, v) {{ this.attributes[k] = String(v); }},
+    getAttribute(k) {{ return this.attributes[k] || null; }},
+    addEventListener(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+    appendChild(ch) {{ this.children.push(ch); }},
+    querySelectorAll() {{ return this._qsa || []; }},
+    querySelector(sel) {{ return doc.getElementById("qs:" + sel); }},
+  }};
+  allEls.push(el);
+  return el;
+}};
 
 const byId = new Map([
   ["elecciones-data", makeEl("elecciones-data", payloadStr)],
@@ -94,6 +101,7 @@ const byId = new Map([
 ]);
 
 const doc = {{
+  _allEls: allEls,
   getElementById(id) {{
     if (!byId.has(id)) byId.set(id, makeEl(id));
     return byId.get(id);
@@ -203,3 +211,68 @@ renderLiveStatusBadges(Date.parse("2026-12-01T10:00:00+01:00"));
 assert.equal(document.getElementById("archival-banner").classList.contains("visible"), true);
 """
     _run_node_vm_harness(tmp_path, payload_str, js_code, assertions_js)
+
+
+def test_frontend_dom_xss_sanitization_across_all_html_sinks(tmp_path: Path) -> None:
+    out_html = tmp_path / "dash_xss.html"
+    generate_dashboard(output_path=out_html)
+    payload_str, js_code = _extract_inline_payload_and_js(out_html.read_text(encoding="utf-8"))
+
+    assertions_js = r"""
+const xssTag = '<img src=x onerror="alert(1)">';
+const xssAttr = '"><svg onload=alert(1)>';
+
+// Poison DOM-parsed DATA fields and STATE values before re-rendering all views
+STATE.engine = xssTag;
+STATE.swings.PP = 1.0;
+DATA.national.seats.PP.median = xssTag;
+DATA.national.seats.PP.p10 = xssTag;
+DATA.national.seats.PP.seguros = xssTag;
+DATA.constituencies[0].seats_2026 = xssTag;
+DATA.constituencies[0].cpro = xssTag;
+if (DATA.battlegrounds && DATA.battlegrounds.length > 0) {
+  DATA.battlegrounds[0].seats_2026 = xssTag;
+}
+if (DATA.investiture && DATA.investiture.scenario_simulations) {
+  DATA.investiture.scenario_simulations.median_right_seats = xssTag;
+  DATA.investiture.scenario_simulations.p10_right_seats = xssTag;
+  DATA.investiture.scenario_simulations.scenarios[0].color = xssAttr;
+}
+if (DATA.investiture && DATA.investiture.majority_histogram) {
+  DATA.investiture.majority_histogram.categories[0].color = xssAttr;
+}
+
+// Attach hostile seat-dot element to hemicycle-svg to test showTip DOM attribute flow
+const badDot = document.createElement("circle");
+badDot.setAttribute("data-pid", xssTag);
+badDot.setAttribute("data-tier", xssTag);
+badDot.setAttribute("data-idx", xssTag);
+badDot.setAttribute("data-tot", xssTag);
+document.getElementById("hemicycle-svg")._qsa = [badDot];
+
+invalidateSolvedCache();
+refreshInteractiveScenarioViews();
+renderDistrictSelect();
+renderScenarioCards();
+renderInvestitureMcTable();
+
+// Fire mouseenter on seat-dot and cartogram tiles to exercise showTip()
+for (const fn of (badDot.listeners.mouseenter || [])) {
+  fn({ clientX: 100, clientY: 100 });
+}
+const grid = document.getElementById("cartogram-grid");
+for (const tile of grid.children) {
+  for (const fn of (tile.listeners.mouseenter || [])) {
+    fn({ clientX: 120, clientY: 120 });
+  }
+}
+
+for (const el of document._allEls) {
+  const html = String(el.innerHTML || "");
+  assert.ok(!html.includes('<img src=x'), `Unescaped <img> in element ${el.id}: ${html}`);
+  assert.ok(!html.includes('<svg onload='), `Unescaped <svg onload> in element ${el.id}: ${html}`);
+  assert.ok(!html.includes('onerror="alert(1)"'), `Unescaped onerror in element ${el.id}: ${html}`);
+}
+"""
+    _run_node_vm_harness(tmp_path, payload_str, js_code, assertions_js)
+

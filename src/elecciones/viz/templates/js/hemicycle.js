@@ -50,29 +50,29 @@
             const sObj = seatsMap[pid];
             const vs = vsMap[pid];
             if (!sObj || (sObj.p95 === 0 && vs.mean < 0.004)) continue;
-            tierSums.seg += sObj.seguros;
-            tierSums.prob += sObj.probables;
-            tierSums.jue += sObj.en_juego;
+            tierSums.seg += Number(sObj.seguros || 0);
+            tierSums.prob += Number(sObj.probables || 0);
+            tierSums.jue += Number(sObj.en_juego || 0);
             displayRows.push({
               pid,
-              vsMean: vs.mean,
-              vsP10: vs.p10,
-              vsP90: vs.p90,
-              sMean: sObj.mean,
-              sMed: sObj.median,
-              sP10: sObj.p10,
-              sP90: sObj.p90,
-              seg: sObj.seguros,
-              prob: sObj.probables,
-              jue: sObj.en_juego,
+              vsMean: Number(vs.mean || 0),
+              vsP10: Number(vs.p10 || 0),
+              vsP90: Number(vs.p90 || 0),
+              sMean: Number(sObj.mean || 0),
+              sMed: Number(sObj.median || 0),
+              sP10: Number(sObj.p10 || 0),
+              sP90: Number(sObj.p90 || 0),
+              seg: Number(sObj.seguros || 0),
+              prob: Number(sObj.probables || 0),
+              jue: Number(sObj.en_juego || 0),
             });
           }
           document.getElementById("nat-table-subtitle").textContent =
             `Monte Carlo ${fmtInt(DATA.metadata.n_sims)} tiradas · ${DATA.metadata.engine}`;
         } else {
           for (const pid of DATA.party_order) {
-            const sh = solvedState.natShares[pid] || 0;
-            const sc = solvedState.natSeats[pid] || 0;
+            const sh = Number(solvedState.natShares[pid] || 0);
+            const sc = Number(solvedState.natSeats[pid] || 0);
             if (sc === 0 && sh < 0.004) continue;
             tierSums.seg += sc;
             displayRows.push({
@@ -278,8 +278,8 @@
           el.addEventListener("mouseenter", evt => {
             const pid = el.getAttribute("data-pid");
             const tier = el.getAttribute("data-tier");
-            const idx = el.getAttribute("data-idx");
-            const tot = el.getAttribute("data-tot");
+            const idx = Number(el.getAttribute("data-idx") || 0);
+            const tot = Number(el.getAttribute("data-tot") || 0);
             showTip(evt, `<strong>${esc(pShort(pid))}</strong> (${esc(pMeta(pid).name)})<br>Escaño ${idx} de ${tot} · Nivel: <strong>${esc(tier)}</strong>`);
           });
           el.addEventListener("mouseleave", hideTip);
