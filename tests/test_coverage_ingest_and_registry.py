@@ -929,6 +929,78 @@ def test_build_congress_2026_from_rtve_and_tracker_config_coverage(tmp_path: Pat
         write_file=True,
     )
     assert len(out_26) == 52 and (elec_dir / "congress_2026_11.csv").is_file()
+    # Unchanged rewrite preserves existing CSV snapshot cleanly
+    snap_csv = elec_dir / "congress_2026_11.csv"
+    mtime_before = snap_csv.stat().st_mtime_ns
+    build_congress_2026_from_rtve(
+        offline=True,
+        raw_cache_dir=raw_cache,
+        elections_dir=elec_dir,
+        write_file=True,
+    )
+    assert snap_csv.stat().st_mtime_ns == mtime_before
+
+    # Online refresh path routed through real make_http_client (verifies RTVE host allowlist)
+    slug_links = [
+        f'<a href="/generales/2026/congreso/ccaa/prov-{cpro}/">p</a>'
+        for cpro, *_ in PROVINCE_SPECS
+    ]
+    slug_links.append('<a href="/generales/2026/congreso/ccaa/missing-404/">404</a>')
+    online_zonas = []
+    part_payloads: dict[str, dict[str, Any]] = {}
+    for idx, (cpro, name, *_rest) in enumerate(PROVINCE_SPECS):
+        norm_key = f"other-{cpro}" if idx == 0 else f"prov-{cpro}"
+        online_zonas.append(
+            {
+                **zonas[idx],
+                "nombre": name,
+                "nNormalizado": norm_key,
+            }
+        )
+        part_payloads[f"prov-{cpro}"] = {**part_by_cpro[cpro], "nombre": name}
+
+    def _rtve_handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if path.endswith("/generales/2026/congreso/"):
+            return httpx.Response(200, text="".join(slug_links))
+        if path.endswith("/2026-mapa.json"):
+            mapa_payload = {"mapa": {"zonas": [*online_zonas, {"id_provincia": 99}]}}
+            return httpx.Response(200, content=json.dumps(mapa_payload).encode())
+        if "missing-404" in path:
+            return httpx.Response(404, content=b"not found")
+        for slug_prov, pj in part_payloads.items():
+            if path.endswith(f"2026-participacion-ccaa-{slug_prov}.json"):
+                return httpx.Response(200, content=json.dumps(pj).encode())
+        return httpx.Response(404, content=b"not found")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "elecciones.ingest.elections.make_http_client",
+            lambda **kw: make_http_client(transport=httpx.MockTransport(_rtve_handler), **kw),
+        )
+        online_raw = tmp_path / "online_raw"
+        online_elec = tmp_path / "online_elec"
+        live_out = build_congress_2026_from_rtve(
+            offline=False,
+            refresh=True,
+            raw_cache_dir=online_raw,
+            elections_dir=online_elec,
+            write_file=True,
+        )
+        assert len(live_out) == 52
+        assert (online_raw / "rtve_2026" / "2026-mapa.json").is_file()
+
+        # Missing district raises SchemaValidationError
+        part_payloads.pop("prov-52")
+        with pytest.raises(SchemaValidationError, match="missing districts"):
+            build_congress_2026_from_rtve(
+                offline=False,
+                refresh=True,
+                raw_cache_dir=tmp_path / "incomplete_raw",
+                elections_dir=online_elec,
+                write_file=False,
+            )
+
     # Second call with snapshot present hits offline snapshot fast path
     reloaded = build_congress_2026_from_rtve(
         offline=True,

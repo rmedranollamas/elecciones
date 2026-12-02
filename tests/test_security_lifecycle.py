@@ -137,3 +137,44 @@ def test_load_calibrated_config_acyclic_import() -> None:
         text=True,
     )
     assert proc.returncode == 0
+
+
+def test_all_scrape_urls_approved_by_make_http_client_allowlist() -> None:
+    from urllib.parse import urlparse
+
+    import httpx
+
+    from elecciones.config import ALLOWED_SCRAPE_HOSTS, make_http_client
+    from elecciones.ingest.cis import CIS_AVANCE_INDEX_URL, CIS_FALLBACK_XLSX_URL
+    from elecciones.ingest.cross_check import BRUJULA_POLLS_URL
+    from elecciones.ingest.elections import (
+        BOE_URLS,
+        INFOELECTORAL_DAT_URLS,
+        RTVE_CONGRESS_2026_INDEX_URL,
+        RTVE_CONGRESS_2026_MAPA_URL,
+        RTVE_CONGRESS_2026_PARTICIPACION_BASE,
+    )
+
+    configured_urls = [
+        *BOE_URLS.values(),
+        *INFOELECTORAL_DAT_URLS.values(),
+        RTVE_CONGRESS_2026_INDEX_URL,
+        RTVE_CONGRESS_2026_MAPA_URL,
+        f"{RTVE_CONGRESS_2026_PARTICIPACION_BASE}/madrid/madrid/2026-participacion-madrid-madrid.json",
+        CIS_AVANCE_INDEX_URL,
+        CIS_FALLBACK_XLSX_URL,
+        BRUJULA_POLLS_URL,
+        "https://en.wikipedia.org/w/api.php?action=parse&page=Test&format=json",
+    ]
+    mock_transport = httpx.MockTransport(lambda _req: httpx.Response(200, content=b"ok"))
+    with make_http_client(transport=mock_transport) as client:
+        for url in configured_urls:
+            parsed = urlparse(url)
+            assert parsed.scheme == "https", f"Non-HTTPS scrape URL: {url}"
+            assert (parsed.hostname or "").lower() in ALLOWED_SCRAPE_HOSTS, (
+                f"Host {parsed.hostname!r} for {url} missing from ALLOWED_SCRAPE_HOSTS"
+            )
+            resp = client.get(url)
+            assert resp.status_code == 200
+        with pytest.raises(httpx.UnsupportedProtocol, match="unapproved host"):
+            client.get("https://evil.example.com/payload")

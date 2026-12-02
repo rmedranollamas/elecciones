@@ -25,10 +25,12 @@ from pathlib import Path
 from typing import Any, Final
 
 import defusedxml.ElementTree as ET
+import httpx
 
 from elecciones.config import (
     CONGRESS_TOTAL_SEATS,
     atomic_write_bytes,
+    atomic_write_text,
     get_elections_dir,
     get_metadata_dir,
     get_raw_cache_dir,
@@ -1361,12 +1363,15 @@ def _write_congress_csv(results: Sequence[ConstituencyElectionResult], out_path:
         *[f"votes_{p}" for p in party_order],
         *[f"seats_{p}" for p in party_order],
     ]
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in results:
-            writer.writerow(r.to_csv_row(party_order))
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for r in results:
+        writer.writerow(r.to_csv_row(party_order))
+    payload = buf.getvalue().encode("utf-8")
+    if out_path.is_file() and out_path.read_bytes() == payload:
+        return
+    atomic_write_bytes(out_path, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1920,6 +1925,64 @@ def _map_rtve_2026_party(siglas_n: str | None, cpro: str) -> str:
     return RTVE_2026_SIGLAS_N_TO_CANON.get(key, "OTROS")
 
 
+def _fetch_rtve_2026_bundle(
+    cache_dir: Path,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Download RTVE 2026-11 Congress mapa + 52-district participacion JSONs safely."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with make_http_client(timeout=30.0) as client:
+        idx_text = stream_download_bytes(
+            client, RTVE_CONGRESS_2026_INDEX_URL, max_bytes=10 * 1024 * 1024
+        ).decode("utf-8", errors="replace")
+        mapa_json: dict[str, Any] = json.loads(
+            stream_download_bytes(client, RTVE_CONGRESS_2026_MAPA_URL, max_bytes=10 * 1024 * 1024)
+        )
+        zonas = [z for z in mapa_json["mapa"]["zonas"] if int(z["id_provincia"]) != 99]
+        by_norm = {str(z["nNormalizado"]): z for z in zonas}
+
+        prov_slugs = sorted(
+            set(
+                re.findall(
+                    r"/generales/2026/congreso/([a-z0-9-]+/[a-z0-9-]+)/",
+                    idx_text,
+                )
+            )
+        )
+        part_by_cpro: dict[str, dict[str, Any]] = {}
+        for slug in prov_slugs:
+            ccaa, prov = slug.split("/")
+            u = (
+                f"{RTVE_CONGRESS_2026_PARTICIPACION_BASE}/{ccaa}/{prov}/"
+                f"2026-participacion-{ccaa}-{prov}.json"
+            )
+            try:
+                raw_part = stream_download_bytes(client, u, max_bytes=5 * 1024 * 1024)
+            except httpx.HTTPStatusError:
+                continue
+            pj = json.loads(raw_part)
+            z = by_norm.get(prov)
+            if z is None:
+                p_name = str(pj.get("nombre", "")).lower()
+                for zn in zonas:
+                    if str(zn.get("nombre", "")).lower() == p_name:
+                        z = zn
+                        break
+            if z is not None:
+                cpro = f"{int(z['id_provincia']):02d}"
+                part_by_cpro[cpro] = pj
+
+    if set(part_by_cpro.keys()) != set(ALL_CPROS):
+        missing = sorted(set(ALL_CPROS) - set(part_by_cpro.keys()))
+        raise SchemaValidationError(f"RTVE 2026-11 participacion missing districts: {missing}")
+
+    atomic_write_text(cache_dir / "2026-mapa.json", json.dumps(mapa_json, ensure_ascii=False))
+    atomic_write_text(
+        cache_dir / "2026-participacion-all.json",
+        json.dumps(part_by_cpro, ensure_ascii=False),
+    )
+    return mapa_json, part_by_cpro
+
+
 def build_congress_2026_from_rtve(
     *,
     offline: bool = False,
@@ -1941,55 +2004,7 @@ def build_congress_2026_from_rtve(
             raise FileNotFoundError(
                 f"Missing RTVE 2026-11 cache ({mapa_path}, {part_bundle_path}) in offline mode."
             )
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        with make_http_client(timeout=30.0) as client:
-            idx_resp = client.get(RTVE_CONGRESS_2026_INDEX_URL)
-            idx_resp.raise_for_status()
-            mapa_resp = client.get(RTVE_CONGRESS_2026_MAPA_URL)
-            mapa_resp.raise_for_status()
-            mapa_json = mapa_resp.json()
-            zonas = [z for z in mapa_json["mapa"]["zonas"] if int(z["id_provincia"]) != 99]
-            by_norm = {str(z["nNormalizado"]): z for z in zonas}
-
-            prov_slugs = sorted(
-                set(
-                    re.findall(
-                        r"/generales/2026/congreso/([a-z0-9-]+/[a-z0-9-]+)/",
-                        idx_resp.text,
-                    )
-                )
-            )
-            part_by_cpro: dict[str, dict[str, Any]] = {}
-            for slug in prov_slugs:
-                ccaa, prov = slug.split("/")
-                u = (
-                    f"{RTVE_CONGRESS_2026_PARTICIPACION_BASE}/{ccaa}/{prov}/"
-                    f"2026-participacion-{ccaa}-{prov}.json"
-                )
-                r = client.get(u)
-                if r.status_code != 200:
-                    continue
-                pj = r.json()
-                z = by_norm.get(prov)
-                if z is None:
-                    p_name = str(pj.get("nombre", "")).lower()
-                    for zn in zonas:
-                        if str(zn.get("nombre", "")).lower() == p_name:
-                            z = zn
-                            break
-                if z is not None:
-                    cpro = f"{int(z['id_provincia']):02d}"
-                    part_by_cpro[cpro] = pj
-
-            if set(part_by_cpro.keys()) != set(ALL_CPROS):
-                missing = sorted(set(ALL_CPROS) - set(part_by_cpro.keys()))
-                raise SchemaValidationError(
-                    f"RTVE 2026-11 participacion missing districts: {missing}"
-                )
-            mapa_path.write_text(json.dumps(mapa_json, ensure_ascii=False), encoding="utf-8")
-            part_bundle_path.write_text(
-                json.dumps(part_by_cpro, ensure_ascii=False), encoding="utf-8"
-            )
+        mapa_json, part_by_cpro = _fetch_rtve_2026_bundle(cache_dir)
     else:
         mapa_json = json.loads(mapa_path.read_text(encoding="utf-8"))
         part_by_cpro = json.loads(part_bundle_path.read_text(encoding="utf-8"))

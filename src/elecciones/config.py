@@ -36,6 +36,7 @@ ALLOWED_SCRAPE_HOSTS: Final[frozenset[str]] = frozenset(
         "www.cis.es",
         "brujula29n.com",
         "raw.githubusercontent.com",
+        "resultados-elecciones.rtve.es",
     }
 )
 
@@ -319,6 +320,7 @@ def make_http_client(
     timeout: float = 30.0,
     *,
     allowed_hosts: frozenset[str] = ALLOWED_SCRAPE_HOSTS,
+    transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
     """Create a hardened ``httpx.Client`` with HTTPS/allowlist enforcement and fail-closed CA."""
     import ssl
@@ -362,7 +364,8 @@ def make_http_client(
         timeout=timeout,
         follow_redirects=True,
         verify=ssl_ctx,
-        mounts=mounts or None,
+        transport=transport,
+        mounts=None if transport is not None else (mounts or None),
         trust_env=False,
         event_hooks={"request": [_validate_request]},
         headers={
