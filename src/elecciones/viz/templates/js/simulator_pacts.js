@@ -103,7 +103,8 @@
           btn.addEventListener("click", () => {
             const row = btn.closest(".pact-row");
             const pid = row.getAttribute("data-pid");
-            STATE.pactVotes[pid] = btn.getAttribute("data-v");
+            const v = btn.getAttribute("data-v");
+            STATE.pactVotes[pid] = (v === "yes" || v === "abs") ? v : "no";
             row.querySelectorAll(".tri-btn").forEach(b => b.classList.remove("active"));
             btn.classList.add("active");
             updateWhatIfAndPact();
@@ -237,10 +238,11 @@
         const inv = DATA.investiture || { first_ballot: {}, second_ballot: {} };
         const rows = [];
         for (const p of Object.values(inv.first_ballot || {})) {
-          rows.push(`<tr><td><span class="badge">1.ª &ge;176</span></td><td><strong>${esc(p.label)}</strong></td><td class="num"><strong>${(p.prob * 100).toFixed(1)}%</strong></td><td class="num">${p.median_seats} (${p.p10}–${p.p90})</td></tr>`);
+          rows.push(`<tr><td><span class="badge">1.ª &ge;176</span></td><td><strong>${esc(p.label)}</strong></td><td class="num"><strong>${(Number(p.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num">${Number(p.median_seats || 0)} (${Number(p.p10 || 0)}–${Number(p.p90 || 0)})</td></tr>`);
         }
         for (const s of Object.values(inv.second_ballot || {})) {
-          rows.push(`<tr><td><span class="badge" style="background:#eef2ff;">2.ª Sí&gt;No</span></td><td>${esc(s.label)}</td><td class="num"><strong>${(s.prob * 100).toFixed(1)}%</strong></td><td class="num">${s.median_margin >= 0 ? "+" : ""}${s.median_margin}</td></tr>`);
+          const medMargin = Number(s.median_margin || 0);
+          rows.push(`<tr><td><span class="badge" style="background:#eef2ff;">2.ª Sí&gt;No</span></td><td>${esc(s.label)}</td><td class="num"><strong>${(Number(s.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num">${medMargin >= 0 ? "+" : ""}${medMargin}</td></tr>`);
         }
         tbody.innerHTML = rows.join("");
       }

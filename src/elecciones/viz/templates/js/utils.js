@@ -17,7 +17,8 @@
         "PACMA", "FO", "ALHORA", "OTROS", "PNV", "JUNTS", "CCA", "UPN_PP", "PP", "VOX", "SALF", "AC"
       ];
 
-      const BASE_ENGINE = DATA.metadata.engine || "ensemble";
+      const ALLOWED_ENGINES = new Set(["ensemble", "kernel", "state_space"]);
+      const BASE_ENGINE = ALLOWED_ENGINES.has(DATA.metadata.engine) ? DATA.metadata.engine : "ensemble";
       const BASE_CIS = DATA.metadata.exclude_cis_headline ? "without" : "with";
       const SLIDER_PARTIES = [
         "PP", "PSOE", "VOX", "FA", "PODEMOS", "SALF",
@@ -77,7 +78,7 @@
       }
       function safeHex(hex, fallback = "#64748B") {
         const s = String(hex || "").trim();
-        return /^#[0-9A-Fa-f]{6}$/.test(s) ? s : fallback;
+        return /^#[0-9A-Fa-f]{6}$/.test(s) ? esc(s) : fallback;
       }
       function pMeta(pid) {
         return PARTY_META[pid] || { short_name: pid, name: pid, color: "#64748B", bloc: "other" };

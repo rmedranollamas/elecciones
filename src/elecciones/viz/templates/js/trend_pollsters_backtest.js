@@ -90,9 +90,9 @@
             if (STATE.hiddenTrendParties.has(pid) || !(pid in partyData)) continue;
             const py = yPos(val), col = pColor(pid);
             if (p.is_cis) {
-              html += `<polygon class="poll-pt" data-date="${esc(p.date)}" data-pollster="${esc(p.pollster)}" data-pid="${esc(pid)}" data-val="${val}" data-cis="1" points="${px.toFixed(1)},${(py - 4.2).toFixed(1)} ${(px + 4.2).toFixed(1)},${py.toFixed(1)} ${px.toFixed(1)},${(py + 4.2).toFixed(1)} ${(px - 4.2).toFixed(1)},${py.toFixed(1)}" fill="${col}" stroke="#111" stroke-width="0.9" fill-opacity="0.9" />`;
+              html += `<polygon class="poll-pt" data-date="${esc(p.date)}" data-pollster="${esc(p.pollster)}" data-pid="${esc(pid)}" data-val="${Number(val || 0)}" data-cis="1" points="${px.toFixed(1)},${(py - 4.2).toFixed(1)} ${(px + 4.2).toFixed(1)},${py.toFixed(1)} ${px.toFixed(1)},${(py + 4.2).toFixed(1)} ${(px - 4.2).toFixed(1)},${py.toFixed(1)}" fill="${col}" stroke="#111" stroke-width="0.9" fill-opacity="0.9" />`;
             } else {
-              html += `<circle class="poll-pt" data-date="${esc(p.date)}" data-pollster="${esc(p.pollster)}" data-pid="${esc(pid)}" data-val="${val}" data-cis="0" cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${isCompact ? 2.9 : 2.7}" fill="${col}" fill-opacity="0.58" />`;
+              html += `<circle class="poll-pt" data-date="${esc(p.date)}" data-pollster="${esc(p.pollster)}" data-pid="${esc(pid)}" data-val="${Number(val || 0)}" data-cis="0" cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${isCompact ? 2.9 : 2.7}" fill="${col}" fill-opacity="0.58" />`;
             }
           }
         }

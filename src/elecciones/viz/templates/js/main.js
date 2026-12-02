@@ -107,7 +107,9 @@
 
       document.querySelectorAll("#engine-toggle .seg-btn").forEach(btn => {
         btn.addEventListener("click", () => {
-          STATE.engine = btn.getAttribute("data-engine");
+          const eng = btn.getAttribute("data-engine");
+          if (!ALLOWED_ENGINES.has(eng)) return;
+          STATE.engine = eng;
           syncModeButtons();
           invalidateSolvedCache();
           renderWhatIfSliders();
@@ -117,7 +119,7 @@
 
       document.querySelectorAll("#cis-toggle .seg-btn").forEach(btn => {
         btn.addEventListener("click", () => {
-          STATE.cis = btn.getAttribute("data-cis");
+          STATE.cis = btn.getAttribute("data-cis") === "without" ? "without" : "with";
           syncModeButtons();
           invalidateSolvedCache();
           renderWhatIfSliders();
@@ -140,7 +142,8 @@
 
       document.querySelectorAll("#map-mode-toggle .seg-btn").forEach(btn => {
         btn.addEventListener("click", () => {
-          STATE.mapMode = btn.getAttribute("data-mapmode");
+          const mm = btn.getAttribute("data-mapmode");
+          STATE.mapMode = (mm === "margin" || mm === "en_juego") ? mm : "winner";
           document.querySelectorAll("#map-mode-toggle .seg-btn").forEach(b => b.classList.toggle("active", b === btn));
           renderCartogram();
         });

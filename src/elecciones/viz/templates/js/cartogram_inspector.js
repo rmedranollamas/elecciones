@@ -17,7 +17,7 @@
       }
 
       function getDistrictEnJuegoCount(con) {
-        if (typeof con.en_juego_count === "number") return con.en_juego_count;
+        if (typeof con.en_juego_count === "number") return Number(con.en_juego_count);
         if (Array.isArray(con.seat_slots)) {
           return con.seat_slots.filter(s => s.tier === "en_juego").length;
         }
@@ -128,7 +128,7 @@
           div.innerHTML = `
             <div class="tile-name">${esc(meta.short_name || con.name)}</div>
             <div class="tile-bottom">
-              <span class="tile-seats">${con.seats_2026}</span>
+              <span class="tile-seats">${Number(con.seats_2026 || 0)}</span>
               <span class="tile-tag">${esc(tagText)}</span>
             </div>
           `;
@@ -145,7 +145,7 @@
             }
           });
           div.addEventListener("mouseenter", evt => {
-            showTip(evt, `<strong>${esc(con.name)} (${con.cpro})</strong> · ${con.seats_2026} escaños<br>Líder: <strong>${esc(pShort(winnerId))}</strong> (${fmtPct(topParty ? topParty[1].vote_share_mean : 0, 1)})<br>Margen último escaño: ${gapPp.toFixed(2)} pp${activeState.isModified ? " · Simulado" : ` · ${enJuego} en juego`}`);
+            showTip(evt, `<strong>${esc(con.name)} (${esc(con.cpro)})</strong> · ${Number(con.seats_2026 || 0)} escaños<br>Líder: <strong>${esc(pShort(winnerId))}</strong> (${fmtPct(topParty ? topParty[1].vote_share_mean : 0, 1)})<br>Margen último escaño: ${gapPp.toFixed(2)} pp${activeState.isModified ? " · Simulado" : ` · ${Number(enJuego || 0)} en juego`}`);
           });
           div.addEventListener("mouseleave", hideTip);
           grid.appendChild(div);
@@ -160,7 +160,7 @@
         tbody.innerHTML = rows.map(b => `
           <tr class="clickable" data-cpro="${esc(b.cpro)}" tabindex="0" role="button">
             <td><strong>${esc(b.name)}</strong></td>
-            <td class="num">${b.seats_2026}</td>
+            <td class="num">${Number(b.seats_2026 || 0)}</td>
             <td><span class="party-chip"><span class="dot" style="background:${pColor(b.holder)}"></span>${esc(pShort(b.holder))}</span></td>
             <td><span class="party-chip"><span class="dot" style="background:${pColor(b.challenger)}"></span>${esc(pShort(b.challenger))}</span></td>
             <td class="num"><strong>+${Number(b.vote_gap_pp).toFixed(2)}</strong></td>
@@ -185,7 +185,7 @@
         if (!sel) return;
         const sorted = [...(DATA.constituencies || [])].sort((a, b) => a.name.localeCompare(b.name, "es"));
         sel.innerHTML = sorted.map(c =>
-          `<option value="${esc(c.cpro)}"${c.cpro === STATE.selectedCpro ? " selected" : ""}>${esc(c.name)} (${c.seats_2026} esc.)</option>`
+          `<option value="${esc(c.cpro)}"${c.cpro === STATE.selectedCpro ? " selected" : ""}>${esc(c.name)} (${Number(c.seats_2026 || 0)} esc.)</option>`
         ).join("");
         sel.value = STATE.selectedCpro;
       }
@@ -226,6 +226,12 @@
         const tbody = document.querySelector("#insp-party-table tbody");
         tbody.innerHTML = entries.map(([pid, pr]) => {
           const belowBarrier = !isCity && pr.vote_share_mean < 0.03;
+          const sMed = Number(pr.seats_median || 0);
+          const sP10 = Number(pr.seats_p10 || 0);
+          const sP90 = Number(pr.seats_p90 || 0);
+          const sSeg = Number(pr.seguros || 0);
+          const sProb = Number(pr.probables || 0);
+          const sJue = Number(pr.en_juego || 0);
           return `
             <tr style="${belowBarrier ? "opacity:0.65;" : ""}">
               <td>
@@ -233,9 +239,9 @@
                 ${belowBarrier ? '<span class="muted" style="font-size:10.5px;">(&lt;3%)</span>' : ""}
               </td>
               <td class="num">${det ? `<strong>${fmtPct(pr.vote_share_mean, 1)}</strong> <span class="vote-range-sub">(sim.)</span>` : `<strong>${fmtPct(pr.vote_share_mean, 1)}</strong> <span class="vote-range-sub">(${fmtPct(pr.vote_share_p10, 1)}–${fmtPct(pr.vote_share_p90, 1)})</span>`}</td>
-              <td class="num"><strong>${det ? pr.seats_median : fmtNum(pr.seats_mean, 2)}</strong></td>
-              <td class="num">${det ? pr.seats_median : `${pr.seats_p10}–${pr.seats_p90}`}</td>
-              <td class="num">${det ? `${pr.seguros} / — / —` : `${pr.seguros} / ${pr.probables} / ${pr.en_juego}`}</td>
+              <td class="num"><strong>${det ? sMed : fmtNum(pr.seats_mean, 2)}</strong></td>
+              <td class="num">${det ? sMed : `${sP10}–${sP90}`}</td>
+              <td class="num">${det ? `${sSeg} / — / —` : `${sSeg} / ${sProb} / ${sJue}`}</td>
             </tr>
           `;
         }).join("");
