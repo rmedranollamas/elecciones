@@ -35,8 +35,8 @@
         if (!svg) return;
         const isCompact = (typeof window !== "undefined" && Number(window.innerWidth || 1280) <= 620);
         const W = isCompact ? 540 : 920, H = isCompact ? 300 : 330;
-        const padL = isCompact ? 38 : 46, padR = isCompact ? 16 : 24, padT = 18, padB = 34;
-        const axisFont = isCompact ? 12.5 : 11;
+        const padL = isCompact ? 42 : 46, padR = isCompact ? 16 : 24, padT = 18, padB = 34;
+        const axisFont = isCompact ? 14 : 11;
         if (typeof svg.setAttribute === "function") svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
         if (!dates.length) {
           svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="#5f5a55">Sin serie histórica suficiente</text>`;

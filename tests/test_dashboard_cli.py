@@ -62,6 +62,17 @@ def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) ->
     assert 'id="pollster-table"' in text
     assert 'id="bt-models-table"' in text
 
+    # Responsive KPI 2-column breakpoint must appear after base 4-column .kpi-grid rule
+    m_kpi_4 = re.search(r"\.kpi-grid\s*\{[^}]*repeat\(4,\s*minmax\(0,\s*1fr\)\)", text)
+    m_kpi_2 = re.search(
+        r"@media\s*\(max-width:\s*980px\)\s*\{\s*\.kpi-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)",
+        text,
+    )
+    assert m_kpi_4 is not None and m_kpi_2 is not None
+    assert m_kpi_4.start() < m_kpi_2.start()
+    assert ".mc-round-badge" in text
+    assert "#investiture-mc-table tbody td.mc-ballot-cell" in text
+
     # Embedded JSON payload passes strict parse cleanly and contains all 52 districts
     match = re.search(
         r'<script id="elecciones-data" type="application/json">(.*?)</script>',
@@ -274,6 +285,10 @@ const hasCardParts = baseScenCards.includes("Escenario 1. Un Gobierno de la izqu
   && baseScenCards.includes("Otra simulación (1/5)");
 if (!hasCardParts) {{
   throw new Error("Scenario cards missing expected title, majority line, or draw switcher");
+}}
+const invTableHtml = getEl("inv-tbody").innerHTML;
+if (!invTableHtml.includes("mc-round-badge") || !invTableHtml.includes("mc-range")) {{
+  throw new Error("Investiture MC table missing mc-round-badge or mc-range classes");
 }}
 tabBtns[1].click(); // Switch to Escenarios y Mayorías tab
 const escTabOk = tabBtns[1].classList.contains("active")

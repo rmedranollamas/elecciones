@@ -211,7 +211,7 @@
         const runnersHtml = (lsb.runners_up || []).map(r => `
           <span class="runner-chip">
             <span class="dot" style="background:${pColor(r.party)}"></span>
-            <strong>${esc(pShort(r.party))}</strong>: +${Number(r.vote_gap_pp).toFixed(2)} pp (${fmtInt(r.vote_gap_abs)} votos)
+            <strong>${esc(pShort(r.party))}:</strong> +${Number(r.vote_gap_pp).toFixed(2)} pp (${fmtInt(r.vote_gap_abs)} votos)
           </span>
         `).join(" ") || "<span>Sin aspirantes próximos</span>";
 

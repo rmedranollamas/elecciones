@@ -89,7 +89,7 @@
           return `
             <div class="pact-row" data-pid="${esc(pid)}">
               <span class="party-chip"><span class="dot" style="background:${pColor(pid)}"></span>${esc(pShort(pid))}</span>
-              <span class="muted tabular" id="pact-seat-cnt-${esc(pid)}" style="font-size:12px;margin-left:auto;">—</span>
+              <span class="muted tabular pact-seat-cnt" id="pact-seat-cnt-${esc(pid)}">—</span>
               <div class="tri-pill">
                 <button type="button" class="tri-btn yes ${st === "yes" ? "active" : ""}" data-v="yes">Sí</button>
                 <button type="button" class="tri-btn abs ${st === "abs" ? "active" : ""}" data-v="abs">Abst</button>
@@ -238,11 +238,14 @@
         const inv = DATA.investiture || { first_ballot: {}, second_ballot: {} };
         const rows = [];
         for (const p of Object.values(inv.first_ballot || {})) {
-          rows.push(`<tr><td><span class="badge">1.ª &ge;176</span></td><td><strong>${esc(p.label)}</strong></td><td class="num"><strong>${(Number(p.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num">${Number(p.median_seats || 0)} (${Number(p.p10 || 0)}–${Number(p.p90 || 0)})</td></tr>`);
+          const med = Number(p.median_seats || 0);
+          const p10 = Number(p.p10 || 0);
+          const p90 = Number(p.p90 || 0);
+          rows.push(`<tr><td class="mc-ballot-cell"><span class="badge mc-round-badge mc-round-1">1.ª &ge;176</span></td><td class="mc-scen-cell"><strong>${esc(p.label)}</strong></td><td class="num mc-prob-cell"><strong>${(Number(p.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num mc-med-cell"><strong>${med}</strong> <span class="mc-range">(${p10}–${p90})</span></td></tr>`);
         }
         for (const s of Object.values(inv.second_ballot || {})) {
           const medMargin = Number(s.median_margin || 0);
-          rows.push(`<tr><td><span class="badge" style="background:#eef2ff;">2.ª Sí&gt;No</span></td><td>${esc(s.label)}</td><td class="num"><strong>${(Number(s.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num">${medMargin >= 0 ? "+" : ""}${medMargin}</td></tr>`);
+          rows.push(`<tr><td class="mc-ballot-cell"><span class="badge mc-round-badge mc-round-2">2.ª Sí&gt;No</span></td><td class="mc-scen-cell">${esc(s.label)}</td><td class="num mc-prob-cell"><strong>${(Number(s.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num mc-med-cell"><strong>${medMargin >= 0 ? "+" : ""}${medMargin}</strong></td></tr>`);
         }
         tbody.innerHTML = rows.join("");
       }

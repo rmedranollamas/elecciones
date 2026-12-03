@@ -43,9 +43,12 @@
       color: var(--ink-muted);
       font-weight: 700;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 6px;
       line-height: 1.25;
+    }
+    .kpi-label .dot {
+      margin-top: 2px;
     }
     .kpi-val {
       font-family: var(--font-serif);
@@ -88,7 +91,12 @@
     }
     #national-table th,
     #national-table td {
-      padding: 7px 6px;
+      padding: 7px 5px;
+    }
+    #bt-models-table td.num,
+    #bt-elections-table td.num,
+    #battlegrounds-table td.num {
+      white-space: nowrap;
     }
     th {
       font-size: 11px;
@@ -106,6 +114,25 @@
     tr:last-child td { border-bottom: 0; }
     tr.clickable { cursor: pointer; }
     tr.clickable:hover td { background: #f8f6f0; }
+
+    .mc-round-badge {
+      white-space: nowrap;
+      flex-shrink: 0;
+      font-size: 10.5px;
+      padding: 2px 7px;
+      letter-spacing: 0.02em;
+    }
+    .mc-round-2 {
+      background: #eef2ff;
+      border-color: #c7d2fe;
+      color: #3730a3;
+    }
+    .mc-range {
+      color: var(--ink-muted);
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+    .show-sm { display: none; }
 
     .party-chip {
       display: inline-flex;
@@ -134,10 +161,10 @@
       height: 8px;
       background: #ece8df;
       border-radius: 999px;
-      width: 58px;
+      width: 44px;
       display: inline-block;
       vertical-align: middle;
-      margin-left: 5px;
+      margin-left: 4px;
     }
     .range-band {
       position: absolute;
@@ -400,6 +427,17 @@
       border-bottom: 1px solid var(--border-soft);
       font-size: 13px;
       gap: 8px;
+    }
+    .pact-row .party-chip {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .pact-seat-cnt {
+      font-size: 12px;
+      margin-left: auto;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .pact-row:last-child { border-bottom: 0; }
     .tri-pill {

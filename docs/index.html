@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-tFkAM5LPhY9z3pbduiWi4UVOChPi+DDUNs0vpey/v6Q='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ZMEhy6x9EpjRTVXHA8v6M9SFUX44oEIa2hDWnquN7ck='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
   <meta name="description" content="Tracker electoral continuo del Congreso de España (XVI Legislatura, base 29-N 2026): 50.000 simulaciones Monte Carlo, IPF provincial sobre resultados 29-N, D'Hondt LOREG Art. 163 e investidura Art. 99 CE." />
   <title>Tracker Electoral España · Congreso de los Diputados (Base 29-N)</title>
   <meta name="theme-color" content="#faf9f5" />
@@ -392,7 +392,6 @@
     }
     @media (max-width: 980px) {
       .grid-2, .grid-2-eq { grid-template-columns: minmax(0, 1fr); }
-      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
 
     footer {
@@ -454,9 +453,12 @@
       color: var(--ink-muted);
       font-weight: 700;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 6px;
       line-height: 1.25;
+    }
+    .kpi-label .dot {
+      margin-top: 2px;
     }
     .kpi-val {
       font-family: var(--font-serif);
@@ -499,7 +501,12 @@
     }
     #national-table th,
     #national-table td {
-      padding: 7px 6px;
+      padding: 7px 5px;
+    }
+    #bt-models-table td.num,
+    #bt-elections-table td.num,
+    #battlegrounds-table td.num {
+      white-space: nowrap;
     }
     th {
       font-size: 11px;
@@ -517,6 +524,25 @@
     tr:last-child td { border-bottom: 0; }
     tr.clickable { cursor: pointer; }
     tr.clickable:hover td { background: #f8f6f0; }
+
+    .mc-round-badge {
+      white-space: nowrap;
+      flex-shrink: 0;
+      font-size: 10.5px;
+      padding: 2px 7px;
+      letter-spacing: 0.02em;
+    }
+    .mc-round-2 {
+      background: #eef2ff;
+      border-color: #c7d2fe;
+      color: #3730a3;
+    }
+    .mc-range {
+      color: var(--ink-muted);
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+    .show-sm { display: none; }
 
     .party-chip {
       display: inline-flex;
@@ -545,10 +571,10 @@
       height: 8px;
       background: #ece8df;
       border-radius: 999px;
-      width: 58px;
+      width: 44px;
       display: inline-block;
       vertical-align: middle;
-      margin-left: 5px;
+      margin-left: 4px;
     }
     .range-band {
       position: absolute;
@@ -812,6 +838,17 @@
       font-size: 13px;
       gap: 8px;
     }
+    .pact-row .party-chip {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .pact-seat-cnt {
+      font-size: 12px;
+      margin-left: auto;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
     .pact-row:last-child { border-bottom: 0; }
     .tri-pill {
       display: inline-flex;
@@ -985,17 +1022,20 @@
     }
     .maj-row-title {
       display: inline-flex;
-      align-items: center;
-      gap: 7px;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 2px 7px;
       font-size: 13px;
       font-weight: 700;
       color: var(--ink);
+      min-width: 0;
     }
     .maj-swatch {
       width: 14px;
       height: 5px;
       border-radius: 2px;
       flex-shrink: 0;
+      align-self: center;
     }
     .maj-row-prob {
       font-size: 14.5px;
@@ -1132,9 +1172,8 @@
       line-height: 1.24;
       color: var(--ink);
       display: flex;
-      align-items: center;
-      gap: 7px;
-      flex-wrap: wrap;
+      align-items: flex-start;
+      gap: 8px;
     }
     .scen-title-bar {
       display: inline-block;
@@ -1142,6 +1181,7 @@
       height: 17px;
       border-radius: 2px;
       flex-shrink: 0;
+      margin-top: 2px;
     }
     .scen-card-sub {
       margin: 4px 0 0;
@@ -1251,6 +1291,10 @@
     }
     .scen-guide-list li + li { margin-top: 5px; }
     .scen-guide-list strong { color: var(--ink); }    /* Mobile & Tablet Responsive Refinement */
+    @media (max-width: 980px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
     @media (max-width: 768px) {
       .freshness-bar {
         grid-template-columns: minmax(0, 1fr);
@@ -1284,6 +1328,7 @@
 
     @media (max-width: 640px) {
       .hide-sm { display: none !important; }
+      .show-sm { display: inline !important; }
       .masthead { padding: 12px 14px 14px; }
       .masthead-top { gap: 6px 8px; padding-bottom: 8px; margin-bottom: 10px; }
       .badge { font-size: 10px; padding: 2px 7px; }
@@ -1291,9 +1336,18 @@
       .container { padding: 14px 14px 44px; }
       footer { padding: 16px 14px; }
       .card { padding: 13px 13px; }
-      .kpi-card { padding: 11px 12px; }
+      .kpi-card {
+        padding: 11px 12px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+      }
       .kpi-grid { gap: 9px; }
       .kpi-label { font-size: 10px; }
+      .kpi-val {
+        font-size: clamp(1.18rem, 5.1vw, 1.45rem);
+        margin: 4px 0 3px;
+      }
       .kpi-sub { font-size: 11px; }
       .masthead-sub { font-size: 0.87rem; }
       .control-bar { width: 100%; }
@@ -1319,6 +1373,91 @@
         margin-left: 0;
         line-height: 1.2;
       }
+      #whatif-table th,
+      #whatif-table td {
+        padding: 6px 4px;
+      }
+      #whatif-table th {
+        white-space: normal;
+        line-height: 1.15;
+        font-size: 9.5px;
+      }
+      #whatif-table td {
+        font-size: 11.5px;
+      }
+      #investiture-mc-table {
+        display: block;
+      }
+      #investiture-mc-table thead,
+      #investiture-mc-table tbody {
+        display: block;
+        width: 100%;
+      }
+      #investiture-mc-table thead tr {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 52px 72px;
+        gap: 0 8px;
+        align-items: center;
+        background: var(--bg-subtle);
+        border-bottom: 1px solid var(--border);
+        padding: 6px 4px;
+      }
+      #investiture-mc-table thead th {
+        border: 0;
+        background: transparent;
+        padding: 0;
+      }
+      #investiture-mc-table thead th:first-child {
+        display: none;
+      }
+      #investiture-mc-table tbody tr {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 52px 72px;
+        grid-template-rows: auto auto;
+        gap: 3px 8px;
+        align-items: center;
+        padding: 9px 4px;
+        border-bottom: 1px solid var(--border-soft);
+      }
+      #investiture-mc-table tbody tr:last-child {
+        border-bottom: 0;
+      }
+      #investiture-mc-table tbody td {
+        border: 0;
+        padding: 0;
+        min-width: 0;
+      }
+      #investiture-mc-table tbody td.mc-ballot-cell {
+        grid-column: 1;
+        grid-row: 1;
+      }
+      #investiture-mc-table tbody td.mc-scen-cell {
+        grid-column: 1;
+        grid-row: 2;
+        font-size: 12.5px;
+        line-height: 1.35;
+      }
+      #investiture-mc-table tbody td.mc-prob-cell {
+        grid-column: 2;
+        grid-row: 1 / span 2;
+        align-self: center;
+        font-size: 12.5px;
+      }
+      #investiture-mc-table tbody td.mc-med-cell {
+        grid-column: 3;
+        grid-row: 1 / span 2;
+        align-self: center;
+        font-size: 12.5px;
+        line-height: 1.25;
+      }
+      #investiture-mc-table .mc-round-badge {
+        font-size: 9.5px;
+        padding: 2px 6px;
+      }
+      #investiture-mc-table .mc-range {
+        display: block;
+        font-size: 10.5px;
+      }
       .inspector-meta { text-align: left; }
       .legend-row { font-size: 11.5px; }
       .btn-outline { font-size: 11.5px; padding: 6px 9px; }
@@ -1334,6 +1473,11 @@
       .container { padding: 12px 12px 40px; }
       .pact-result-grid { grid-template-columns: minmax(0, 1fr); }
       .tri-btn { padding: 5px 7px; font-size: 11px; }
+      #investiture-mc-table thead tr,
+      #investiture-mc-table tbody tr {
+        grid-template-columns: minmax(0, 1fr) 48px 66px;
+        gap: 3px 6px;
+      }
     }  </style>
 </head>
 <body>
@@ -1465,6 +1609,7 @@
               <h3 class="card-title" style="margin-bottom:8px;">Proyección Nacional de Votos y Escaños</h3>
               <span class="muted tabular" style="font-size:12px;" id="nat-table-subtitle">Monte Carlo 50.000 tiradas</span>
             </div>
+            <div class="table-scroll-hint">Desliza horizontalmente para ver todas las columnas →</div>
             <div class="table-wrap">
               <table id="national-table" class="sticky-col-table">
                 <thead>
@@ -1629,6 +1774,7 @@
 
             <div id="insp-battle-box" class="battle-box"></div>
 
+            <div class="table-scroll-hint">Desliza horizontalmente para ver todas las columnas →</div>
             <div class="table-wrap">
               <table id="insp-party-table" class="sticky-col-table">
                 <thead>
@@ -1676,7 +1822,7 @@
                       <th class="num">Voto Base</th>
                       <th class="num">Voto Sim.</th>
                       <th class="num">Esc. Sim.</th>
-                      <th class="num">Diferencia</th>
+                      <th class="num"><span class="hide-sm">Diferencia</span><span class="show-sm">Dif.</span></th>
                     </tr>
                   </thead>
                   <tbody></tbody>
@@ -3276,25 +3422,25 @@
 
       function buildDumbbellSvg(scenVotePct, baseVotePct, accentColor) {
         const safeAccent = safeHex(accentColor);
-        const W = 460, H = 56, trackL = 138, trackR = 442;
+        const W = 460, H = 60, trackL = 144, trackR = 442;
         const minV = Math.min(37, Math.floor(Math.min(scenVotePct, baseVotePct)) - 3);
         const maxV = Math.max(58, Math.ceil(Math.max(scenVotePct, baseVotePct)) + 3);
         const xOf = v => trackL + ((v - minV) / Math.max(8, maxV - minV)) * (trackR - trackL);
-        const sx = xOf(scenVotePct), bx = xOf(baseVotePct), midY = 36;
-        const closeDots = Math.abs(sx - bx) < 76, scenOnLeft = sx <= bx;
+        const sx = xOf(scenVotePct), bx = xOf(baseVotePct), midY = 39;
+        const closeDots = Math.abs(sx - bx) < 82, scenOnLeft = sx <= bx;
         const scenTxtAnchor = closeDots ? (scenOnLeft ? "end" : "start") : "middle";
         const baseTxtAnchor = closeDots ? (scenOnLeft ? "start" : "end") : "middle";
-        const scenLblX = closeDots ? (scenOnLeft ? sx - 9 : sx + 9) : Math.max(trackL + 22, Math.min(trackR - 22, sx));
-        const baseLblX = closeDots ? (scenOnLeft ? bx + 9 : bx - 9) : Math.max(trackL + 22, Math.min(trackR - 22, bx));
+        const scenLblX = closeDots ? (scenOnLeft ? sx - 9 : sx + 9) : Math.max(trackL + 24, Math.min(trackR - 24, sx));
+        const baseLblX = closeDots ? (scenOnLeft ? bx + 9 : bx - 9) : Math.max(trackL + 24, Math.min(trackR - 24, bx));
 
         let html = `<svg class="scen-dumbbell-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Comparativa de voto PP y Vox: escenario ${scenVotePct.toFixed(1)}% frente a encuestas ${baseVotePct.toFixed(1)}%">`;
-        html += `<text x="0" y="${midY + 4}" font-size="12.5" font-weight="800" fill="#141311">PP y Vox <tspan font-weight="500" fill="#57534e">(voto)</tspan></text>`;
+        html += `<text x="0" y="${midY + 4}" font-size="13.5" font-weight="800" fill="#141311">PP y Vox <tspan font-weight="500" fill="#57534e">(voto)</tspan></text>`;
         html += `<line x1="${trackL}" y1="${midY}" x2="${trackR}" y2="${midY}" stroke="#ebe6dc" stroke-width="2" stroke-linecap="round" />`;
         html += `<line x1="${Math.min(sx, bx).toFixed(1)}" y1="${midY}" x2="${Math.max(sx, bx).toFixed(1)}" y2="${midY}" stroke="${safeAccent}" stroke-opacity="0.5" stroke-width="3.5" stroke-linecap="round" />`;
-        html += `<text x="${scenLblX.toFixed(1)}" y="12" text-anchor="${scenTxtAnchor}" font-size="10.5" font-weight="700" fill="#141311">escenario</text>`;
-        html += `<text x="${scenLblX.toFixed(1)}" y="25" text-anchor="${scenTxtAnchor}" font-size="12" font-weight="800" fill="${safeAccent}" class="tabular">${scenVotePct.toFixed(1)}%</text>`;
-        html += `<text x="${baseLblX.toFixed(1)}" y="12" text-anchor="${baseTxtAnchor}" font-size="10.5" font-weight="600" fill="#5f5a55">encuestas</text>`;
-        html += `<text x="${baseLblX.toFixed(1)}" y="25" text-anchor="${baseTxtAnchor}" font-size="11.5" font-weight="700" fill="#57534e" class="tabular">${baseVotePct.toFixed(1)}%</text>`;
+        html += `<text x="${scenLblX.toFixed(1)}" y="13" text-anchor="${scenTxtAnchor}" font-size="11.5" font-weight="700" fill="#141311">escenario</text>`;
+        html += `<text x="${scenLblX.toFixed(1)}" y="27" text-anchor="${scenTxtAnchor}" font-size="13" font-weight="800" fill="${safeAccent}" class="tabular">${scenVotePct.toFixed(1)}%</text>`;
+        html += `<text x="${baseLblX.toFixed(1)}" y="13" text-anchor="${baseTxtAnchor}" font-size="11.5" font-weight="600" fill="#5f5a55">encuestas</text>`;
+        html += `<text x="${baseLblX.toFixed(1)}" y="27" text-anchor="${baseTxtAnchor}" font-size="12.5" font-weight="700" fill="#57534e" class="tabular">${baseVotePct.toFixed(1)}%</text>`;
         html += `<circle cx="${bx.toFixed(1)}" cy="${midY}" r="5.5" fill="#ffffff" stroke="#57534e" stroke-width="2.2" />`;
         html += `<circle cx="${sx.toFixed(1)}" cy="${midY}" r="6" fill="${safeAccent}" stroke="#ffffff" stroke-width="1.5" />`;
         html += `</svg>`;
@@ -3405,7 +3551,7 @@
           const probLabel = probPct > 0 && probPct < 0.1 ? "<0.1%" : probPct.toFixed(1) + "%";
           const isFocused = STATE.scenFocusKey === sc.key;
           if (!draw) {
-            return `<article class="scen-card ${isFocused ? "focused" : ""}" data-scen-card="${esc(sc.key)}"><div class="scen-card-head"><div class="scen-card-title-wrap"><h3 class="scen-card-title"><span class="scen-title-bar" style="background:${scCol};"></span>${esc(sc.card_title || sc.label)}</h3><p class="scen-card-sub">${esc(sc.sublabel || "")}</p></div><span class="scen-prob-pill" style="background:${scCol};">${esc(probLabel)}</span></div><p class="muted" style="margin:6px 0 0;font-size:13px;">Ninguna de las ${fmtInt(data.n_sims)} simulaciones cae en este escenario con los datos actuales.</p></article>`;
+            return `<article class="scen-card ${isFocused ? "focused" : ""}" data-scen-card="${esc(sc.key)}"><div class="scen-card-head"><div class="scen-card-title-wrap"><h3 class="scen-card-title"><span class="scen-title-bar" style="background:${scCol};"></span><span>${esc(sc.card_title || sc.label)}</span></h3><p class="scen-card-sub">${esc(sc.sublabel || "")}</p></div><span class="scen-prob-pill" style="background:${scCol};">${esc(probLabel)}</span></div><p class="muted" style="margin:6px 0 0;font-size:13px;">Ninguna de las ${fmtInt(data.n_sims)} simulaciones cae en este escenario con los datos actuales.</p></article>`;
           }
           const delta = Number(draw.delta_right_vote_pp || 0);
           const absDelta = Math.abs(delta).toFixed(1);
@@ -3424,7 +3570,7 @@
             <article class="scen-card ${isFocused ? "focused" : ""}" data-scen-card="${esc(sc.key)}">
               <div class="scen-card-head">
                 <div class="scen-card-title-wrap">
-                  <h3 class="scen-card-title"><span class="scen-title-bar" style="background:${scCol};"></span>${esc(sc.card_title || sc.label)}</h3>
+                  <h3 class="scen-card-title"><span class="scen-title-bar" style="background:${scCol};"></span><span>${esc(sc.card_title || sc.label)}</span></h3>
                   <p class="scen-card-sub">Escaños de una simulación del modelo en la que <strong>PP y Vox</strong> ${deltaPhrase}.</p>
                 </div>
                 <div class="scen-card-actions">
@@ -3447,7 +3593,7 @@
           cardsHtml += `
             <article class="scen-card scen-guide-card">
               <div>
-                <h3 class="scen-card-title"><span class="scen-title-bar" style="background:#1c1917;"></span>Cómo se eligen estas simulaciones</h3>
+                <h3 class="scen-card-title"><span class="scen-title-bar" style="background:#1c1917;"></span><span>Cómo se eligen estas simulaciones</span></h3>
                 <ul class="scen-guide-list">
                   <li><strong>Tiradas reales de 350 escaños:</strong> cada tarjeta muestra una elección completa salida del simulador Monte Carlo jerárquico (Student-<em>t</em>, 52 circunscripciones LOREG Art. 163), preservando correlaciones territoriales y de bloque.</li>
                   <li><strong>Medoide típico por defecto:</strong> la primera simulación (1/5) es la tirada real más cercana a la mediana condicional de ese escenario.</li>
@@ -3695,7 +3841,7 @@
         const runnersHtml = (lsb.runners_up || []).map(r => `
           <span class="runner-chip">
             <span class="dot" style="background:${pColor(r.party)}"></span>
-            <strong>${esc(pShort(r.party))}</strong>: +${Number(r.vote_gap_pp).toFixed(2)} pp (${fmtInt(r.vote_gap_abs)} votos)
+            <strong>${esc(pShort(r.party))}:</strong> +${Number(r.vote_gap_pp).toFixed(2)} pp (${fmtInt(r.vote_gap_abs)} votos)
           </span>
         `).join(" ") || "<span>Sin aspirantes próximos</span>";
 
@@ -3793,8 +3939,8 @@
         if (!svg) return;
         const isCompact = (typeof window !== "undefined" && Number(window.innerWidth || 1280) <= 620);
         const W = isCompact ? 540 : 920, H = isCompact ? 300 : 330;
-        const padL = isCompact ? 38 : 46, padR = isCompact ? 16 : 24, padT = 18, padB = 34;
-        const axisFont = isCompact ? 12.5 : 11;
+        const padL = isCompact ? 42 : 46, padR = isCompact ? 16 : 24, padT = 18, padB = 34;
+        const axisFont = isCompact ? 14 : 11;
         if (typeof svg.setAttribute === "function") svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
         if (!dates.length) {
           svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="#5f5a55">Sin serie histórica suficiente</text>`;
@@ -4059,7 +4205,7 @@
           return `
             <div class="pact-row" data-pid="${esc(pid)}">
               <span class="party-chip"><span class="dot" style="background:${pColor(pid)}"></span>${esc(pShort(pid))}</span>
-              <span class="muted tabular" id="pact-seat-cnt-${esc(pid)}" style="font-size:12px;margin-left:auto;">—</span>
+              <span class="muted tabular pact-seat-cnt" id="pact-seat-cnt-${esc(pid)}">—</span>
               <div class="tri-pill">
                 <button type="button" class="tri-btn yes ${st === "yes" ? "active" : ""}" data-v="yes">Sí</button>
                 <button type="button" class="tri-btn abs ${st === "abs" ? "active" : ""}" data-v="abs">Abst</button>
@@ -4208,11 +4354,14 @@
         const inv = DATA.investiture || { first_ballot: {}, second_ballot: {} };
         const rows = [];
         for (const p of Object.values(inv.first_ballot || {})) {
-          rows.push(`<tr><td><span class="badge">1.ª &ge;176</span></td><td><strong>${esc(p.label)}</strong></td><td class="num"><strong>${(Number(p.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num">${Number(p.median_seats || 0)} (${Number(p.p10 || 0)}–${Number(p.p90 || 0)})</td></tr>`);
+          const med = Number(p.median_seats || 0);
+          const p10 = Number(p.p10 || 0);
+          const p90 = Number(p.p90 || 0);
+          rows.push(`<tr><td class="mc-ballot-cell"><span class="badge mc-round-badge mc-round-1">1.ª &ge;176</span></td><td class="mc-scen-cell"><strong>${esc(p.label)}</strong></td><td class="num mc-prob-cell"><strong>${(Number(p.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num mc-med-cell"><strong>${med}</strong> <span class="mc-range">(${p10}–${p90})</span></td></tr>`);
         }
         for (const s of Object.values(inv.second_ballot || {})) {
           const medMargin = Number(s.median_margin || 0);
-          rows.push(`<tr><td><span class="badge" style="background:#eef2ff;">2.ª Sí&gt;No</span></td><td>${esc(s.label)}</td><td class="num"><strong>${(Number(s.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num">${medMargin >= 0 ? "+" : ""}${medMargin}</td></tr>`);
+          rows.push(`<tr><td class="mc-ballot-cell"><span class="badge mc-round-badge mc-round-2">2.ª Sí&gt;No</span></td><td class="mc-scen-cell">${esc(s.label)}</td><td class="num mc-prob-cell"><strong>${(Number(s.prob || 0) * 100).toFixed(1)}%</strong></td><td class="num mc-med-cell"><strong>${medMargin >= 0 ? "+" : ""}${medMargin}</strong></td></tr>`);
         }
         tbody.innerHTML = rows.join("");
       }      // Application Bootstrap, Reactive Sync, Tabs, Live Blackout & Archival Lifecycle
