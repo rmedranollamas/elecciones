@@ -496,6 +496,57 @@ def _calibrate_ensemble_and_scales(
     return cal_hp, best_cfg, emp_hier
 
 
+def compute_backtest_inputs_sha256(
+    *,
+    polls_dir: Path,
+    elections_dir: Path,
+    metadata_dir: Path,
+    hyperparams: ModelHyperparameters = DEFAULT_HYPERPARAMETERS,
+    horizons: Sequence[int] = (15, 6, 1),
+    seed: int = SIMULATION_SEED,
+) -> str:
+    """Compute a deterministic SHA-256 digest of all LOOCV backtest inputs."""
+    import dataclasses
+    import hashlib
+    import json
+
+    hasher = hashlib.sha256()
+    cfg_payload = json.dumps(
+        {
+            "hyperparams": dataclasses.asdict(hyperparams),
+            "horizons": [int(h) for h in horizons],
+            "seed": int(seed),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    hasher.update(b"config:")
+    hasher.update(cfg_payload)
+    hasher.update(b"\n")
+
+    input_paths: list[tuple[str, Path]] = [
+        ("metadata/constituencies_2026.json", metadata_dir / "constituencies_2026.json"),
+        ("polls/national_2015_2023.csv", polls_dir / "national_2015_2023.csv"),
+        ("polls/national_2026.csv", polls_dir / "national_2026.csv"),
+    ]
+    if elections_dir.is_dir():
+        input_paths.extend(
+            (f"elections/{csv_path.name}", csv_path)
+            for csv_path in sorted(elections_dir.glob("*.csv"))
+        )
+
+    for label, path in input_paths:
+        hasher.update(f"file:{label}:".encode())
+        if path.is_file():
+            payload = path.read_bytes()
+            hasher.update(f"{len(payload)}:".encode())
+            hasher.update(payload)
+        else:
+            hasher.update(b"MISSING")
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
 def run_backtest(
     horizons: Sequence[int] = (15, 6, 1),
     *,
@@ -715,12 +766,23 @@ def run_backtest(
             "ensemble": en_h[h_key].to_dict(),
         }
 
+    inputs_sha256 = compute_backtest_inputs_sha256(
+        polls_dir=polls_root,
+        elections_dir=elec_root,
+        metadata_dir=meta_root,
+        hyperparams=hyperparams,
+        horizons=horizons,
+        seed=seed,
+    )
     cal_params: dict[str, Any] = {
         "ensemble_weight_kernel": float(prod_hp.ensemble_weight_kernel),
         "ensemble_weight_state_space": float(prod_hp.ensemble_weight_state_space),
         "covariance": prod_cov.to_dict(),
         "empirical_error_hierarchy": emp_hier,
         "n_sims_per_race": int(n_sims),
+        "horizons": [int(h) for h in horizons],
+        "seed": int(seed),
+        "inputs_sha256": inputs_sha256,
         "calibration_scheme": "nested_5fold_loocv_outer_full5_prod",
     }
 
@@ -746,4 +808,4 @@ def run_backtest(
     return summary
 
 
-__all__ = ["load_calibrated_config", "run_backtest"]
+__all__ = ["compute_backtest_inputs_sha256", "load_calibrated_config", "run_backtest"]

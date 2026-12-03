@@ -384,10 +384,37 @@ def split_pollster_and_media(raw_cell: str) -> tuple[str, str]:
     return cleaned.strip(), ""
 
 
+_CIS_OFFICIAL_STUDY_DESCRIPTORS: tuple[str, ...] = (
+    "barometro",
+    "preelectoral",
+    "pre-electoral",
+    "macroencuesta",
+    "postelectoral",
+    "post-electoral",
+    "flash",
+    "encuesta flash",
+)
+
+
 def is_cis_third_party_reestimation(raw_firm: str) -> bool:
     """Return True for third-party re-cooked CIS rows like ``CIS (Opina 360)``."""
+    import unicodedata
+
     stripped = strip_wiki_footnotes(raw_firm).strip()
-    return bool(re.match(r"^CIS\s*\(", stripped, flags=re.IGNORECASE))
+    m = re.match(r"^CIS\s*\(([^)]+)\)", stripped, flags=re.IGNORECASE)
+    if not m:
+        return False
+    inner = (
+        unicodedata.normalize("NFKD", m.group(1))
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .strip()
+        .lower()
+    )
+    return not any(
+        inner == desc or inner.startswith(f"{desc} ")
+        for desc in _CIS_OFFICIAL_STUDY_DESCRIPTORS
+    )
 
 
 def normalize_pollster_key(raw_name: str) -> str:
@@ -1183,12 +1210,16 @@ def _write_national_polls_csv(records: list[PollRecord], out_path: Path) -> None
         "is_cis",
         *party_cols,
     ]
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=fieldnames)
-        w.writeheader()
-        for rec in records:
-            w.writerow(rec.to_csv_row(party_cols))
+    import io
+
+    from elecciones.config import atomic_write_bytes_if_changed
+
+    buf = io.StringIO(newline="")
+    w = csv.DictWriter(buf, fieldnames=fieldnames)
+    w.writeheader()
+    for rec in records:
+        w.writerow(rec.to_csv_row(party_cols))
+    atomic_write_bytes_if_changed(out_path, buf.getvalue().encode("utf-8"))
 
 
 def _write_regional_polls_csv(records: list[RegionalPollRecord], out_path: Path) -> None:
@@ -1245,15 +1276,19 @@ def _write_regional_polls_csv(records: list[RegionalPollRecord], out_path: Path)
         "is_cis",
         *party_cols,
     ]
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=fieldnames)
-        w.writeheader()
-        for rec in records:
-            row = rec.to_csv_row(party_cols)
-            row["media"] = rec.media
-            row["is_cis"] = "true" if rec.is_cis else "false"
-            w.writerow(row)
+    import io
+
+    from elecciones.config import atomic_write_bytes_if_changed
+
+    buf = io.StringIO(newline="")
+    w = csv.DictWriter(buf, fieldnames=fieldnames)
+    w.writeheader()
+    for rec in records:
+        row = rec.to_csv_row(party_cols)
+        row["media"] = rec.media
+        row["is_cis"] = "true" if rec.is_cis else "false"
+        w.writerow(row)
+    atomic_write_bytes_if_changed(out_path, buf.getvalue().encode("utf-8"))
 
 
 def _dedupe_polls(records: list[PollRecord]) -> list[PollRecord]:

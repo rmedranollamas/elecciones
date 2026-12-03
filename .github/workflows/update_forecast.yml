@@ -102,6 +102,7 @@ jobs:
         run: uv run pytest tests/test_dashboard_cli.py
 
       - name: Commit updated data snapshots and docs dashboard
+        id: commit
         if: steps.lifecycle.outputs.skip != 'true'
         env:
           TARGET_REF: ${{ github.ref_name }}
@@ -113,9 +114,87 @@ jobs:
             git commit -m "chore(data): update poll tracker, ratings & dashboard [skip ci]"
             git pull --rebase --autostash origin -- "${TARGET_REF}"
             git push origin -- "HEAD:${TARGET_REF}"
+            echo "committed=true" >> "$GITHUB_OUTPUT"
           else
             echo "No forecast changes to commit."
+            echo "committed=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Write workflow step summary
+        if: always()
+        env:
+          LIFECYCLE_SKIP: ${{ steps.lifecycle.outputs.skip }}
+          COMMITTED: ${{ steps.commit.outputs.committed }}
+          TARGET_CYCLE: ${{ inputs.cycle }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_file:
+              raise SystemExit(0)
+
+          lines: list[str] = ["## Elecciones Tracker Scorecard", ""]
+          if os.environ.get("LIFECYCLE_SKIP") == "true":
+              lines.append("- **Status:** Skipped by LOREG blackout / lifecycle gate.")
+          else:
+              cycle = (os.environ.get("TARGET_CYCLE") or "next").strip() or "next"
+              candidates = (
+                  [Path("data/outputs/forecast_29n.json"), Path("data/outputs/forecast_tracker.json")]
+                  if cycle == "29n"
+                  else [Path("data/outputs/forecast_tracker.json"), Path("data/outputs/forecast_29n.json")]
+              )
+              forecast_path = next((p for p in candidates if p.is_file()), None)
+              committed = os.environ.get("COMMITTED", "false")
+              lines.append(f"- **Cycle:** `{cycle}` · **Committed changes:** `{committed}`")
+
+              if forecast_path is not None:
+                  data = json.loads(forecast_path.read_text(encoding="utf-8"))
+                  meta = data.get("metadata", {})
+                  deadlock = data.get("investiture", {}).get("deadlock_prob")
+                  deadlock_str = f"{float(deadlock) * 100:.2f}%" if deadlock is not None else "n/a"
+                  lines.append(
+                      f"- **As of:** `{meta.get('as_of_date', 'n/a')}` · "
+                      f"**Cycle polls:** `{meta.get('n_polls_cycle', 0)}` "
+                      f"(2026 sample: `{meta.get('n_polls_2026', 0)}`) · "
+                      f"**Art. 99.5 deadlock risk:** `{deadlock_str}`"
+                  )
+                  seats = data.get("national", {}).get("seats", {})
+                  votes = data.get("national", {}).get("vote_shares", {})
+                  top_parties = sorted(
+                      seats.items(),
+                      key=lambda kv: (-int(kv[1].get("median", 0)), -float(kv[1].get("mean", 0.0))),
+                  )[:6]
+                  if top_parties:
+                      lines.extend([
+                          "",
+                          "| Party | Mean Vote | Median Seats (P10–P90) |",
+                          "| --- | ---: | ---: |",
+                      ])
+                      for pid, s_info in top_parties:
+                          v_mean = float(votes.get(pid, {}).get("mean", 0.0)) * 100.0
+                          lines.append(
+                              f"| `{pid}` | {v_mean:.1f}% | {s_info.get('median', 0)} "
+                              f"({s_info.get('p10', 0)}–{s_info.get('p90', 0)}) |"
+                          )
+
+              bt_path = Path("data/outputs/backtest_summary.json")
+              if bt_path.is_file():
+                  bt = json.loads(bt_path.read_text(encoding="utf-8"))
+                  ens = bt.get("models", {}).get("ensemble", {})
+                  if ens:
+                      lines.extend([
+                          "",
+                          f"- **LOOCV Ensemble:** National Vote MAE `{float(ens.get('vote_mae_national', 0.0)):.3f}pp` · "
+                          f"Seat MAE `{float(ens.get('seat_mae_national', 0.0)):.2f}` · "
+                          f"Log Score `{float(ens.get('log_score', 0.0)):.4f}`",
+                      ])
+
+          with Path(summary_file).open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
 
       - name: Upload Pages artifact
         if: steps.lifecycle.outputs.skip != 'true'

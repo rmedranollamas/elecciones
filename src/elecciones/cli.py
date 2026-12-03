@@ -95,20 +95,60 @@ def _backtest_cache_is_fresh(
     elections_dir: Path,
     polls_dir: Path,
     metadata_dir: Path,
+    min_n_sims: int = 1,
+    horizons: tuple[int, ...] = (15, 6, 1),
+    seed: int | None = None,
 ) -> bool:
-    """Return True if cached ``backtest_summary.json`` parses and is >= historical inputs."""
+    """Return True if cached ``backtest_summary.json`` matches current inputs & config."""
     if not bt_path.is_file():
         return False
     try:
         from elecciones.schemas import BacktestSummary
 
-        BacktestSummary.load_json(bt_path)
+        summary = BacktestSummary.load_json(bt_path)
     except (OSError, ValueError, SchemaValidationError):
         return False
+
+    cal_params = summary.calibrated_parameters
+    cached_sha = cal_params.get("inputs_sha256")
+    if isinstance(cached_sha, str) and cached_sha:
+        from elecciones.backtest.runner import compute_backtest_inputs_sha256
+        from elecciones.config import DEFAULT_HYPERPARAMETERS, SIMULATION_SEED
+
+        expected_seed = SIMULATION_SEED if seed is None else int(seed)
+        expected_sha = compute_backtest_inputs_sha256(
+            polls_dir=polls_dir,
+            elections_dir=elections_dir,
+            metadata_dir=metadata_dir,
+            hyperparams=DEFAULT_HYPERPARAMETERS,
+            horizons=horizons,
+            seed=expected_seed,
+        )
+        if cached_sha != expected_sha:
+            return False
+        cached_sims = cal_params.get("n_sims_per_race")
+        if (
+            not isinstance(cached_sims, int)
+            or isinstance(cached_sims, bool)
+            or cached_sims < int(min_n_sims)
+        ):
+            return False
+        cached_horizons = cal_params.get("horizons")
+        if isinstance(cached_horizons, list) and [int(x) for x in cached_horizons] != [
+            int(x) for x in horizons
+        ]:
+            return False
+        cached_seed = cal_params.get("seed")
+        return not (
+            isinstance(cached_seed, int)
+            and not isinstance(cached_seed, bool)
+            and cached_seed != expected_seed
+        )
 
     bt_mtime = bt_path.stat().st_mtime
     deps: list[Path] = [
         polls_dir / "national_2015_2023.csv",
+        polls_dir / "national_2026.csv",
         metadata_dir / "constituencies_2026.json",
     ]
     if elections_dir.is_dir():
@@ -322,9 +362,17 @@ def fetch_command(
         table.add_row("CIS #3584 Provincial (IPF)", str(summary["cis_3584_districts"]))
         b_rep = summary.get("brujula_reconciliation", {})
         if "matched_polls" in b_rep:
+            flagged = len(b_rep.get("flagged_discrepancies", []))
+            unmatched = len(b_rep.get("unmatched_in_wikipedia", []))
             table.add_row(
                 "Brújula 29N Cross-Check",
-                f"{b_rep['matched_polls']}/{b_rep['brujula_total']} matched",
+                f"{b_rep['matched_polls']}/{b_rep['brujula_total']} matched "
+                f"({flagged} flagged, {unmatched} wiki-unmatched)",
+            )
+        if "warning" in b_rep:
+            table.add_row(
+                "Brújula 29N Cross-Check",
+                f"[yellow]Warning: {rich_escape(str(b_rep['warning']))}[/]",
             )
         console.print(table)
     except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
@@ -851,7 +899,24 @@ def run_all_command(
 
         console = Console()
         console.print("[bold cyan]1/5[/] Ingesting & validating electoral datasets…")
-        fetch_all(offline=offline)
+        fetch_summary = fetch_all(offline=offline)
+        b_rep = fetch_summary.get("brujula_reconciliation", {})
+        if "matched_polls" in b_rep:
+            flagged = len(b_rep.get("flagged_discrepancies", []))
+            b_status = (
+                f"{b_rep['matched_polls']}/{b_rep['brujula_total']} matched "
+                f"({flagged} flagged)"
+            )
+        elif "warning" in b_rep:
+            b_status = f"[yellow]Warning: {rich_escape(str(b_rep['warning']))}[/]"
+        else:
+            b_status = "skipped"
+        console.print(
+            f"   [dim]→ 2015–23: {fetch_summary['polls_2015_2023']} · "
+            f"2026: {fetch_summary['polls_2026_effective']} · "
+            f"Next tracker: {fetch_summary['polls_tracker_effective']} · "
+            f"Brújula:[/] {b_status}"
+        )
 
         console.print("[bold cyan]2/5[/] Computing pollster accuracy & house effects…")
         ratings = compute_pollster_ratings()
@@ -863,6 +928,9 @@ def run_all_command(
             elections_dir=get_elections_dir(),
             polls_dir=get_polls_dir(),
             metadata_dir=get_metadata_dir(),
+            min_n_sims=backtest_sims,
+            horizons=(15, 6, 1),
+            seed=seed,
         ):
             console.print(
                 f"[bold cyan]3/5[/] Reusing cached LOOCV calibration -> "

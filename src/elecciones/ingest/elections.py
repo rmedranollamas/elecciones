@@ -1564,13 +1564,15 @@ def build_europarl_2024(  # noqa: C901 — multi-source EUROPARL parser pipeline
         rows.append(row)
 
     if write_file:
+        from elecciones.config import atomic_write_bytes_if_changed
+
         out_path = (elections_dir or get_elections_dir()) / "europarl_2024_06.csv"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         fieldnames = list(rows[0].keys())
-        with out_path.open("w", encoding="utf-8", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=fieldnames)
-            w.writeheader()
-            w.writerows(rows)
+        buf = io.StringIO(newline="")
+        w = csv.DictWriter(buf, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(rows)
+        atomic_write_bytes_if_changed(out_path, buf.getvalue().encode("utf-8"))
     return rows
 
 
@@ -1881,13 +1883,15 @@ def build_regional_2024_2026(
         flat_rows.append(out)
 
     if write_file:
+        from elecciones.config import atomic_write_bytes_if_changed
+
         out_path = (elections_dir or get_elections_dir()) / "regional_2024_2026.csv"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         fieldnames = list(flat_rows[0].keys())
-        with out_path.open("w", encoding="utf-8", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=fieldnames)
-            w.writeheader()
-            w.writerows(flat_rows)
+        buf = io.StringIO(newline="")
+        w = csv.DictWriter(buf, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(flat_rows)
+        atomic_write_bytes_if_changed(out_path, buf.getvalue().encode("utf-8"))
     return flat_rows
 
 
