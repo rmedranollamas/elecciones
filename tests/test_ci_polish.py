@@ -402,13 +402,16 @@ def test_cli_fetch_and_run_all_surface_brujula_warnings(
         "regional_polls_tracker": 0,
         "cis_3584_districts": 52,
         "brujula_reconciliation": {"warning": "Simulated Brujula cache miss"},
+        "rtve_2026_warning": "Simulated RTVE 503 outage",
     }
     from types import SimpleNamespace
 
     monkeypatch.setattr("elecciones.ingest.fetch_all", lambda **_kw: fake_fetch_summary)
     fetch_res = runner.invoke(app, ["fetch", "--offline"])
     assert fetch_res.exit_code == 0, fetch_res.output
-    assert "Simulated Brujula cache miss" in fetch_res.output
+    norm_fetch = " ".join(fetch_res.output.replace("│", " ").split())
+    assert "Simulated Brujula cache miss" in norm_fetch
+    assert "Simulated RTVE 503 outage" in norm_fetch
 
     # Set up isolated repo root with matching cached backtest summary so run-all skips LOOCV.
     polls_dir = tmp_path / "data" / "polls"
@@ -480,4 +483,181 @@ def test_cli_fetch_and_run_all_surface_brujula_warnings(
     norm_out = " ".join(run_all_res.output.split())
     assert "Next tracker: 0" in norm_out
     assert "Simulated Brujula cache miss" in norm_out
+    assert "Simulated RTVE 503 outage" in norm_out
     assert "Reusing cached LOOCV calibration" in norm_out
+
+
+def test_stream_download_bytes_retries_transient_5xx_not_404() -> None:
+    import httpx
+
+    from elecciones.config import make_http_client, stream_download_bytes
+
+    attempts_503 = 0
+    attempts_404 = 0
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts_503, attempts_404
+        if req.url.path == "/flaky":
+            attempts_503 += 1
+            if attempts_503 < 3:
+                return httpx.Response(503, text="Service Unavailable")
+            return httpx.Response(200, content=b"recovered")
+        if req.url.path == "/missing":
+            attempts_404 += 1
+            return httpx.Response(404, text="Not Found")
+        return httpx.Response(500)
+
+    with make_http_client(transport=httpx.MockTransport(_handler)) as client:
+        data = stream_download_bytes(
+            client,
+            "https://www.boe.es/flaky",
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+        assert data == b"recovered"
+        assert attempts_503 == 3
+
+        with pytest.raises(httpx.HTTPStatusError):
+            stream_download_bytes(
+                client,
+                "https://www.boe.es/missing",
+                max_retries=2,
+                retry_backoff=0.0,
+            )
+        assert attempts_404 == 1
+
+
+def test_rtve_static_mapa_slugs_bypass_index_503_and_fetch_all_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    import httpx
+
+    from elecciones.config import (
+        get_elections_dir,
+        get_metadata_dir,
+        get_polls_dir,
+        make_http_client,
+    )
+    from elecciones.ingest import fetch_all
+    from elecciones.ingest.elections import (
+        _RTVE_CCAA_SLUGS,
+        PROVINCE_SPECS,
+        build_congress_2026_from_rtve,
+    )
+
+    zonas: list[dict[str, Any]] = []
+    part_payloads: dict[str, dict[str, Any]] = {}
+    for cpro, name, _short, codauto, _s15, _s16, _s19, _s23, _r, _c in PROVINCE_SPECS:
+        # Map official INE codauto (01..19) onto RTVE id_autonomia (see _RTVE_CCAA_SLUGS).
+        aid_map = {
+            "01": 1,
+            "02": 2,
+            "03": 3,
+            "04": 4,
+            "05": 5,
+            "06": 6,
+            "07": 8,
+            "08": 7,
+            "09": 9,
+            "10": 17,
+            "11": 10,
+            "12": 11,
+            "13": 12,
+            "14": 15,
+            "15": 13,
+            "16": 14,
+            "17": 16,
+            "18": 18,
+            "19": 19,
+        }
+        aid = aid_map[codauto]
+        norm = f"prov-{cpro}"
+        is_cm = cpro in ("51", "52")
+        zonas.append(
+            {
+                "id_autonomia": aid,
+                "id_provincia": int(cpro),
+                "nombre": name,
+                "nNormalizado": norm,
+                "escanos_total": 1 if is_cm else 3,
+                "partidos": (
+                    [
+                        {"siglas_n": "PP", "votos": 12_000, "escanos": 1},
+                        {"siglas_n": "PSOE", "votos": 8_000, "escanos": 0},
+                    ]
+                    if is_cm
+                    else [
+                        {"siglas_n": "PP", "votos": 50_000, "escanos": 2},
+                        {"siglas_n": "PSOE", "votos": 30_000, "escanos": 1},
+                    ]
+                ),
+            }
+        )
+        part_payloads[f"{_RTVE_CCAA_SLUGS[aid]}/{norm}"] = {
+            "nombre": name,
+            "escrutado_absoluto": 50_000 if is_cm else 120_000,
+            "participacion_absoluto": 21_000 if is_cm else 82_000,
+            "nulos_absoluto": 500 if is_cm else 1_000,
+            "en_blanco_absoluto": 500 if is_cm else 1_000,
+        }
+
+    index_calls = 0
+
+    def _rtve_cdn_only_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal index_calls
+        path = req.url.path
+        if path.endswith("/generales/2026/congreso/"):
+            index_calls += 1
+            return httpx.Response(503, text="SSR origin down")
+        if path.endswith("/2026-mapa.json"):
+            return httpx.Response(
+                200,
+                content=json.dumps({"mapa": {"zonas": [*zonas, {"id_provincia": 99}]}}).encode(),
+            )
+        for slug, payload in part_payloads.items():
+            ccaa, prov = slug.split("/", 1)
+            if path.endswith(f"/{ccaa}/{prov}/2026-participacion-{ccaa}-{prov}.json"):
+                return httpx.Response(200, content=json.dumps(payload).encode())
+        return httpx.Response(404, content=b"missing")
+
+    monkeypatch.setattr(
+        "elecciones.ingest.elections.make_http_client",
+        lambda **kw: make_http_client(transport=httpx.MockTransport(_rtve_cdn_only_handler), **kw),
+    )
+    out = build_congress_2026_from_rtve(
+        offline=False,
+        refresh=True,
+        raw_cache_dir=tmp_path / "raw",
+        elections_dir=tmp_path / "elec",
+        write_file=True,
+    )
+    assert len(out) == 52
+    assert index_calls == 0
+
+    # When RTVE fails completely, fetch_all falls back to committed congress_2026_11.csv.
+    repo_root = tmp_path / "repo"
+    shutil.copytree(get_metadata_dir(), repo_root / "data" / "metadata")
+    shutil.copytree(get_elections_dir(), repo_root / "data" / "elections")
+    shutil.copytree(get_polls_dir(), repo_root / "data" / "polls")
+
+    monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(repo_root))
+    monkeypatch.setattr(
+        "elecciones.ingest.build_congress_2026_from_rtve",
+        lambda **_kw: (_ for _ in ()).throw(httpx.HTTPError("Simulated RTVE outage")),
+    )
+    monkeypatch.setattr("elecciones.ingest.build_national_2026_polls", lambda **_kw: [])
+    monkeypatch.setattr("elecciones.ingest.build_regional_2026_polls", lambda **_kw: [])
+    monkeypatch.setattr("elecciones.ingest.build_national_tracker_polls", lambda **_kw: [])
+    monkeypatch.setattr("elecciones.ingest.build_regional_tracker_polls", lambda **_kw: [])
+    monkeypatch.setattr("elecciones.ingest.build_cis_3584_and_transfers", lambda **_kw: ({}, {}))
+    monkeypatch.setattr(
+        "elecciones.ingest.ensure_brujula_js",
+        lambda **_kw: (_ for _ in ()).throw(FileNotFoundError("no brujula")),
+    )
+
+    summary = fetch_all(offline=False, refresh_live=True)
+    assert summary["elections"]["congress_2026-11"] == 52
+    assert "Simulated RTVE outage" in summary["rtve_2026_warning"]

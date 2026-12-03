@@ -1929,51 +1929,103 @@ def _map_rtve_2026_party(siglas_n: str | None, cpro: str) -> str:
     return RTVE_2026_SIGLAS_N_TO_CANON.get(key, "OTROS")
 
 
+_RTVE_CCAA_SLUGS: Final[dict[int, str]] = {
+    1: "andalucia",
+    2: "aragon",
+    3: "principado-de-asturias",
+    4: "illes-balears",
+    5: "canarias",
+    6: "cantabria",
+    7: "castilla-la-mancha",
+    8: "castilla-y-leon",
+    9: "catalunya",
+    10: "extremadura",
+    11: "galicia",
+    12: "comunidad-de-madrid",
+    13: "comunidad-foral-de-navarra",
+    14: "pais-vasco",
+    15: "region-de-murcia",
+    16: "la-rioja",
+    17: "comunitat-valenciana",
+    18: "ciudad-de-ceuta",
+    19: "ciudad-de-melilla",
+}
+
+
 def _fetch_rtve_2026_bundle(
     cache_dir: Path,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Download RTVE 2026-11 Congress mapa + 52-district participacion JSONs safely."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     with make_http_client(timeout=30.0) as client:
-        idx_text = stream_download_bytes(
-            client, RTVE_CONGRESS_2026_INDEX_URL, max_bytes=10 * 1024 * 1024
-        ).decode("utf-8", errors="replace")
         mapa_json: dict[str, Any] = json.loads(
             stream_download_bytes(client, RTVE_CONGRESS_2026_MAPA_URL, max_bytes=10 * 1024 * 1024)
         )
         zonas = [z for z in mapa_json["mapa"]["zonas"] if int(z["id_provincia"]) != 99]
         by_norm = {str(z["nNormalizado"]): z for z in zonas}
 
-        prov_slugs = sorted(
-            set(
-                re.findall(
-                    r"/generales/2026/congreso/([a-z0-9-]+/[a-z0-9-]+)/",
-                    idx_text,
-                )
-            )
-        )
         part_by_cpro: dict[str, dict[str, Any]] = {}
-        for slug in prov_slugs:
-            ccaa, prov = slug.split("/")
-            u = (
-                f"{RTVE_CONGRESS_2026_PARTICIPACION_BASE}/{ccaa}/{prov}/"
-                f"2026-participacion-{ccaa}-{prov}.json"
-            )
+        seen_slugs: set[str] = set()
+
+        def _collect_participacion(slugs: list[str]) -> None:
+            for slug in slugs:
+                if slug in seen_slugs:
+                    continue
+                seen_slugs.add(slug)
+                ccaa, prov = slug.split("/", 1)
+                u = (
+                    f"{RTVE_CONGRESS_2026_PARTICIPACION_BASE}/{ccaa}/{prov}/"
+                    f"2026-participacion-{ccaa}-{prov}.json"
+                )
+                try:
+                    raw_part = stream_download_bytes(client, u, max_bytes=5 * 1024 * 1024)
+                except httpx.HTTPStatusError:
+                    continue
+                pj = json.loads(raw_part)
+                z = by_norm.get(prov)
+                if z is None:
+                    p_name = str(pj.get("nombre", "")).lower()
+                    for zn in zonas:
+                        if str(zn.get("nombre", "")).lower() == p_name:
+                            z = zn
+                            break
+                if z is not None:
+                    cpro = f"{int(z['id_provincia']):02d}"
+                    part_by_cpro[cpro] = pj
+
+        static_slugs: list[str] = []
+        for z in zonas:
+            raw_aid = z.get("id_autonomia")
+            norm = str(z.get("nNormalizado") or "").strip()
+            if (
+                isinstance(raw_aid, int)
+                and not isinstance(raw_aid, bool)
+                and raw_aid in _RTVE_CCAA_SLUGS
+                and norm
+            ):
+                static_slugs.append(f"{_RTVE_CCAA_SLUGS[raw_aid]}/{norm}")
+
+        if len(static_slugs) == len(ALL_CPROS):
+            _collect_participacion(sorted(set(static_slugs)))
+
+        if set(part_by_cpro.keys()) != set(ALL_CPROS):
             try:
-                raw_part = stream_download_bytes(client, u, max_bytes=5 * 1024 * 1024)
-            except httpx.HTTPStatusError:
-                continue
-            pj = json.loads(raw_part)
-            z = by_norm.get(prov)
-            if z is None:
-                p_name = str(pj.get("nombre", "")).lower()
-                for zn in zonas:
-                    if str(zn.get("nombre", "")).lower() == p_name:
-                        z = zn
-                        break
-            if z is not None:
-                cpro = f"{int(z['id_provincia']):02d}"
-                part_by_cpro[cpro] = pj
+                idx_text = stream_download_bytes(
+                    client, RTVE_CONGRESS_2026_INDEX_URL, max_bytes=10 * 1024 * 1024
+                ).decode("utf-8", errors="replace")
+            except httpx.HTTPError:
+                if not part_by_cpro:
+                    raise
+            else:
+                prov_slugs = sorted(
+                    set(
+                        re.findall(
+                            r"/generales/2026/congreso/([a-z0-9-]+/[a-z0-9-]+)/",
+                            idx_text,
+                        )
+                    )
+                )
+                _collect_participacion(prov_slugs)
 
     if set(part_by_cpro.keys()) != set(ALL_CPROS):
         missing = sorted(set(ALL_CPROS) - set(part_by_cpro.keys()))

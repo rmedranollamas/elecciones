@@ -374,6 +374,12 @@ def fetch_command(
                 "Brújula 29N Cross-Check",
                 f"[yellow]Warning: {rich_escape(str(b_rep['warning']))}[/]",
             )
+        if "rtve_2026_warning" in summary:
+            table.add_row(
+                "RTVE 29N Results",
+                f"[yellow]Fallback (snapshot): "
+                f"{rich_escape(str(summary['rtve_2026_warning']))}[/]",
+            )
         console.print(table)
     except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -917,6 +923,11 @@ def run_all_command(
             f"Next tracker: {fetch_summary['polls_tracker_effective']} · "
             f"Brújula:[/] {b_status}"
         )
+        if "rtve_2026_warning" in fetch_summary:
+            console.print(
+                "   [yellow]⚠ RTVE 29N fallback (using committed snapshot):[/] "
+                f"{rich_escape(str(fetch_summary['rtve_2026_warning']))}"
+            )
 
         console.print("[bold cyan]2/5[/] Computing pollster accuracy & house effects…")
         ratings = compute_pollster_ratings()
