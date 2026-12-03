@@ -657,25 +657,25 @@
 
       function buildDumbbellSvg(scenVotePct, baseVotePct, accentColor) {
         const safeAccent = safeHex(accentColor);
-        const W = 460, H = 56, trackL = 138, trackR = 442;
+        const W = 460, H = 60, trackL = 144, trackR = 442;
         const minV = Math.min(37, Math.floor(Math.min(scenVotePct, baseVotePct)) - 3);
         const maxV = Math.max(58, Math.ceil(Math.max(scenVotePct, baseVotePct)) + 3);
         const xOf = v => trackL + ((v - minV) / Math.max(8, maxV - minV)) * (trackR - trackL);
-        const sx = xOf(scenVotePct), bx = xOf(baseVotePct), midY = 36;
-        const closeDots = Math.abs(sx - bx) < 76, scenOnLeft = sx <= bx;
+        const sx = xOf(scenVotePct), bx = xOf(baseVotePct), midY = 39;
+        const closeDots = Math.abs(sx - bx) < 82, scenOnLeft = sx <= bx;
         const scenTxtAnchor = closeDots ? (scenOnLeft ? "end" : "start") : "middle";
         const baseTxtAnchor = closeDots ? (scenOnLeft ? "start" : "end") : "middle";
-        const scenLblX = closeDots ? (scenOnLeft ? sx - 9 : sx + 9) : Math.max(trackL + 22, Math.min(trackR - 22, sx));
-        const baseLblX = closeDots ? (scenOnLeft ? bx + 9 : bx - 9) : Math.max(trackL + 22, Math.min(trackR - 22, bx));
+        const scenLblX = closeDots ? (scenOnLeft ? sx - 9 : sx + 9) : Math.max(trackL + 24, Math.min(trackR - 24, sx));
+        const baseLblX = closeDots ? (scenOnLeft ? bx + 9 : bx - 9) : Math.max(trackL + 24, Math.min(trackR - 24, bx));
 
         let html = `<svg class="scen-dumbbell-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Comparativa de voto PP y Vox: escenario ${scenVotePct.toFixed(1)}% frente a encuestas ${baseVotePct.toFixed(1)}%">`;
-        html += `<text x="0" y="${midY + 4}" font-size="12.5" font-weight="800" fill="#141311">PP y Vox <tspan font-weight="500" fill="#57534e">(voto)</tspan></text>`;
+        html += `<text x="0" y="${midY + 4}" font-size="13.5" font-weight="800" fill="#141311">PP y Vox <tspan font-weight="500" fill="#57534e">(voto)</tspan></text>`;
         html += `<line x1="${trackL}" y1="${midY}" x2="${trackR}" y2="${midY}" stroke="#ebe6dc" stroke-width="2" stroke-linecap="round" />`;
         html += `<line x1="${Math.min(sx, bx).toFixed(1)}" y1="${midY}" x2="${Math.max(sx, bx).toFixed(1)}" y2="${midY}" stroke="${safeAccent}" stroke-opacity="0.5" stroke-width="3.5" stroke-linecap="round" />`;
-        html += `<text x="${scenLblX.toFixed(1)}" y="12" text-anchor="${scenTxtAnchor}" font-size="10.5" font-weight="700" fill="#141311">escenario</text>`;
-        html += `<text x="${scenLblX.toFixed(1)}" y="25" text-anchor="${scenTxtAnchor}" font-size="12" font-weight="800" fill="${safeAccent}" class="tabular">${scenVotePct.toFixed(1)}%</text>`;
-        html += `<text x="${baseLblX.toFixed(1)}" y="12" text-anchor="${baseTxtAnchor}" font-size="10.5" font-weight="600" fill="#5f5a55">encuestas</text>`;
-        html += `<text x="${baseLblX.toFixed(1)}" y="25" text-anchor="${baseTxtAnchor}" font-size="11.5" font-weight="700" fill="#57534e" class="tabular">${baseVotePct.toFixed(1)}%</text>`;
+        html += `<text x="${scenLblX.toFixed(1)}" y="13" text-anchor="${scenTxtAnchor}" font-size="11.5" font-weight="700" fill="#141311">escenario</text>`;
+        html += `<text x="${scenLblX.toFixed(1)}" y="27" text-anchor="${scenTxtAnchor}" font-size="13" font-weight="800" fill="${safeAccent}" class="tabular">${scenVotePct.toFixed(1)}%</text>`;
+        html += `<text x="${baseLblX.toFixed(1)}" y="13" text-anchor="${baseTxtAnchor}" font-size="11.5" font-weight="600" fill="#5f5a55">encuestas</text>`;
+        html += `<text x="${baseLblX.toFixed(1)}" y="27" text-anchor="${baseTxtAnchor}" font-size="12.5" font-weight="700" fill="#57534e" class="tabular">${baseVotePct.toFixed(1)}%</text>`;
         html += `<circle cx="${bx.toFixed(1)}" cy="${midY}" r="5.5" fill="#ffffff" stroke="#57534e" stroke-width="2.2" />`;
         html += `<circle cx="${sx.toFixed(1)}" cy="${midY}" r="6" fill="${safeAccent}" stroke="#ffffff" stroke-width="1.5" />`;
         html += `</svg>`;
@@ -786,7 +786,7 @@
           const probLabel = probPct > 0 && probPct < 0.1 ? "<0.1%" : probPct.toFixed(1) + "%";
           const isFocused = STATE.scenFocusKey === sc.key;
           if (!draw) {
-            return `<article class="scen-card ${isFocused ? "focused" : ""}" data-scen-card="${esc(sc.key)}"><div class="scen-card-head"><div class="scen-card-title-wrap"><h3 class="scen-card-title"><span class="scen-title-bar" style="background:${scCol};"></span>${esc(sc.card_title || sc.label)}</h3><p class="scen-card-sub">${esc(sc.sublabel || "")}</p></div><span class="scen-prob-pill" style="background:${scCol};">${esc(probLabel)}</span></div><p class="muted" style="margin:6px 0 0;font-size:13px;">Ninguna de las ${fmtInt(data.n_sims)} simulaciones cae en este escenario con los datos actuales.</p></article>`;
+            return `<article class="scen-card ${isFocused ? "focused" : ""}" data-scen-card="${esc(sc.key)}"><div class="scen-card-head"><div class="scen-card-title-wrap"><h3 class="scen-card-title"><span class="scen-title-bar" style="background:${scCol};"></span><span>${esc(sc.card_title || sc.label)}</span></h3><p class="scen-card-sub">${esc(sc.sublabel || "")}</p></div><span class="scen-prob-pill" style="background:${scCol};">${esc(probLabel)}</span></div><p class="muted" style="margin:6px 0 0;font-size:13px;">Ninguna de las ${fmtInt(data.n_sims)} simulaciones cae en este escenario con los datos actuales.</p></article>`;
           }
           const delta = Number(draw.delta_right_vote_pp || 0);
           const absDelta = Math.abs(delta).toFixed(1);
@@ -805,7 +805,7 @@
             <article class="scen-card ${isFocused ? "focused" : ""}" data-scen-card="${esc(sc.key)}">
               <div class="scen-card-head">
                 <div class="scen-card-title-wrap">
-                  <h3 class="scen-card-title"><span class="scen-title-bar" style="background:${scCol};"></span>${esc(sc.card_title || sc.label)}</h3>
+                  <h3 class="scen-card-title"><span class="scen-title-bar" style="background:${scCol};"></span><span>${esc(sc.card_title || sc.label)}</span></h3>
                   <p class="scen-card-sub">Escaños de una simulación del modelo en la que <strong>PP y Vox</strong> ${deltaPhrase}.</p>
                 </div>
                 <div class="scen-card-actions">
@@ -828,7 +828,7 @@
           cardsHtml += `
             <article class="scen-card scen-guide-card">
               <div>
-                <h3 class="scen-card-title"><span class="scen-title-bar" style="background:#1c1917;"></span>Cómo se eligen estas simulaciones</h3>
+                <h3 class="scen-card-title"><span class="scen-title-bar" style="background:#1c1917;"></span><span>Cómo se eligen estas simulaciones</span></h3>
                 <ul class="scen-guide-list">
                   <li><strong>Tiradas reales de 350 escaños:</strong> cada tarjeta muestra una elección completa salida del simulador Monte Carlo jerárquico (Student-<em>t</em>, 52 circunscripciones LOREG Art. 163), preservando correlaciones territoriales y de bloque.</li>
                   <li><strong>Medoide típico por defecto:</strong> la primera simulación (1/5) es la tirada real más cercana a la mediana condicional de ese escenario.</li>
