@@ -396,25 +396,57 @@ def stream_download_bytes(
     *,
     max_bytes: int = 25 * 1024 * 1024,
     expected_sha256: str | None = None,
+    max_retries: int = 2,
+    retry_backoff: float = 0.25,
 ) -> bytes:
-    """Download ``url`` via streaming with strict size cap and optional SHA-256 check."""
+    """Download ``url`` via streaming with strict size cap, retries, and optional SHA-256 check."""
+    import time
+
+    import httpx
+
     if max_bytes <= 0:
         raise ValueError(f"max_bytes must be positive, got {max_bytes}")
-    buf = bytearray()
-    with client.stream("GET", url) as resp:
-        resp.raise_for_status()
-        raw_len = resp.headers.get("Content-Length")
-        if raw_len is not None and raw_len.strip().isdigit() and int(raw_len.strip()) > max_bytes:
-            raise ValueError(
-                f"Remote payload exceeds max_bytes ({raw_len} > {max_bytes}): {url}"
-            )
-        for chunk in resp.iter_bytes(chunk_size=65_536):
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                raise ValueError(
-                    f"Streamed response exceeded max_bytes ({len(buf)} > {max_bytes}): {url}"
-                )
-    payload = bytes(buf)
+
+    transient_statuses = frozenset({429, 500, 502, 503, 504})
+    last_exc: Exception | None = None
+    payload = b""
+
+    for attempt in range(max_retries + 1):
+        buf = bytearray()
+        try:
+            with client.stream("GET", url) as resp:
+                resp.raise_for_status()
+                raw_len = resp.headers.get("Content-Length")
+                if (
+                    raw_len is not None
+                    and raw_len.strip().isdigit()
+                    and int(raw_len.strip()) > max_bytes
+                ):
+                    raise ValueError(
+                        f"Remote payload exceeds max_bytes ({raw_len} > {max_bytes}): {url}"
+                    )
+                for chunk in resp.iter_bytes(chunk_size=65_536):
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ValueError(
+                            f"Streamed response exceeded max_bytes ({len(buf)} > {max_bytes}): "
+                            f"{url}"
+                        )
+            payload = bytes(buf)
+            last_exc = None
+            break
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            last_exc = exc
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in transient_statuses:
+                raise
+            last_exc = exc
+        if attempt < max_retries and retry_backoff > 0.0:
+            time.sleep(retry_backoff * (attempt + 1))
+
+    if last_exc is not None:
+        raise last_exc
+
     if expected_sha256 is not None:
         actual = hashlib.sha256(payload).hexdigest().lower()
         if actual != expected_sha256.lower():

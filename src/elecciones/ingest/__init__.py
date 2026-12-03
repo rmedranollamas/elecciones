@@ -100,19 +100,28 @@ def fetch_all(
         elections_dir=elections_dir,
     )
     # Refresh 29-N results until mid-Dec 2026 (captures Dec 4 CERA scrutiny when live)
+    rtve_warning: str | None = None
+    snap_2026_path = elec_root / "congress_2026_11.csv"
     should_refresh_2026 = not offline and (
         refresh_static
-        or not (elec_root / "congress_2026_11.csv").is_file()
+        or not snap_2026_path.is_file()
         or (refresh_live and datetime.now(MADRID_TZ).date() <= date(2026, 12, 12))
     )
     if should_refresh_2026:
-        res_26 = build_congress_2026_from_rtve(
-            offline=offline,
-            refresh=True,
-            raw_cache_dir=raw_cache_dir,
-            elections_dir=elections_dir,
-        )
-        election_counts["congress_2026-11"] = len(res_26)
+        try:
+            res_26 = build_congress_2026_from_rtve(
+                offline=offline,
+                refresh=True,
+                raw_cache_dir=raw_cache_dir,
+                elections_dir=elections_dir,
+            )
+            election_counts["congress_2026-11"] = len(res_26)
+        except (httpx.HTTPError, OSError, SchemaValidationError, ValueError) as exc:
+            if refresh_static or not snap_2026_path.is_file():
+                raise
+            res_26 = load_congress_results("2026-11", elections_dir=elections_dir)
+            election_counts["congress_2026-11"] = len(res_26)
+            rtve_warning = str(exc)
 
     hist_polls = build_national_2015_2023_polls(
         since=since,
@@ -182,7 +191,7 @@ def fetch_all(
     except (httpx.HTTPError, OSError, SchemaValidationError, ValueError) as exc:
         brujula_report = {"warning": str(exc)}
 
-    return {
+    out_summary: dict[str, Any] = {
         "constituencies": len(constituencies.constituencies),
         "parties": len(parties.parties),
         "elections": election_counts,
@@ -198,6 +207,9 @@ def fetch_all(
         "cis_3584_districts": len(cis_rows),
         "brujula_reconciliation": brujula_report,
     }
+    if rtve_warning is not None:
+        out_summary["rtve_2026_warning"] = rtve_warning
+    return out_summary
 
 
 __all__ = [
