@@ -708,13 +708,17 @@ def save_pollster_ratings(
     output_path: Path | None = None,
 ) -> Path:
     """Write ``PollsterRatingRecord`` rows to CSV (default under outputs/)."""
+    import io
+
+    from elecciones.config import atomic_write_bytes_if_changed
+
     target = output_path or (get_outputs_dir() / "pollster_ratings.csv")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=POLLSTER_RATINGS_COLUMNS)
-        writer.writeheader()
-        for r in records:
-            writer.writerow(r.to_dict())
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=POLLSTER_RATINGS_COLUMNS)
+    writer.writeheader()
+    for r in records:
+        writer.writerow(r.to_dict())
+    atomic_write_bytes_if_changed(target, buf.getvalue().encode("utf-8"))
     return target
 
 

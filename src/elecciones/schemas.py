@@ -311,10 +311,11 @@ class JsonArtifactMixin(SchemaModel):
         return cls.from_dict(raw)
 
     def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        from elecciones.config import atomic_write_text_if_changed
+
+        atomic_write_text_if_changed(
+            path,
             json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
 
 

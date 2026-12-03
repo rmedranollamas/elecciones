@@ -316,6 +316,21 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> P
     return atomic_write_bytes(path, content.encode(encoding))
 
 
+def atomic_write_bytes_if_changed(path: Path, data: bytes) -> bool:
+    """Atomically write ``data`` to ``path`` only if content differs; return True if written."""
+    if path.is_file() and path.read_bytes() == data:
+        return False
+    atomic_write_bytes(path, data)
+    return True
+
+
+def atomic_write_text_if_changed(
+    path: Path, content: str, *, encoding: str = "utf-8"
+) -> bool:
+    """Atomically write ``content`` to ``path`` only if encoded bytes differ."""
+    return atomic_write_bytes_if_changed(path, content.encode(encoding))
+
+
 def make_http_client(
     timeout: float = 30.0,
     *,

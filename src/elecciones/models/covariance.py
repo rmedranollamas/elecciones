@@ -206,13 +206,54 @@ def build_stage1_log_factor(
     keep = eigvals > 1e-10
     if not np.any(keep):
         return np.zeros((n_p, 1), dtype=np.float32)
-    eigvecs_k = eigvecs[:, keep]
-    eigvals_k = eigvals[keep]
-    # Deterministic sign canonicalization so BLAS eigenvector sign flips never alter RNG projections
-    max_rows = np.argmax(np.abs(eigvecs_k), axis=0)
-    signs = np.where(eigvecs_k[max_rows, np.arange(eigvecs_k.shape[1])] < 0.0, -1.0, 1.0)
-    eigvecs_k = eigvecs_k * signs[None, :]
-    factor = eigvecs_k * np.sqrt(eigvals_k)[None, :]
+    eigvecs_k = np.asarray(eigvecs[:, keep], dtype=np.float64)
+    eigvals_k = np.asarray(eigvals[keep], dtype=np.float64)
+    # Canonicalize both degenerate eigenspaces (e.g. uniform ridge across untracked
+    # parties) and eigenvector signs so BLAS/CPU differences never rotate Monte Carlo draws.
+    max_eig = float(np.max(np.abs(eigvals_k)))
+    n_k = eigvals_k.size
+    canon_vecs = np.empty_like(eigvecs_k)
+    idx = 0
+    while idx < n_k:
+        end = idx + 1
+        while end < n_k:
+            tol = max(
+                1e-9 * max(abs(float(eigvals_k[end])), abs(float(eigvals_k[end - 1]))),
+                1e-12 * max_eig,
+            )
+            if float(eigvals_k[end] - eigvals_k[end - 1]) > tol:
+                break
+            end += 1
+        span = end - idx
+        if span == 1:
+            vec = eigvecs_k[:, idx].copy()
+            max_abs = float(np.max(np.abs(vec)))
+            max_row = int(np.flatnonzero(np.abs(vec) >= max_abs - 1e-12)[0])
+            canon_vecs[:, idx] = -vec if vec[max_row] < 0.0 else vec
+        else:
+            subspace_proj = eigvecs_k[:, idx:end] @ eigvecs_k[:, idx:end].T
+            res = 0.5 * (subspace_proj + subspace_proj.T)
+            for offset in range(span):
+                col_norms = np.sum(res * res, axis=0)
+                max_norm = float(np.max(col_norms))
+                pivot = int(
+                    np.flatnonzero(col_norms >= max_norm - 1e-10 * max(1.0, max_norm))[0]
+                )
+                vec = res[:, pivot].copy()
+                for _ in range(2):
+                    for prev in range(offset):
+                        prev_q = canon_vecs[:, idx + prev]
+                        vec -= float(np.dot(prev_q, vec)) * prev_q
+                norm = float(np.linalg.norm(vec))
+                q = vec / norm if norm > 1e-12 else eigvecs_k[:, idx + offset].copy()
+                max_abs = float(np.max(np.abs(q)))
+                max_row = int(np.flatnonzero(np.abs(q) >= max_abs - 1e-12)[0])
+                if q[max_row] < 0.0:
+                    q = -q
+                canon_vecs[:, idx + offset] = q
+                res = res - np.outer(q, q @ res)
+        idx = end
+    factor = canon_vecs * np.sqrt(eigvals_k)[None, :]
     return np.asarray(factor, dtype=np.float32)
 
 

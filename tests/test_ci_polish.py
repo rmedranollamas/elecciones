@@ -1,0 +1,483 @@
+"""Regression tests for CI determinism, caching, non-clobbering writes, and observability."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from typer.testing import CliRunner
+
+from elecciones.backtest import compute_backtest_inputs_sha256
+from elecciones.cli import _backtest_cache_is_fresh, app
+from elecciones.config import (
+    DEFAULT_HYPERPARAMETERS,
+    SIMULATION_SEED,
+    atomic_write_bytes_if_changed,
+    atomic_write_text_if_changed,
+)
+from elecciones.ingest.cross_check import parse_brujula_polls, reconcile_with_brujula
+from elecciones.ingest.wikipedia import (
+    _write_national_polls_csv,
+    _write_regional_polls_csv,
+    is_cis_third_party_reestimation,
+    normalize_pollster_key,
+)
+from elecciones.models.covariance import build_stage1_log_factor
+from elecciones.models.kernel_aggregator import (
+    aggregate_kernel,
+    load_effective_national_2026_polls,
+)
+from elecciones.models.pollster_ratings import save_pollster_ratings
+from elecciones.models.provincial import project_2026_provinces
+from elecciones.schemas import (
+    BacktestSummary,
+    ModelBacktestMetrics,
+    PollRecord,
+    PollsterRatingRecord,
+    RegionalPollRecord,
+    TierCalibrationBucket,
+)
+
+
+def _make_sample_backtest_summary(
+    *,
+    inputs_sha256: str | None,
+    n_sims_per_race: int = 250,
+    horizons: list[int] | None = None,
+    seed: int = SIMULATION_SEED,
+) -> BacktestSummary:
+    metrics = ModelBacktestMetrics(
+        brier_score=0.02,
+        log_score=0.06,
+        vote_mae_national=1.0,
+        vote_mae_provincial=2.5,
+        seat_mae_provincial=0.4,
+        seat_mae_national=3.0,
+        coverage_80_provincial_seats=0.95,
+        coverage_95_provincial_seats=0.98,
+        coverage_80_national_seats=0.85,
+        coverage_95_national_seats=0.92,
+        coverage_80_provincial_votes=0.68,
+        coverage_95_provincial_votes=0.80,
+        coverage_80_national_votes=0.80,
+        coverage_95_national_votes=0.94,
+    )
+    cal_params: dict[str, Any] = {
+        "n_sims_per_race": n_sims_per_race,
+        "horizons": horizons if horizons is not None else [15, 6, 1],
+        "seed": seed,
+    }
+    if inputs_sha256 is not None:
+        cal_params["inputs_sha256"] = inputs_sha256
+    return BacktestSummary(
+        elections=("2023-07",),
+        total_constituency_races=52,
+        total_seats=350,
+        horizons={"T-15d": {"ensemble": metrics.to_dict()}},
+        models={"ensemble": metrics},
+        tier_calibration={"seguro": TierCalibrationBucket(total=10, hits=9, hit_rate=0.9)},
+        calibrated_parameters=cal_params,
+        per_election={},
+    )
+
+
+def test_atomic_write_if_changed_preserves_mtime_and_csv_writers(tmp_path: Path) -> None:
+    bin_path = tmp_path / "snap.bin"
+    assert atomic_write_bytes_if_changed(bin_path, b"alpha") is True
+    stat_first = bin_path.stat()
+    assert atomic_write_bytes_if_changed(bin_path, b"alpha") is False
+    stat_second = bin_path.stat()
+    assert stat_second.st_mtime_ns == stat_first.st_mtime_ns
+    assert stat_second.st_ino == stat_first.st_ino
+    assert atomic_write_bytes_if_changed(bin_path, b"beta") is True
+    assert bin_path.read_bytes() == b"beta"
+
+    txt_path = tmp_path / "snap.txt"
+    assert atomic_write_text_if_changed(txt_path, "hola\n") is True
+    assert atomic_write_text_if_changed(txt_path, "hola\n") is False
+    assert atomic_write_text_if_changed(txt_path, "adios\n") is True
+
+    nat_poll = PollRecord(
+        election_id="2026-11",
+        pollster="Sigma Dos",
+        media="El Mundo",
+        fieldwork_start=date(2026, 11, 1),
+        fieldwork_end=date(2026, 11, 3),
+        sample_size=1200,
+        party_shares={"PP": 0.33, "PSOE": 0.28, "VOX": 0.14},
+    )
+    nat_csv = tmp_path / "nat.csv"
+    _write_national_polls_csv([nat_poll], nat_csv)
+    nat_stat1 = nat_csv.stat()
+    _write_national_polls_csv([nat_poll], nat_csv)
+    nat_stat2 = nat_csv.stat()
+    assert nat_stat2.st_mtime_ns == nat_stat1.st_mtime_ns
+    assert nat_stat2.st_ino == nat_stat1.st_ino
+
+    reg_poll = RegionalPollRecord(
+        scope_type="ccaa",
+        scope_code="13",
+        pollster="Sigma Dos",
+        media="El Mundo",
+        fieldwork_start=date(2026, 11, 1),
+        fieldwork_end=date(2026, 11, 3),
+        sample_size=1000,
+        party_shares={"PP": 0.44, "PSOE": 0.22},
+    )
+    reg_csv = tmp_path / "reg.csv"
+    _write_regional_polls_csv([reg_poll], reg_csv)
+    reg_stat1 = reg_csv.stat()
+    _write_regional_polls_csv([reg_poll], reg_csv)
+    assert reg_csv.stat().st_mtime_ns == reg_stat1.st_mtime_ns
+
+    rating = PollsterRatingRecord(
+        pollster="Sigma Dos",
+        n_elections=5,
+        n_polls_2026=40,
+        shrunk_mae=1.5,
+        grade="A",
+        grade_weight=1.0,
+        herding_ratio=0.9,
+        herding_penalty=1.0,
+        delta_PP=0.3,
+        delta_PSOE=-0.2,
+        delta_VOX=0.1,
+        delta_FA=-0.1,
+        delta_PODEMOS=0.0,
+    )
+    ratings_csv = tmp_path / "pollster_ratings.csv"
+    save_pollster_ratings([rating], ratings_csv)
+    ratings_stat1 = ratings_csv.stat()
+    save_pollster_ratings([rating], ratings_csv)
+    assert ratings_csv.stat().st_mtime_ns == ratings_stat1.st_mtime_ns
+
+    summary = _make_sample_backtest_summary(inputs_sha256="abc123")
+    bt_json = tmp_path / "backtest_summary.json"
+    summary.save_json(bt_json)
+    bt_stat1 = bt_json.stat()
+    summary.save_json(bt_json)
+    assert bt_json.stat().st_mtime_ns == bt_stat1.st_mtime_ns
+
+
+def test_cis_official_study_descriptors_vs_third_party(tmp_path: Path) -> None:
+    official_labels = (
+        "CIS",
+        "CIS (barómetro)",
+        "CIS (Barómetro mensual)",
+        "CIS (preelectoral)",
+        "CIS (pre-electoral)",
+        "CIS (macroencuesta)",
+        "CIS (postelectoral)",
+        "CIS (flash)",
+        "CIS (encuesta flash)",
+    )
+    for label in official_labels:
+        assert is_cis_third_party_reestimation(label) is False
+        assert normalize_pollster_key(label) == "CIS"
+
+    third_party_labels = (
+        "CIS (Opina 360)",
+        "CIS (SocioMétrica)",
+        "CIS (40dB.)",
+    )
+    for label in third_party_labels:
+        assert is_cis_third_party_reestimation(label) is True
+        assert normalize_pollster_key(label) == label
+
+    js_path = tmp_path / "brujula.js"
+    payload = {
+        "encuestas": {
+            "encuestas": [
+                {
+                    "casa": "CIS (barómetro)",
+                    "medio": "",
+                    "campo_ini": "2026-11-01",
+                    "campo_fin": "2026-11-04",
+                    "n": 4000,
+                    "pct": {"PP": 31.0, "PSOE": 32.0, "VOX": 13.0},
+                },
+                {
+                    "casa": "CIS (preelectoral)",
+                    "medio": "",
+                    "campo_ini": "2026-11-06",
+                    "campo_fin": "2026-11-09",
+                    "n": 5000,
+                    "pct": {"PP": 31.5, "PSOE": 31.5, "VOX": 13.5},
+                },
+                {
+                    "casa": "CIS (Opina 360)",
+                    "medio": "Telecinco",
+                    "campo_ini": "2026-11-10",
+                    "campo_fin": "2026-11-12",
+                    "n": 1200,
+                    "pct": {"PP": 33.0, "PSOE": 28.0, "VOX": 14.0},
+                },
+            ]
+        }
+    }
+    js_path.write_text(f"window.__DATA__ = {json.dumps(payload)};", encoding="utf-8")
+    parsed = parse_brujula_polls(js_path)
+    assert len(parsed) == 3
+
+    by_end = {rec.fieldwork_end: rec for rec in parsed}
+    assert by_end[date(2026, 11, 4)].pollster == "CIS"
+    assert by_end[date(2026, 11, 4)].is_cis is True
+    assert by_end[date(2026, 11, 9)].pollster == "CIS"
+    assert by_end[date(2026, 11, 9)].is_cis is True
+    assert by_end[date(2026, 11, 12)].pollster == "CIS (Opina 360)"
+    assert by_end[date(2026, 11, 12)].is_cis is False
+
+    wiki_opina = PollRecord(
+        election_id="2026-11",
+        pollster="CIS (Opina 360)",
+        media="Telecinco",
+        fieldwork_start=date(2026, 11, 10),
+        fieldwork_end=date(2026, 11, 12),
+        sample_size=1200,
+        is_cis=False,
+        party_shares={"PP": 0.33, "PSOE": 0.28, "VOX": 0.14},
+    )
+    report = reconcile_with_brujula([wiki_opina], parsed)
+    assert report["brujula_total"] == 1
+    assert report["matched_polls"] == 1
+    assert report["unmatched_in_wikipedia"] == []
+
+
+def test_backtest_cache_content_addressed_and_mtime_fallback(tmp_path: Path) -> None:
+    polls_dir = tmp_path / "polls"
+    elections_dir = tmp_path / "elections"
+    metadata_dir = tmp_path / "metadata"
+    outputs_dir = tmp_path / "outputs"
+    for d in (polls_dir, elections_dir, metadata_dir, outputs_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    nat_hist = polls_dir / "national_2015_2023.csv"
+    nat_2026 = polls_dir / "national_2026.csv"
+    const_json = metadata_dir / "constituencies_2026.json"
+    c23_csv = elections_dir / "congress_2023_07.csv"
+    nat_hist.write_text("header\nrow1\n", encoding="utf-8")
+    nat_2026.write_text("header\nrow1\n", encoding="utf-8")
+    const_json.write_text('{"constituencies": []}\n', encoding="utf-8")
+    c23_csv.write_text("cpro,party,votes\n", encoding="utf-8")
+
+    sha = compute_backtest_inputs_sha256(
+        polls_dir=polls_dir,
+        elections_dir=elections_dir,
+        metadata_dir=metadata_dir,
+        hyperparams=DEFAULT_HYPERPARAMETERS,
+        horizons=(15, 6, 1),
+        seed=SIMULATION_SEED,
+    )
+    bt_path = outputs_dir / "backtest_summary.json"
+    _make_sample_backtest_summary(inputs_sha256=sha, n_sims_per_race=250).save_json(bt_path)
+
+    # Simulate fresh git checkout where input CSV mtime is newer than backtest_summary.json.
+    bt_mtime = bt_path.stat().st_mtime
+    os.utime(nat_hist, (bt_mtime + 120.0, bt_mtime + 120.0))
+    os.utime(nat_2026, (bt_mtime + 120.0, bt_mtime + 120.0))
+    os.utime(c23_csv, (bt_mtime + 120.0, bt_mtime + 120.0))
+    assert _backtest_cache_is_fresh(
+        bt_path,
+        elections_dir=elections_dir,
+        polls_dir=polls_dir,
+        metadata_dir=metadata_dir,
+        min_n_sims=40,
+        seed=SIMULATION_SEED,
+    )
+    assert _backtest_cache_is_fresh(
+        bt_path,
+        elections_dir=elections_dir,
+        polls_dir=polls_dir,
+        metadata_dir=metadata_dir,
+        min_n_sims=250,
+        seed=SIMULATION_SEED,
+    )
+    # Higher sim count, alternate horizons, or alternate seed must invalidate cache.
+    assert not _backtest_cache_is_fresh(
+        bt_path,
+        elections_dir=elections_dir,
+        polls_dir=polls_dir,
+        metadata_dir=metadata_dir,
+        min_n_sims=500,
+        seed=SIMULATION_SEED,
+    )
+    assert not _backtest_cache_is_fresh(
+        bt_path,
+        elections_dir=elections_dir,
+        polls_dir=polls_dir,
+        metadata_dir=metadata_dir,
+        min_n_sims=40,
+        horizons=(15, 6),
+        seed=SIMULATION_SEED,
+    )
+    assert not _backtest_cache_is_fresh(
+        bt_path,
+        elections_dir=elections_dir,
+        polls_dir=polls_dir,
+        metadata_dir=metadata_dir,
+        min_n_sims=40,
+        seed=SIMULATION_SEED + 1,
+    )
+
+    # Mutating any hashed input file must invalidate even with older mtime.
+    for target, updated in (
+        (nat_hist, "header\nrow1_changed\n"),
+        (nat_2026, "header\nrow2_changed\n"),
+        (const_json, '{"constituencies": [1]}\n'),
+        (c23_csv, "cpro,party,votes\n28,PP,100\n"),
+    ):
+        orig = target.read_text(encoding="utf-8")
+        target.write_text(updated, encoding="utf-8")
+        os.utime(target, (bt_mtime - 60.0, bt_mtime - 60.0))
+        assert not _backtest_cache_is_fresh(
+            bt_path,
+            elections_dir=elections_dir,
+            polls_dir=polls_dir,
+            metadata_dir=metadata_dir,
+            min_n_sims=40,
+            seed=SIMULATION_SEED,
+        )
+        target.write_text(orig, encoding="utf-8")
+
+    # Legacy cache without inputs_sha256 falls back to mtime checking.
+    _make_sample_backtest_summary(inputs_sha256=None, n_sims_per_race=250).save_json(bt_path)
+    legacy_mtime = bt_path.stat().st_mtime
+    for dep in (nat_hist, nat_2026, const_json, c23_csv):
+        os.utime(dep, (legacy_mtime - 10.0, legacy_mtime - 10.0))
+    assert _backtest_cache_is_fresh(
+        bt_path,
+        elections_dir=elections_dir,
+        polls_dir=polls_dir,
+        metadata_dir=metadata_dir,
+    )
+    os.utime(nat_2026, (legacy_mtime + 10.0, legacy_mtime + 10.0))
+    assert not _backtest_cache_is_fresh(
+        bt_path,
+        elections_dir=elections_dir,
+        polls_dir=polls_dir,
+        metadata_dir=metadata_dir,
+    )
+
+
+def test_kernel_log_factor_degenerate_eigenspace_determinism() -> None:
+    polls = load_effective_national_2026_polls()
+    as_of = date(2026, 11, 20)
+    s1 = aggregate_kernel(polls, as_of, target_election_date=date(2026, 11, 29))
+    proj = project_2026_provinces(s1.mean_shares, as_of)
+
+    f1 = build_stage1_log_factor(s1, proj, extra_days=9, rw_var_per_day=0.0014)
+    f2 = build_stage1_log_factor(s1, proj, extra_days=9, rw_var_per_day=0.0014)
+    assert np.array_equal(f1, f2)
+    assert f1.shape == (len(proj.party_ids), len(proj.party_ids))
+    assert np.all(np.isfinite(f1))
+
+    # Orthogonal factor columns and strictly positive reconstructed diagonal variances.
+    gram = f1.T @ f1
+    offdiag = gram - np.diag(np.diag(gram))
+    assert float(np.max(np.abs(offdiag))) < 1e-6
+    reconstructed_diag = np.diag(f1 @ f1.T)
+    assert np.all(reconstructed_diag > 0.0)
+
+
+def test_cli_fetch_and_run_all_surface_brujula_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = CliRunner()
+    fake_fetch_summary: dict[str, Any] = {
+        "constituencies": 52,
+        "parties": 27,
+        "elections": {"congress_2026-11": 52},
+        "polls_2015_2023": 1971,
+        "polls_2026": 664,
+        "polls_2026_effective": 664,
+        "polls_tracker": 0,
+        "polls_tracker_effective": 0,
+        "regional_polls_2026": 120,
+        "regional_polls_tracker": 0,
+        "cis_3584_districts": 52,
+        "brujula_reconciliation": {"warning": "Simulated Brujula cache miss"},
+    }
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("elecciones.ingest.fetch_all", lambda **_kw: fake_fetch_summary)
+    fetch_res = runner.invoke(app, ["fetch", "--offline"])
+    assert fetch_res.exit_code == 0, fetch_res.output
+    assert "Simulated Brujula cache miss" in fetch_res.output
+
+    # Set up isolated repo root with matching cached backtest summary so run-all skips LOOCV.
+    polls_dir = tmp_path / "data" / "polls"
+    elections_dir = tmp_path / "data" / "elections"
+    metadata_dir = tmp_path / "data" / "metadata"
+    outputs_dir = tmp_path / "data" / "outputs"
+    for d in (polls_dir, elections_dir, metadata_dir, outputs_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    (polls_dir / "national_2015_2023.csv").write_text("h\n", encoding="utf-8")
+    (polls_dir / "national_2026.csv").write_text("h\n", encoding="utf-8")
+    (metadata_dir / "constituencies_2026.json").write_text("{}\n", encoding="utf-8")
+    (elections_dir / "congress_2023_07.csv").write_text("cpro\n", encoding="utf-8")
+
+    sha = compute_backtest_inputs_sha256(
+        polls_dir=polls_dir,
+        elections_dir=elections_dir,
+        metadata_dir=metadata_dir,
+        hyperparams=DEFAULT_HYPERPARAMETERS,
+        horizons=(15, 6, 1),
+        seed=SIMULATION_SEED,
+    )
+    bt_out = outputs_dir / "backtest_summary.json"
+    _make_sample_backtest_summary(inputs_sha256=sha, n_sims_per_race=250).save_json(bt_out)
+
+    monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        "elecciones.models.pollster_ratings.compute_pollster_ratings",
+        lambda **_kw: [],
+    )
+    monkeypatch.setattr(
+        "elecciones.models.pollster_ratings.save_pollster_ratings",
+        lambda *_a, **_kw: outputs_dir / "pollster_ratings.csv",
+    )
+
+    def _fail_if_backtest(**_kw: Any) -> Any:
+        raise AssertionError("run_backtest should not execute when cache hash matches")
+
+    fake_bundle = SimpleNamespace(
+        national={
+            "seats": {
+                "PP": {"median": 133, "p10": 110, "p90": 155},
+                "PSOE": {"median": 115, "p10": 90, "p90": 140},
+            }
+        },
+        investiture=SimpleNamespace(deadlock_prob=0.01, first_ballot={}),
+        metadata=SimpleNamespace(
+            simulation_runtime_ms=10.0,
+            as_of_date=date(2026, 12, 3),
+            cycle_id="next",
+            n_polls_cycle=0,
+        ),
+    )
+
+    monkeypatch.setattr("elecciones.backtest.runner.run_backtest", _fail_if_backtest)
+    monkeypatch.setattr(
+        "elecciones.models.simulator.run_forecast_simulation",
+        lambda **_kw: fake_bundle,
+    )
+    monkeypatch.setattr(
+        "elecciones.viz.dashboard.generate_dashboard",
+        lambda **_kw: tmp_path / "docs" / "index.html",
+    )
+
+    run_all_res = runner.invoke(
+        app,
+        ["run-all", "--offline", "--cycle", "next", "--backtest-sims", "40"],
+    )
+    assert run_all_res.exit_code == 0, run_all_res.output
+    norm_out = " ".join(run_all_res.output.split())
+    assert "Next tracker: 0" in norm_out
+    assert "Simulated Brujula cache miss" in norm_out
+    assert "Reusing cached LOOCV calibration" in norm_out
