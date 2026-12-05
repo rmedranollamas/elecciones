@@ -9,8 +9,11 @@ on:
     inputs:
       cycle:
         description: "Electoral cycle ('next' continuous tracker or '2026-11' replay)"
-        type: string
+        type: choice
         default: "next"
+        options:
+          - "next"
+          - "2026-11"
       offline:
         description: "Run using cached/committed CSV snapshots instead of live HTTP"
         type: boolean
@@ -32,12 +35,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  update:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
     outputs:
       skip: ${{ steps.lifecycle.outputs.skip }}
+      cycle: ${{ steps.lifecycle.outputs.cycle }}
+      has_changes: ${{ steps.bundle.outputs.has_changes }}
     steps:
       - name: Check electoral lifecycle & cycle blackout guard
         id: lifecycle
@@ -46,18 +52,27 @@ jobs:
           FORCE_DURING_BLACKOUT: ${{ inputs.force_during_blackout }}
           FORCE_POST_ELECTION: ${{ inputs.force_post_election }}
         run: |
+          set -euo pipefail
           CYCLE="${CYCLE_INPUT:-next}"
+          case "$CYCLE" in
+            next|2026-11) ;;
+            *)
+              echo "::error::Unsupported cycle '${CYCLE}'; expected 'next' or '2026-11'."
+              exit 1
+              ;;
+          esac
+          echo "cycle=${CYCLE}" >> "$GITHUB_OUTPUT"
           NOW_CET=$(TZ=Europe/Madrid date +"%Y-%m-%dT%H:%M:%S")
           echo "Target cycle: $CYCLE | Madrid timestamp: $NOW_CET"
           if [[ "$CYCLE" == "2026-11" ]] && \
              [[ "$FORCE_DURING_BLACKOUT" != "true" ]] && \
-             [[ "$NOW_CET" > "2026-11-23T23:59:59" ]] && \
+             [[ ! "$NOW_CET" < "2026-11-24T00:00:00" ]] && \
              [[ "$NOW_CET" < "2026-11-29T20:00:00" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "LOREG Art. 69.7 blackout active for 2026-11 — skipping publication."
           elif [[ "$CYCLE" == "2026-11" ]] && \
                [[ "$FORCE_POST_ELECTION" != "true" ]] && \
-               [[ "$NOW_CET" > "2026-11-29T19:59:59" ]]; then
+               [[ ! "$NOW_CET" < "2026-11-29T20:00:00" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "29-N 2026-11 replay archived — skipping unless force_post_election=true."
           else
@@ -67,26 +82,34 @@ jobs:
       - name: Checkout repository
         if: steps.lifecycle.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv
         if: steps.lifecycle.outputs.skip != 'true'
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: false
+          save-cache: false
 
-      - name: Install Python 3.11 & dependencies
+      - name: Install pinned Python & dependencies
         if: steps.lifecycle.outputs.skip != 'true'
+        env:
+          UV_MALWARE_CHECK: "1"
         run: |
-          uv python install 3.11
+          uv python install
           uv sync --frozen
 
       - name: Run full tracker pipeline
         if: steps.lifecycle.outputs.skip != 'true'
         env:
-          CYCLE_INPUT: ${{ inputs.cycle }}
+          CYCLE_INPUT: ${{ steps.lifecycle.outputs.cycle }}
           OFFLINE_MODE: ${{ inputs.offline }}
           FORCE_DURING_BLACKOUT: ${{ inputs.force_during_blackout }}
         run: |
+          set -euo pipefail
           CYCLE="${CYCLE_INPUT:-next}"
           ARGS=(--cycle "$CYCLE")
           if [[ "$OFFLINE_MODE" == "true" ]]; then
@@ -97,115 +120,320 @@ jobs:
           fi
           uv run elecciones run-all "${ARGS[@]}"
 
-      - name: Verify dashboard & CLI invariants before publishing
+      - name: Verify dashboard, security & CLI invariants before publishing
         if: steps.lifecycle.outputs.skip != 'true'
-        run: uv run pytest tests/test_dashboard_cli.py
+        run: >-
+          uv run pytest
+          tests/test_dashboard_cli.py
+          tests/test_security_lifecycle.py
+          tests/test_frontend_modules.py
+          tests/test_security_cicd.py
 
-      - name: Commit updated data snapshots and docs dashboard
-        id: commit
+      - name: Stage allowlisted forecast bundle & Pages site
+        id: bundle
         if: steps.lifecycle.outputs.skip != 'true'
-        env:
-          TARGET_REF: ${{ github.ref_name }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -- data/polls data/elections/congress_2026_11.csv data/metadata/coalition_transfers.json data/outputs docs/index.html
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(data): update poll tracker, ratings & dashboard [skip ci]"
-            git pull --rebase --autostash origin -- "${TARGET_REF}"
-            git push origin -- "HEAD:${TARGET_REF}"
-            echo "committed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No forecast changes to commit."
-            echo "committed=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          ALLOWLIST=(
+            "data/polls/cis_3584_provincial.csv"
+            "data/polls/national_2026.csv"
+            "data/polls/national_tracker.csv"
+            "data/polls/regional_2026.csv"
+            "data/polls/regional_tracker.csv"
+            "data/elections/congress_2026_11.csv"
+            "data/metadata/coalition_transfers.json"
+            "data/outputs/backtest_summary.json"
+            "data/outputs/forecast_29n.json"
+            "data/outputs/forecast_tracker.json"
+            "data/outputs/pollster_ratings.csv"
+            "docs/index.html"
+          )
+
+          if [[ -L docs/index.html ]] || [[ ! -f docs/index.html ]] || [[ ! -s docs/index.html ]]; then
+            echo "::error::docs/index.html must be a non-empty regular non-symlink file."
+            exit 1
           fi
+
+          BUNDLE_DIR="${RUNNER_TEMP}/forecast_bundle"
+          PAGES_DIR="${RUNNER_TEMP}/pages_site"
+          rm -rf "$BUNDLE_DIR" "$PAGES_DIR"
+          mkdir -p "$BUNDLE_DIR" "$PAGES_DIR"
+
+          for rel in "${ALLOWLIST[@]}"; do
+            if [[ -L "$rel" ]]; then
+              echo "::error::Refusing symlink in allowlisted output path: ${rel}"
+              exit 1
+            fi
+            if [[ -f "$rel" ]]; then
+              mkdir -p "${BUNDLE_DIR}/$(dirname "$rel")"
+              cp --no-dereference "$rel" "${BUNDLE_DIR}/${rel}"
+            fi
+          done
+
+          cp --no-dereference docs/index.html "${PAGES_DIR}/index.html"
+
+          if [[ -n "$(git status --porcelain -- "${ALLOWLIST[@]}")" ]]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload allowlisted forecast snapshot artifact
+        if: >-
+          steps.lifecycle.outputs.skip != 'true' &&
+          steps.bundle.outputs.has_changes == 'true' &&
+          github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: forecast-snapshot-bundle
+          path: ${{ runner.temp }}/forecast_bundle
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: false
+
+      - name: Upload Pages artifact
+        if: steps.lifecycle.outputs.skip != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/pages_site
 
       - name: Write workflow step summary
         if: always()
         env:
           LIFECYCLE_SKIP: ${{ steps.lifecycle.outputs.skip }}
-          COMMITTED: ${{ steps.commit.outputs.committed }}
-          TARGET_CYCLE: ${{ inputs.cycle }}
+          HAS_CHANGES: ${{ steps.bundle.outputs.has_changes }}
+          TARGET_CYCLE: ${{ steps.lifecycle.outputs.cycle }}
         run: |
-          python3 - <<'PY'
+          set -euo pipefail
+          if [[ -z "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            exit 0
+          fi
+          if [[ "${LIFECYCLE_SKIP}" == "true" ]]; then
+            {
+              echo "## Elecciones Tracker Scorecard"
+              echo ""
+              echo "- **Status:** Skipped by LOREG blackout / lifecycle gate."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! command -v uv >/dev/null 2>&1 || [[ ! -x .venv/bin/python ]]; then
+            {
+              echo "## Elecciones Tracker Scorecard"
+              echo ""
+              echo "- **Status:** Build failed before uv environment initialization."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          uv run --no-sync python - <<'PY'
           import json
           import os
+          import re
           from pathlib import Path
 
           summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
           if not summary_file:
               raise SystemExit(0)
 
+          def _clean_md(value: object) -> str:
+              return re.sub(r"[`\r\n|<>]", "", str(value)).strip()
+
+          raw_cycle = (os.environ.get("TARGET_CYCLE") or "next").strip()
+          cycle = raw_cycle if raw_cycle in {"next", "2026-11"} else "invalid"
+          has_changes = "true" if os.environ.get("HAS_CHANGES") == "true" else "false"
+
           lines: list[str] = ["## Elecciones Tracker Scorecard", ""]
-          if os.environ.get("LIFECYCLE_SKIP") == "true":
-              lines.append("- **Status:** Skipped by LOREG blackout / lifecycle gate.")
-          else:
-              cycle = (os.environ.get("TARGET_CYCLE") or "next").strip() or "next"
-              candidates = (
-                  [Path("data/outputs/forecast_29n.json"), Path("data/outputs/forecast_tracker.json")]
-                  if cycle == "29n"
-                  else [Path("data/outputs/forecast_tracker.json"), Path("data/outputs/forecast_29n.json")]
+          candidates = (
+              [Path("data/outputs/forecast_29n.json"), Path("data/outputs/forecast_tracker.json")]
+              if cycle == "2026-11"
+              else [Path("data/outputs/forecast_tracker.json"), Path("data/outputs/forecast_29n.json")]
+          )
+          forecast_path = next((p for p in candidates if p.is_file()), None)
+          lines.append(f"- **Cycle:** `{cycle}` · **Pending snapshot changes:** `{has_changes}`")
+
+          if forecast_path is not None:
+              data = json.loads(forecast_path.read_text(encoding="utf-8"))
+              meta = data.get("metadata", {})
+              deadlock = data.get("investiture", {}).get("deadlock_prob")
+              deadlock_str = f"{float(deadlock) * 100:.2f}%" if deadlock is not None else "n/a"
+              lines.append(
+                  f"- **As of:** `{_clean_md(meta.get('as_of_date', 'n/a'))}` · "
+                  f"**Cycle polls:** `{int(meta.get('n_polls_cycle', 0))}` "
+                  f"(2026 sample: `{int(meta.get('n_polls_2026', 0))}`) · "
+                  f"**Art. 99.5 deadlock risk:** `{deadlock_str}`"
               )
-              forecast_path = next((p for p in candidates if p.is_file()), None)
-              committed = os.environ.get("COMMITTED", "false")
-              lines.append(f"- **Cycle:** `{cycle}` · **Committed changes:** `{committed}`")
+              seats = data.get("national", {}).get("seats", {})
+              votes = data.get("national", {}).get("vote_shares", {})
+              top_parties = sorted(
+                  seats.items(),
+                  key=lambda kv: (-int(kv[1].get("median", 0)), -float(kv[1].get("mean", 0.0))),
+              )[:6]
+              if top_parties:
+                  lines.extend([
+                      "",
+                      "| Party | Mean Vote | Median Seats (P10–P90) |",
+                      "| --- | ---: | ---: |",
+                  ])
+                  for pid, s_info in top_parties:
+                      v_mean = float(votes.get(pid, {}).get("mean", 0.0)) * 100.0
+                      lines.append(
+                          f"| `{_clean_md(pid)}` | {v_mean:.1f}% | {int(s_info.get('median', 0))} "
+                          f"({int(s_info.get('p10', 0))}–{int(s_info.get('p90', 0))}) |"
+                      )
 
-              if forecast_path is not None:
-                  data = json.loads(forecast_path.read_text(encoding="utf-8"))
-                  meta = data.get("metadata", {})
-                  deadlock = data.get("investiture", {}).get("deadlock_prob")
-                  deadlock_str = f"{float(deadlock) * 100:.2f}%" if deadlock is not None else "n/a"
-                  lines.append(
-                      f"- **As of:** `{meta.get('as_of_date', 'n/a')}` · "
-                      f"**Cycle polls:** `{meta.get('n_polls_cycle', 0)}` "
-                      f"(2026 sample: `{meta.get('n_polls_2026', 0)}`) · "
-                      f"**Art. 99.5 deadlock risk:** `{deadlock_str}`"
-                  )
-                  seats = data.get("national", {}).get("seats", {})
-                  votes = data.get("national", {}).get("vote_shares", {})
-                  top_parties = sorted(
-                      seats.items(),
-                      key=lambda kv: (-int(kv[1].get("median", 0)), -float(kv[1].get("mean", 0.0))),
-                  )[:6]
-                  if top_parties:
-                      lines.extend([
-                          "",
-                          "| Party | Mean Vote | Median Seats (P10–P90) |",
-                          "| --- | ---: | ---: |",
-                      ])
-                      for pid, s_info in top_parties:
-                          v_mean = float(votes.get(pid, {}).get("mean", 0.0)) * 100.0
-                          lines.append(
-                              f"| `{pid}` | {v_mean:.1f}% | {s_info.get('median', 0)} "
-                              f"({s_info.get('p10', 0)}–{s_info.get('p90', 0)}) |"
-                          )
-
-              bt_path = Path("data/outputs/backtest_summary.json")
-              if bt_path.is_file():
-                  bt = json.loads(bt_path.read_text(encoding="utf-8"))
-                  ens = bt.get("models", {}).get("ensemble", {})
-                  if ens:
-                      lines.extend([
-                          "",
-                          f"- **LOOCV Ensemble:** National Vote MAE `{float(ens.get('vote_mae_national', 0.0)):.3f}pp` · "
-                          f"Seat MAE `{float(ens.get('seat_mae_national', 0.0)):.2f}` · "
-                          f"Log Score `{float(ens.get('log_score', 0.0)):.4f}`",
-                      ])
+          bt_path = Path("data/outputs/backtest_summary.json")
+          if bt_path.is_file():
+              bt = json.loads(bt_path.read_text(encoding="utf-8"))
+              ens = bt.get("models", {}).get("ensemble", {})
+              if ens:
+                  lines.extend([
+                      "",
+                      f"- **LOOCV Ensemble:** National Vote MAE `{float(ens.get('vote_mae_national', 0.0)):.3f}pp` · "
+                      f"Seat MAE `{float(ens.get('seat_mae_national', 0.0)):.2f}` · "
+                      f"Log Score `{float(ens.get('log_score', 0.0)):.4f}`",
+                  ])
 
           with Path(summary_file).open("a", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")
           PY
 
-      - name: Upload Pages artifact
-        if: steps.lifecycle.outputs.skip != 'true'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+  commit:
+    needs: build
+    if: >-
+      ${{
+        needs.build.outputs.skip != 'true' &&
+        needs.build.outputs.has_changes == 'true' &&
+        github.ref == 'refs/heads/main'
+      }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: docs
+          persist-credentials: false
+
+      - name: Download allowlisted forecast snapshot artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: forecast-snapshot-bundle
+          path: ${{ runner.temp }}/forecast_bundle
+          digest-mismatch: error
+
+      - name: Validate allowlist, verify main HEAD, and push via ephemeral token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EXPECTED_REF}" != "refs/heads/main" ]]; then
+            echo "::error::Refusing automated commit on non-main ref: ${EXPECTED_REF}"
+            exit 1
+          fi
+
+          BUNDLE_DIR="${RUNNER_TEMP}/forecast_bundle"
+          if [[ ! -d "$BUNDLE_DIR" ]]; then
+            echo "::error::Missing downloaded forecast bundle directory."
+            exit 1
+          fi
+
+          if [[ -n "$(find "$BUNDLE_DIR" -type l)" ]] || [[ -n "$(find "$BUNDLE_DIR" ! -type d ! -type f)" ]]; then
+            echo "::error::Symlinks or special files detected in downloaded forecast bundle; aborting."
+            exit 1
+          fi
+
+          ALLOWLIST=(
+            "data/polls/cis_3584_provincial.csv"
+            "data/polls/national_2026.csv"
+            "data/polls/national_tracker.csv"
+            "data/polls/regional_2026.csv"
+            "data/polls/regional_tracker.csv"
+            "data/elections/congress_2026_11.csv"
+            "data/metadata/coalition_transfers.json"
+            "data/outputs/backtest_summary.json"
+            "data/outputs/forecast_29n.json"
+            "data/outputs/forecast_tracker.json"
+            "data/outputs/pollster_ratings.csv"
+            "docs/index.html"
+          )
+
+          declare -A ALLOWED=()
+          for rel in "${ALLOWLIST[@]}"; do
+            ALLOWED["$rel"]=1
+          done
+
+          while IFS= read -r -d '' found; do
+            rel="${found#"${BUNDLE_DIR}/"}"
+            if [[ -z "${ALLOWED[$rel]:-}" ]]; then
+              echo "::error::Unexpected non-allowlisted file in artifact bundle: ${rel}"
+              exit 1
+            fi
+          done < <(find "$BUNDLE_DIR" -type f -print0)
+
+          STAGED_FILES=()
+          for rel in "${ALLOWLIST[@]}"; do
+            src="${BUNDLE_DIR}/${rel}"
+            if [[ -f "$src" ]]; then
+              if [[ -L "$rel" ]]; then
+                echo "::error::Refusing to overwrite symlink in workspace: ${rel}"
+                exit 1
+              fi
+              mkdir -p "$(dirname "$rel")"
+              cp --no-dereference "$src" "$rel"
+              STAGED_FILES+=("$rel")
+            fi
+          done
+
+          if [[ "${#STAGED_FILES[@]}" -eq 0 ]]; then
+            echo "No allowlisted files present in bundle; skipping commit."
+            exit 0
+          fi
+
+          git add -- "${STAGED_FILES[@]}"
+
+          while IFS= read -r staged; do
+            if [[ -n "$staged" ]] && [[ -z "${ALLOWED[$staged]:-}" ]]; then
+              echo "::error::Unexpected path staged for commit: ${staged}"
+              exit 1
+            fi
+          done < <(git diff --cached --name-only)
+
+          if git diff --cached --quiet; then
+            echo "No forecast changes to commit."
+            exit 0
+          fi
+
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          trap 'unset AUTH_HEADER GH_TOKEN' EXIT
+
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" fetch --no-tags --depth=1 origin main
+          REMOTE_SHA=$(git rev-parse FETCH_HEAD)
+          if [[ "$REMOTE_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::origin/main advanced from ${EXPECTED_SHA} to ${REMOTE_SHA} during build; aborting instead of rebasing untested artifacts."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(data): update poll tracker, ratings & dashboard"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin "HEAD:refs/heads/main"
 
   deploy:
-    needs: update
-    if: ${{ needs.update.outputs.skip != 'true' }}
-    runs-on: ubuntu-latest
+    needs: [build, commit]
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        needs.build.result == 'success' &&
+        needs.build.outputs.skip != 'true' &&
+        (needs.commit.result == 'success' || needs.commit.result == 'skipped') &&
+        github.ref == 'refs/heads/main'
+      }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
@@ -214,10 +442,8 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Setup GitHub Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
-        with:
-          enablement: true
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
