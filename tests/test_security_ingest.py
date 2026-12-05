@@ -620,8 +620,15 @@ def test_sec008_wikitable_grid_caps_and_linear_redos_parsers(
     assert time.perf_counter() - t0 < 0.5
     assert len(cuadro) == 52
 
-    # 4. _strip_wiki_markup linear on repeated unclosed tags/links/templates + preserves legitimate
-    for payload in ("<ref>" * 5_000, "<sup>" * 5_000, "[[a|" * 5_000, "{{" * 5_000):
+    # 4. _strip_wiki_markup linear on repeated unclosed/nested tags/links/templates + legitimate
+    for payload in (
+        "<ref>" * 5_000,
+        "<sup>" * 5_000,
+        "[[a|" * 5_000,
+        "[[a|" * 8_000 + "]]",
+        "[[a|" * 8_000 + "]]" * 100,
+        "{{" * 5_000,
+    ):
         t0 = time.perf_counter()
         _strip_wiki_markup(payload)
         assert time.perf_counter() - t0 < 0.5
@@ -863,23 +870,34 @@ def test_sec015_symlink_refusal_and_path_segment_guards(
         )
     assert victim.read_text(encoding="utf-8") == "DO_NOT_TOUCH"
 
-    # Path traversal validation on elections.py public helpers
-    for bad_name in ("../escape.xml", "sub/file.xml", "..", ".", "a\\b.xml"):
+    # Path traversal, trailing-newline, and control-char validation on elections.py public helpers
+    for bad_name in (
+        "../escape.xml",
+        "sub/file.xml",
+        "..",
+        ".",
+        "a\\b.xml",
+        "sample.xml\n",
+        "sample\x00.xml",
+    ):
         with pytest.raises(ValueError, match="Invalid cache filename"):
             ensure_cached_file(
                 bad_name, "https://www.boe.es/x", offline=True, raw_cache_dir=tmp_path
             )
 
-    with pytest.raises(ValueError, match="Invalid Infoelectoral election_code"):
-        _ensure_infoelectoral_dir("../escape", offline=True, raw_cache_dir=tmp_path)
+    for bad_code in ("../escape", "02202307\n"):
+        with pytest.raises(ValueError, match="Invalid Infoelectoral election_code"):
+            _ensure_infoelectoral_dir(bad_code, offline=True, raw_cache_dir=tmp_path)
     with pytest.raises(ValueError, match="Unsupported Infoelectoral election_code"):
         _ensure_infoelectoral_dir("02209999", offline=False, raw_cache_dir=tmp_path)
     assert not (tmp_path / "infoelectoral" / "02209999").exists()
 
-    with pytest.raises(ValueError, match="Invalid election_id"):
-        load_congress_results("../../etc/passwd", elections_dir=tmp_path)
-    with pytest.raises(ValueError, match="Invalid election_id"):
-        build_congress_from_dat("../bad", "02201911", offline=True, raw_cache_dir=tmp_path)
+    for bad_eid in ("../../etc/passwd", "2023-07\n"):
+        with pytest.raises(ValueError, match="Invalid election_id"):
+            load_congress_results(bad_eid, elections_dir=tmp_path)
+    for bad_eid in ("../bad", "2023-07\n"):
+        with pytest.raises(ValueError, match="Invalid election_id"):
+            build_congress_from_dat(bad_eid, "02201911", offline=True, raw_cache_dir=tmp_path)
 
 
 # ---------------------------------------------------------------------------

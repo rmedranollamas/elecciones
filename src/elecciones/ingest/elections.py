@@ -446,10 +446,10 @@ _SORTED_PROVINCE_ALIASES: Final[tuple[tuple[str, str], ...]] = tuple(
     sorted(_PROVINCE_ALIASES.items(), key=lambda kv: (-len(kv[0]), kv[0]))
 )
 
-_INFOELECTORAL_DAT_RE: Final[re.Pattern[str]] = re.compile(r"^0[378][0-9A-Za-z_.-]+\.DAT$")
-_INFOELECTORAL_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^\d{8}$")
-_ELECTION_ID_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}$")
-_BOE_INT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^(?:\d{1,3}(?:\.\d{3})+|\d+)$")
+_INFOELECTORAL_DAT_RE: Final[re.Pattern[str]] = re.compile(r"\A0[378][0-9A-Za-z_.-]+\.DAT\Z")
+_INFOELECTORAL_CODE_RE: Final[re.Pattern[str]] = re.compile(r"\A\d{8}\Z")
+_ELECTION_ID_RE: Final[re.Pattern[str]] = re.compile(r"\A\d{4}-\d{2}\Z")
+_BOE_INT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\A(?:\d{1,3}(?:\.\d{3})+|\d+)\Z")
 
 
 def resolve_cpro_from_name(raw_name: str) -> str:
@@ -495,6 +495,7 @@ def ensure_cached_file(
         or filename in {".", ".."}
         or "/" in filename
         or "\\" in filename
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in filename)
         or Path(filename).name != filename
     ):
         raise ValueError(f"Invalid cache filename (expected plain basename): {filename!r}")
@@ -1675,7 +1676,7 @@ def _strip_html_tag_blocks(text: str, tag: str) -> str:
 
 
 def _strip_wiki_links(text: str) -> str:
-    """Linearly unwrap ``[[Target|Display]]`` and ``[[Target]]`` wiki links."""
+    """Linearly unwrap ``[[Target|Display]]`` and ``[[Target]]`` wiki links in O(n)."""
     out: list[str] = []
     pos = 0
     n = len(text)
@@ -1688,13 +1689,10 @@ def _strip_wiki_links(text: str) -> str:
         if end < 0:
             out.append(text[pos:])
             break
-        nested = text.find("[[", start + 2, end)
-        if nested >= 0:
-            out.append(text[pos:nested])
-            pos = nested
-            continue
-        out.append(text[pos:start])
-        inner = text[start + 2 : end]
+        nested = text.rfind("[[", start + 2, end)
+        link_start = nested if nested >= 0 else start
+        out.append(text[pos:link_start])
+        inner = text[link_start + 2 : end]
         pipe = inner.find("|")
         out.append(inner[pipe + 1 :] if pipe >= 0 else inner)
         pos = end + 2
