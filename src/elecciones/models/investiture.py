@@ -287,7 +287,7 @@ def _sum_seat_columns(
 ) -> np.ndarray:
     """Sum national seats across ``parties`` for every simulation row ``(n_sims,)``."""
     n_sims = seats_matrix.shape[0]
-    cols = [p_idx[p] for p in parties if p in p_idx]
+    cols = [p_idx[p] for p in dict.fromkeys(parties) if p in p_idx]
     if not cols:
         return np.zeros(n_sims, dtype=np.int32)
     return np.asarray(seats_matrix[:, cols].sum(axis=1), dtype=np.int32)
@@ -356,7 +356,7 @@ def _sum_share_columns(
 ) -> np.ndarray:
     """Sum national vote shares across ``parties`` for every simulation row ``(n_sims,)``."""
     n_sims = shares_matrix.shape[0]
-    cols = [p_idx[p] for p in parties if p in p_idx]
+    cols = [p_idx[p] for p in dict.fromkeys(parties) if p in p_idx]
     if not cols:
         return np.zeros(n_sims, dtype=np.float64)
     return np.asarray(shares_matrix[:, cols].sum(axis=1), dtype=np.float64)
@@ -904,7 +904,7 @@ def compute_investiture_summary(
     right_2 = right_yes_2 > _sum_seat_columns(
         seats_mat,
         p_idx,
-        (*MAJORITY_HISTOGRAM_PSOE_ALLIES[:-3], "BNG", "JUNTS"),
+        (*MAJORITY_HISTOGRAM_PSOE_ALLIES[:-3], "JUNTS"),
     )
     left_yes_parties = (
         "PSOE",

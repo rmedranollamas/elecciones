@@ -39,7 +39,9 @@ from elecciones.models.investiture import compute_investiture_summary
 from elecciones.models.kernel_aggregator import (
     DEFAULT_NATIONAL_BLANK_SHARE,
     Stage1Result,
+    _merge_anchor_poll,
     build_29n_baseline_poll,
+    filter_polls_as_of,
     resolve_target_election_date,
     summarize_latest_poll,
 )
@@ -48,6 +50,7 @@ from elecciones.models.provincial import project_2026_provinces, project_tracker
 from elecciones.schemas import (
     AUTONOMOUS_CITY_CPROS,
     AllocationInput,
+    ConstituencyElectionResult,
     ConstituencyForecast,
     ForecastBundle,
     ForecastEngine,
@@ -55,6 +58,8 @@ from elecciones.schemas import (
     LastSeatBattle,
     PartyConstituencyProjection,
     PartyNationalSeats,
+    PollRecord,
+    RegionalPollRecord,
     SeatSlot,
     VoteShareInterval,
     classify_seat_tier,
@@ -169,6 +174,8 @@ def run_forecast_simulation(  # noqa: C901 — full Stages 1-4 election/tracker 
     )
 
     stage1_blank_share = DEFAULT_NATIONAL_BLANK_SHARE
+    baseline_anchor: PollRecord | None = None
+    anchor_rows: list[ConstituencyElectionResult] | None = None
     if eff_cycle == CURRENT_TRACKER_CYCLE_ID:
         tracker_csv = polls_root / "national_tracker.csv"
         base_tracker = load_national_polls(tracker_csv) if tracker_csv.is_file() else []
@@ -197,7 +204,8 @@ def run_forecast_simulation(  # noqa: C901 — full Stages 1-4 election/tracker 
         anchor_blanks = sum(r.blancos for r in anchor_rows)
         if anchor_valid > 0:
             stage1_blank_share = anchor_blanks / anchor_valid
-        stage1_polls = [build_29n_baseline_poll(elections_dir=anchor_elec_dir), *cycle_polls]
+        baseline_anchor = build_29n_baseline_poll(elections_dir=anchor_elec_dir)
+        stage1_polls = list(cycle_polls)
     else:
         cycle_polls = list(polls_26)
         stage1_polls = list(polls_26)
@@ -222,6 +230,7 @@ def run_forecast_simulation(  # noqa: C901 — full Stages 1-4 election/tracker 
         exclude_cis_headline=exclude_cis_headline,
         blank_share=stage1_blank_share,
         compute_cis_sensitivity=True,
+        anchor_poll=baseline_anchor,
     )
 
     # Preload shared Stage 2 datasets once for headline and 6 (engine x cis) counterfactuals
@@ -231,6 +240,10 @@ def run_forecast_simulation(  # noqa: C901 — full Stages 1-4 election/tracker 
     cis_prov_raw = load_cis_3584_provincial(cis_csv) if cis_csv.is_file() else {}
     reg_csv = polls_root / "regional_2026.csv"
     reg_polls_26 = load_regional_polls(reg_csv) if reg_csv.is_file() else []
+    reg_tracker_csv = polls_root / "regional_tracker.csv"
+    reg_polls_tracker: list[RegionalPollRecord] = (
+        load_regional_polls(reg_tracker_csv) if reg_tracker_csv.is_file() else []
+    )
 
     # Stage 2: Masked 52-Province Projection & Regional Poll Shrinkage
     if eff_cycle == CURRENT_TRACKER_CYCLE_ID:
@@ -240,11 +253,14 @@ def run_forecast_simulation(  # noqa: C901 — full Stages 1-4 election/tracker 
             blank_nat=s1.blank_share,
             constituencies=consts_cat,
             parties=parties_cat,
+            baseline_results=anchor_rows,
+            regional_polls=reg_polls_tracker,
             ratings=ratings,
             hyperparams=hyperparams,
             elections_dir=elec_root,
             polls_dir=polls_root,
             metadata_dir=meta_root,
+            exclude_cis_headline=exclude_cis_headline,
         )
     else:
         s2 = project_2026_provinces(
@@ -266,42 +282,59 @@ def run_forecast_simulation(  # noqa: C901 — full Stages 1-4 election/tracker 
         )
 
     # Precompute all 6 (engine x cis) Stage 1 targets & Stage 2 sparse matrices (~18 KB JSON)
+    has_non_cis_stage1 = bool(
+        filter_polls_as_of(
+            _merge_anchor_poll(stage1_polls, baseline_anchor),
+            eff_as_of,
+            exclude_cis_headline=True,
+        )
+    )
     counterfactual_stage2: dict[str, dict[str, dict[str, dict[str, float]]]] = {}
     stage1_by_mode: dict[str, dict[str, dict[str, float]]] = {}
+    prev_s1_modes: dict[str, Stage1Result] | None = None
     for cis_key, cis_ex in (("with_cis", False), ("without_cis", True)):
-        k_m = run_stage1(
-            polls_26,
-            eff_as_of,
-            engine="kernel",
-            election_id="2026-11",
-            target_election_date=ELECTION_DATE_2026,
-            ratings=ratings,
-            hyperparams=hyperparams,
-            exclude_cis_headline=cis_ex,
-            compute_cis_sensitivity=False,
-        )
-        ss_m = run_stage1(
-            polls_26,
-            eff_as_of,
-            engine="state_space",
-            election_id="2026-11",
-            target_election_date=ELECTION_DATE_2026,
-            ratings=ratings,
-            hyperparams=hyperparams,
-            exclude_cis_headline=cis_ex,
-            compute_cis_sensitivity=False,
-        )
-        en_m = combine_stage1_results(
-            k_m,
-            ss_m,
-            w_kernel=hyperparams.ensemble_weight_kernel,
-            w_state_space=hyperparams.ensemble_weight_state_space,
-        )
-        s1_modes: dict[str, Stage1Result] = {
-            "ensemble": en_m,
-            "kernel": k_m,
-            "state_space": ss_m,
-        }
+        if cis_ex and not has_non_cis_stage1 and prev_s1_modes is not None:
+            s1_modes = prev_s1_modes
+        else:
+            k_m = run_stage1(
+                stage1_polls,
+                eff_as_of,
+                engine="kernel",
+                election_id=eff_cycle,
+                target_election_date=target_elec_date,
+                ratings=ratings,
+                hyperparams=hyperparams,
+                exclude_cis_headline=cis_ex,
+                blank_share=stage1_blank_share,
+                compute_cis_sensitivity=False,
+                anchor_poll=baseline_anchor,
+            )
+            ss_m = run_stage1(
+                stage1_polls,
+                eff_as_of,
+                engine="state_space",
+                election_id=eff_cycle,
+                target_election_date=target_elec_date,
+                ratings=ratings,
+                hyperparams=hyperparams,
+                exclude_cis_headline=cis_ex,
+                blank_share=stage1_blank_share,
+                compute_cis_sensitivity=False,
+                anchor_poll=baseline_anchor,
+            )
+            en_m = combine_stage1_results(
+                k_m,
+                ss_m,
+                w_kernel=hyperparams.ensemble_weight_kernel,
+                w_state_space=hyperparams.ensemble_weight_state_space,
+            )
+            s1_modes = {
+                "ensemble": en_m,
+                "kernel": k_m,
+                "state_space": ss_m,
+            }
+            if not cis_ex:
+                prev_s1_modes = s1_modes
         stage1_by_mode[cis_key] = {
             eng_k: {p: round(float(v), 5) for p, v in res_m.mean_shares.items()}
             for eng_k, res_m in s1_modes.items()
@@ -310,6 +343,22 @@ def run_forecast_simulation(  # noqa: C901 — full Stages 1-4 election/tracker 
         for eng_k, res_m in s1_modes.items():
             if cis_ex == exclude_cis_headline and eng_k == engine:
                 proj_m = s2
+            elif eff_cycle == CURRENT_TRACKER_CYCLE_ID:
+                proj_m = project_tracker_provinces(
+                    res_m.mean_shares,
+                    eff_as_of,
+                    blank_nat=res_m.blank_share,
+                    constituencies=consts_cat,
+                    parties=parties_cat,
+                    baseline_results=anchor_rows,
+                    regional_polls=reg_polls_tracker,
+                    ratings=ratings,
+                    hyperparams=hyperparams,
+                    elections_dir=elec_root,
+                    polls_dir=polls_root,
+                    metadata_dir=meta_root,
+                    exclude_cis_headline=cis_ex,
+                )
             else:
                 proj_m = project_2026_provinces(
                     res_m.mean_shares,

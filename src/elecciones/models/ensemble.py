@@ -14,9 +14,11 @@ from elecciones.config import DEFAULT_HYPERPARAMETERS, ModelHyperparameters
 from elecciones.models.kernel_aggregator import (
     DEFAULT_NATIONAL_BLANK_SHARE,
     Stage1Result,
+    _merge_anchor_poll,
     aggregate_kernel,
     compute_poll_weights,
     filter_polls_as_of,
+    is_baseline_anchor_poll,
 )
 from elecciones.models.state_space import smooth_state_space
 from elecciones.schemas import ForecastEngine, PollRecord, PollsterRatingRecord
@@ -103,9 +105,22 @@ def combine_stage1_results(
     w_state_space: float,
 ) -> Stage1Result:
     """Combine Stage 1A Kernel & Stage 1B State-Space using the Law of Total Covariance."""
-    w_tot = max(1e-12, float(w_kernel) + float(w_state_space))
-    wk = max(0.0, float(w_kernel)) / w_tot
-    ws = max(0.0, float(w_state_space)) / w_tot
+    raw_wk = float(w_kernel)
+    raw_ws = float(w_state_space)
+    if not (math.isfinite(raw_wk) and math.isfinite(raw_ws)):
+        raise ValueError(
+            "Ensemble weights must be finite, "
+            f"got w_kernel={w_kernel!r}, w_state_space={w_state_space!r}"
+        )
+    clamped_wk = max(0.0, raw_wk)
+    clamped_ws = max(0.0, raw_ws)
+    w_tot = clamped_wk + clamped_ws
+    if w_tot <= 1e-12:
+        wk = 0.5
+        ws = 0.5
+    else:
+        wk = clamped_wk / w_tot
+        ws = clamped_ws / w_tot
 
     parties = kernel_res.parties
     mu_k = np.array([kernel_res.mean_shares.get(p, 0.0) for p in parties], dtype=np.float64)
@@ -198,6 +213,7 @@ def run_stage1(
     reference_pollsters: Sequence[str] | None = None,
     blank_share: float = DEFAULT_NATIONAL_BLANK_SHARE,
     compute_cis_sensitivity: bool = True,
+    anchor_poll: PollRecord | None = None,
 ) -> Stage1Result:
     """Unified Stage 1 entrypoint executing Kernel, State-Space, or Ensemble."""
     if engine not in {"ensemble", "kernel", "state_space"}:
@@ -214,6 +230,7 @@ def run_stage1(
         exclude_cis_headline=exclude_cis_headline,
         reference_pollsters=reference_pollsters,
         blank_share=blank_share,
+        anchor_poll=anchor_poll,
     )
 
     need_ss = engine != "kernel" or compute_cis_sensitivity
@@ -229,6 +246,7 @@ def run_stage1(
             exclude_cis_headline=exclude_cis_headline,
             reference_pollsters=reference_pollsters,
             blank_share=blank_share,
+            anchor_poll=anchor_poll,
         )
         if need_ss
         else None
@@ -279,9 +297,14 @@ def run_stage1(
         )
 
     if compute_cis_sensitivity:
-        all_up_to = filter_polls_as_of(polls, as_of, exclude_cis_headline=False)
+        all_up_to = filter_polls_as_of(
+            _merge_anchor_poll(polls, anchor_poll),
+            as_of,
+            exclude_cis_headline=False,
+        )
         has_cis = any(p.is_cis for p in all_up_to)
-        if has_cis:
+        has_non_cis = any(not p.is_cis for p in all_up_to)
+        if has_cis and has_non_cis:
             alt = run_stage1(
                 polls,
                 as_of,
@@ -295,6 +318,7 @@ def run_stage1(
                 reference_pollsters=reference_pollsters,
                 blank_share=blank_share,
                 compute_cis_sensitivity=False,
+                anchor_poll=anchor_poll,
             )
             with_cis = chosen if not exclude_cis_headline else alt
             without_cis = alt if not exclude_cis_headline else chosen
@@ -303,7 +327,6 @@ def run_stage1(
             without_cis = chosen
 
         from elecciones.config import CURRENT_TRACKER_CYCLE_ID
-        from elecciones.models.kernel_aggregator import BASELINE_ANCHOR_POLLSTER
 
         ratings_map = {r.pollster: r for r in ratings} if ratings else {}
         if all_up_to:
@@ -315,12 +338,13 @@ def run_stage1(
                 hyperparams=hyperparams,
                 exclude_cis_headline=False,
                 quiet_mode=(election_id == CURRENT_TRACKER_CYCLE_ID),
+                anchor_poll=anchor_poll,
             )
             tot_w = max(1e-12, float(w_all.sum()))
             cis_w_sum = sum(
                 float(w_all[i])
                 for i, p in enumerate(all_up_to)
-                if p.is_cis and p.pollster != BASELINE_ANCHOR_POLLSTER
+                if p.is_cis and not is_baseline_anchor_poll(p, anchor_poll)
             )
             cis_w_pct = 100.0 * cis_w_sum / tot_w
         else:

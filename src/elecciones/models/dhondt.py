@@ -18,6 +18,8 @@ import math
 import os
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from fractions import Fraction
 from functools import cmp_to_key
 from typing import Any
 
@@ -34,6 +36,44 @@ from elecciones.schemas import (
     SchemaValidationError,
     ThresholdExhaustionError,
 )
+
+
+def _validate_threshold(threshold: float) -> float:
+    """Validate that electoral threshold is a finite number strictly inside ``[0.0, 1.0)``."""
+    if isinstance(threshold, (bool, np.bool_)) or not isinstance(
+        threshold, (int, float, np.integer, np.floating)
+    ):
+        raise SchemaValidationError(f"threshold must be numeric, got {threshold!r}")
+    val = float(threshold)
+    if not math.isfinite(val) or val < 0.0 or val >= 1.0:
+        raise SchemaValidationError(
+            f"threshold must be finite in [0.0, 1.0), got {threshold!r}"
+        )
+    return val
+
+
+def _threshold_fraction(eff_thresh: float) -> Fraction:
+    """Convert a finite threshold in ``[0.0, 1.0)`` to an exact rational ``Fraction``."""
+    val = _validate_threshold(eff_thresh)
+    return Fraction(Decimal(str(val)))
+
+
+def _require_non_negative_int(value: Any, label: str) -> int:
+    """Validate and convert an exact non-negative integer value cleanly."""
+    if isinstance(value, (bool, np.bool_)):
+        raise SchemaValidationError(f"{label} must not be boolean, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv) or not fv.is_integer():
+            raise SchemaValidationError(f"{label} must be a finite integer, got {value!r}")
+        iv = int(fv)
+    else:
+        raise SchemaValidationError(f"{label} must be an integer, got {value!r}")
+    if iv < 0:
+        raise SchemaValidationError(f"{label} must be >= 0, got {iv}")
+    return iv
 
 
 def _int_quotient_beats(va: int, da: int, ia: int, vb: int, db: int, ib: int) -> bool:
@@ -141,16 +181,12 @@ def _pick_equal_vote_winner_idx(
 
 def _min_int_threshold_votes(valid_int: int, eff_thresh: float, *, is_city: bool) -> int:
     """Minimum integer vote total needed to meet effective threshold."""
-    if is_city or abs(eff_thresh) < 1e-12:
+    if is_city or eff_thresh == 0.0:
         return 1
-    if abs(eff_thresh - 0.03) < 1e-12:
-        return (3 * valid_int + 99) // 100
-    raw = math.ceil(eff_thresh * valid_int)
-    while raw > 1 and ((raw - 1) / valid_int) >= eff_thresh:
-        raw -= 1
-    while (raw / valid_int) < eff_thresh:
-        raw += 1
-    return max(1, raw)
+    tf = _threshold_fraction(eff_thresh)
+    if tf.numerator == 0:
+        return 1
+    return max(1, (tf.numerator * valid_int + tf.denominator - 1) // tf.denominator)
 
 
 def _compute_runner_up_gaps_int(
@@ -264,15 +300,15 @@ def _allocate_int_loreg(
     if valid_int <= 0:
         raise SchemaValidationError("valid_votes must be > 0")
 
-    if is_city or abs(eff_thresh) < 1e-12:
+    if is_city or eff_thresh == 0.0:
         eligible = [p for p in party_list if v_map_int[p] > 0]
-    elif abs(eff_thresh - 0.03) < 1e-12:
-        eligible = [
-            p for p in party_list if v_map_int[p] > 0 and v_map_int[p] * 100 >= 3 * valid_int
-        ]
     else:
+        tf = _threshold_fraction(eff_thresh)
+        t_num, t_den = tf.numerator, tf.denominator
         eligible = [
-            p for p in party_list if v_map_int[p] > 0 and (v_map_int[p] / valid_int) >= eff_thresh
+            p
+            for p in party_list
+            if v_map_int[p] > 0 and v_map_int[p] * t_den >= t_num * valid_int
         ]
 
     if not eligible:
@@ -652,12 +688,22 @@ def allocate_dhondt_loreg(
     else:
         party_list = list(inp.party_votes.keys())
 
-    eff_thresh = (
+    eff_thresh = _validate_threshold(
         0.0
         if inp.is_autonomous_city
         else float(inp.threshold if inp.threshold is not None else 0.03)
     )
-    if inp.is_integer_mode:
+    is_exact_int_inputs = inp.is_integer_mode or (
+        isinstance(inp.blank_votes, int)
+        and not isinstance(inp.blank_votes, bool)
+        and isinstance(inp.null_votes, int)
+        and not isinstance(inp.null_votes, bool)
+        and all(
+            isinstance(v, int) and not isinstance(v, bool)
+            for v in inp.party_votes.values()
+        )
+    )
+    if is_exact_int_inputs:
         return _allocate_int_loreg(
             inp,
             party_list,
@@ -698,10 +744,10 @@ def _scalar_dhondt_row(
             return out
         if is_city or threshold == 0.0:
             elig = [i for i, v in enumerate(v_list) if v > 0]
-        elif abs(threshold - 0.03) < 1e-12:
-            elig = [i for i, v in enumerate(v_list) if v > 0 and v * 100 >= 3 * valid]
         else:
-            elig = [i for i, v in enumerate(v_list) if v > 0 and (v / valid) >= threshold]
+            tf = _threshold_fraction(threshold)
+            t_num, t_den = tf.numerator, tf.denominator
+            elig = [i for i, v in enumerate(v_list) if v > 0 and v * t_den >= t_num * valid]
         if not elig:
             return out
         if is_city:
@@ -796,6 +842,15 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
     under ``np.errstate(all='raise')``.
     """
     _ = recip
+    eff_threshold = _validate_threshold(threshold)
+    if np.any(seats_vec < 1):
+        raise SchemaValidationError("All seats entries must be >= 1")
+    if votes_chunk.dtype == np.bool_:
+        raise SchemaValidationError("votes_chunk must not have boolean dtype")
+    if blank_chunk is not None and blank_chunk.dtype == np.bool_:
+        raise SchemaValidationError("blank_chunk must not have boolean dtype")
+    if valid_chunk is not None and valid_chunk.dtype == np.bool_:
+        raise SchemaValidationError("valid_chunk must not have boolean dtype")
     out_chunk.fill(0)
     m, num_c, _num_p = votes_chunk.shape
 
@@ -809,6 +864,8 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
 
         if is_int_mode:
             sub_raw: npt.NDArray[Any] = votes_chunk[:, c, aj]
+            if sub_raw.dtype == np.bool_:
+                raise SchemaValidationError(f"Boolean vote dtype not allowed in c={c}")
             max_exact_int = (1 << 53) // max(2, sc + 1)
             use_exact_int = (
                 sub_raw.dtype == object
@@ -818,11 +875,19 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
             )
             if use_exact_int:
                 for row_i in range(m):
-                    vals_r = [int(x) for x in sub_raw[row_i]]
+                    vals_r = [
+                        _require_non_negative_int(x, f"active vote in c={c}")
+                        for x in sub_raw[row_i]
+                    ]
                     if valid_chunk is not None:
-                        b_r = max(0, int(valid_chunk[row_i, c]) - sum(vals_r))
+                        v_tot = _require_non_negative_int(
+                            valid_chunk[row_i, c], f"valid_chunk in c={c}"
+                        )
+                        b_r = max(0, v_tot - sum(vals_r))
                     elif blank_chunk is not None:
-                        b_r = int(blank_chunk[row_i, c])
+                        b_r = _require_non_negative_int(
+                            blank_chunk[row_i, c], f"blank_chunk in c={c}"
+                        )
                     else:
                         b_r = 0
                     res_r = _scalar_dhondt_row(
@@ -830,7 +895,7 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
                         sc,
                         b_r,
                         is_city=is_city,
-                        threshold=threshold,
+                        threshold=eff_threshold,
                         is_int=True,
                         sorteo_rng=sorteo_rng,
                     )
@@ -841,24 +906,37 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
             v = np.ascontiguousarray(sub_raw.T, dtype=np.float64)
             if not np.all(np.isfinite(v)):
                 raise SchemaValidationError(f"Non-finite active integer vote values in c={c}")
+            if bool(np.any(v < 0.0)):
+                raise SchemaValidationError(f"Negative active integer vote values in c={c}")
             if valid_chunk is not None:
                 val = np.ascontiguousarray(valid_chunk[:, c], dtype=np.float64)[None, :]
+                if not np.all(np.isfinite(val)):
+                    raise SchemaValidationError(f"Non-finite valid_chunk value in c={c}")
+                if bool(np.any(val < 0.0)):
+                    raise SchemaValidationError(f"Negative valid_chunk value in c={c}")
             elif blank_chunk is not None:
-                val = v.sum(axis=0, keepdims=True) + np.ascontiguousarray(
-                    blank_chunk[:, c], dtype=np.float64
-                )[None, :]
+                b_f = np.ascontiguousarray(blank_chunk[:, c], dtype=np.float64)[None, :]
+                if not np.all(np.isfinite(b_f)):
+                    raise SchemaValidationError(f"Non-finite blank_chunk value in c={c}")
+                if bool(np.any(b_f < 0.0)):
+                    raise SchemaValidationError(f"Negative blank_chunk value in c={c}")
+                val = v.sum(axis=0, keepdims=True) + b_f
             else:
                 val = v.sum(axis=0, keepdims=True)
 
             val_safe = np.where(val > 0.0, val, 1.0)
-            if is_city or threshold == 0.0:
+            if is_city or eff_threshold == 0.0:
                 q = np.where(v > 0.0, v, 0.0)
             else:
-                q = np.where((v > 0.0) & (val > 0.0) & ((v / val_safe) >= threshold), v, 0.0)
+                q = np.where(
+                    (v > 0.0) & (val > 0.0) & ((v / val_safe) >= eff_threshold), v, 0.0
+                )
         else:
             v = np.ascontiguousarray(votes_chunk[:, c, aj].T, dtype=np.float64)
             if not np.all(np.isfinite(v)):
                 raise SchemaValidationError(f"Non-finite active vote share values in c={c}")
+            if bool(np.any(v < 0.0)):
+                raise SchemaValidationError(f"Negative active vote share values in c={c}")
             b_row = (
                 np.ascontiguousarray(blank_chunk[:, c], dtype=np.float64)
                 if blank_chunk is not None
@@ -866,6 +944,8 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
             )
             if not np.all(np.isfinite(b_row)):
                 raise SchemaValidationError(f"Non-finite blank_chunk value in c={c}")
+            if bool(np.any(b_row < 0.0)):
+                raise SchemaValidationError(f"Negative blank_chunk value in c={c}")
             row_max = np.maximum(v.max(axis=0), b_row)
             huge_or_tiny = (row_max > 1e150) | ((row_max > 0.0) & (row_max < 1e-150))
             if np.any(huge_or_tiny):
@@ -875,19 +955,25 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
 
             if valid_chunk is not None:
                 val = np.ascontiguousarray(valid_chunk[:, c], dtype=np.float64)[None, :]
+                if not np.all(np.isfinite(val)):
+                    raise SchemaValidationError(f"Non-finite valid_chunk value in c={c}")
+                if bool(np.any(val < 0.0)):
+                    raise SchemaValidationError(f"Negative valid_chunk value in c={c}")
                 if np.any(huge_or_tiny):
                     val = val / np.where(huge_or_tiny & (row_max > 0.0), row_max, 1.0)[None, :]
             else:
                 val = v.sum(axis=0, keepdims=True) + b_row[None, :]
 
             val_safe = np.where(val > 0.0, val, 1.0)
-            if is_city or threshold == 0.0:
+            if is_city or eff_threshold == 0.0:
                 q = np.where(v > 0.0, v, 0.0)
             else:
-                q = np.where((v > 0.0) & (val > 0.0) & ((v / val_safe) >= threshold), v, 0.0)
+                q = np.where(
+                    (v > 0.0) & (val > 0.0) & ((v / val_safe) >= eff_threshold), v, 0.0
+                )
                 if valid_chunk is None:
                     near_thresh = np.any(
-                        (v > 0.0) & (np.abs(v - threshold * val) <= 1e-12 * val), axis=0
+                        (v > 0.0) & (np.abs(v - eff_threshold * val) <= 1e-12 * val), axis=0
                     )
                     if np.any(near_thresh):
                         for col_b in np.flatnonzero(near_thresh):
@@ -897,7 +983,7 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
                                 above = (
                                     vr > 0.0
                                     and valid_fsum > 0.0
-                                    and (vr / valid_fsum) >= threshold
+                                    and (vr / valid_fsum) >= eff_threshold
                                 )
                                 q[r_i, col_b] = vr if above else 0.0
 
@@ -980,7 +1066,7 @@ def allocate_packed_chunk_inplace(  # noqa: C901 — hot inner vectorized D'Hond
                         sc,
                         b_r_i,
                         is_city=is_city,
-                        threshold=threshold,
+                        threshold=eff_threshold,
                         is_int=True,
                         sorteo_rng=sorteo_rng,
                     )
@@ -1017,6 +1103,7 @@ def allocate_active_matrix_chunk(
     sorteo_rng: np.random.Generator | None = None,
 ) -> None:
     """Allocate LOREG Art. 163 D'Hondt seats from packed ``(n_act, m)`` active-cell arrays."""
+    eff_threshold = _validate_threshold(threshold)
     n_act, m = eta_act_t.shape
     if n_act == 0 or m == 0:
         return
@@ -1026,7 +1113,7 @@ def allocate_active_matrix_chunk(
     thresh_a = np.where(
         non_seat_a,
         dtype_f.type(1.01),
-        np.where(city_vec[act_r], dtype_f.type(0.0), dtype_f.type(threshold)),
+        np.where(city_vec[act_r], dtype_f.type(0.0), dtype_f.type(eff_threshold)),
     )[:, None]
     seats_a = seats_vec[act_r][:, None]
 
@@ -1137,11 +1224,14 @@ def allocate_batch_vectorized(
     ``int64`` / ``uint64`` / ``object`` / ``float64`` dtypes, autonomous cities,
     2D blank shares, exact quotient/vote tie-breaking, and masked ``NaN`` cells.
     """
+    eff_threshold = _validate_threshold(threshold)
     arr = np.asarray(votes_or_shares)
     if arr.ndim != 3:
         raise SchemaValidationError(
             f"votes_or_shares must be 3D (N, C, P), got shape {arr.shape}"
         )
+    if arr.dtype == np.bool_:
+        raise SchemaValidationError("votes_or_shares must not have boolean dtype")
     n_draws, num_c, num_p = arr.shape
     seats_vec = np.asarray(seats, dtype=np.int32)
     if seats_vec.shape != (num_c,):
@@ -1170,13 +1260,35 @@ def allocate_batch_vectorized(
     is_int_dtype = arr.dtype == object or np.issubdtype(arr.dtype, np.integer)
 
     if np.ndim(blank_votes_or_shares) == 0:
-        blank_mat = np.full(
-            (n_draws, num_c),
-            blank_votes_or_shares,
-            dtype=object if arr.dtype == object else (arr.dtype if is_int_dtype else np.float64),
-        )
+        if isinstance(blank_votes_or_shares, (bool, np.bool_)):
+            raise SchemaValidationError("blank_votes_or_shares must not be boolean")
+        if is_int_dtype:
+            b_scalar: Any = _require_non_negative_int(
+                blank_votes_or_shares, "blank_votes_or_shares"
+            )
+            blank_dtype: Any = (
+                object
+                if arr.dtype == object or (arr.dtype != np.uint64 and b_scalar > (1 << 62))
+                else arr.dtype
+            )
+            blank_mat: npt.NDArray[Any] = np.full(
+                (n_draws, num_c), b_scalar, dtype=blank_dtype
+            )
+        else:
+            if not isinstance(blank_votes_or_shares, (int, float, np.integer, np.floating)):
+                raise SchemaValidationError(
+                    f"blank_votes_or_shares must be numeric, got {blank_votes_or_shares!r}"
+                )
+            bf = float(blank_votes_or_shares)
+            if not math.isfinite(bf) or bf < 0.0:
+                raise SchemaValidationError(
+                    f"blank_votes_or_shares must be finite and >= 0, got {blank_votes_or_shares!r}"
+                )
+            blank_mat = np.full((n_draws, num_c), bf, dtype=np.float64)
     else:
         b_arr = np.asarray(blank_votes_or_shares)
+        if b_arr.dtype == np.bool_:
+            raise SchemaValidationError("blank_votes_or_shares must not have boolean dtype")
         if b_arr.shape == (num_c,):
             blank_mat = np.broadcast_to(b_arr[None, :], (n_draws, num_c))
         elif b_arr.shape == (n_draws, num_c):
@@ -1198,7 +1310,7 @@ def allocate_batch_vectorized(
                 city_vec,
                 all_cols,
                 blank_chunk=blank_mat,
-                threshold=threshold,
+                threshold=eff_threshold,
                 is_int_mode=is_int_dtype,
                 sorteo_rng=sorteo_rng,
             )
@@ -1226,7 +1338,7 @@ def allocate_batch_vectorized(
             city_vec,
             active_per_c,
             blank_chunk=blank_mat,
-            threshold=threshold,
+            threshold=eff_threshold,
             is_int_mode=is_int_dtype,
             sorteo_rng=sorteo_rng,
         )
@@ -1244,7 +1356,7 @@ def allocate_batch_vectorized(
             city_vec,
             active_per_c,
             blank_chunk=blank_mat[s_i:e_i],
-            threshold=threshold,
+            threshold=eff_threshold,
             is_int_mode=is_int_dtype,
         )
 
