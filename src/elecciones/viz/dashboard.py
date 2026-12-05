@@ -6,7 +6,6 @@ import base64
 import csv
 import hashlib
 import json
-import math
 import re
 from datetime import date, datetime
 from pathlib import Path
@@ -18,6 +17,7 @@ from elecciones.config import (
     BLACKOUT_END_CET,
     BLACKOUT_START_CET,
     MADRID_TZ,
+    atomic_write_text,
     get_docs_dir,
     get_forecast_output_path,
     get_metadata_dir,
@@ -29,6 +29,7 @@ from elecciones.config import (
 from elecciones.ingest.cross_check import apply_manual_poll_overlay, load_manual_overlays
 from elecciones.ingest.wikipedia import load_national_polls
 from elecciones.models.kernel_aggregator import summarize_latest_poll
+from elecciones.models.pollster_ratings import load_pollster_ratings
 from elecciones.schemas import (
     BacktestSummary,
     ForecastBundle,
@@ -37,6 +38,17 @@ from elecciones.schemas import (
 )
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+_HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"\A#[0-9A-Fa-f]{6}\Z")
+_DEFAULT_PARTY_COLOR: Final[str] = "#64748B"
+_DISALLOWED_DISPLAY_CHARS_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x1f\x7f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]"
+)
+_DISPLAY_URL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:https?://|ftp://|javascript:|data:|\bwww\.)",
+    re.IGNORECASE,
+)
+_MAX_DISPLAY_LABEL_LEN: Final[int] = 64
+_MAX_SAME_DAY_OTHERS_DISPLAY: Final[int] = 3
 _ES_MONTHS = (
     "",
     "ene",
@@ -187,26 +199,104 @@ def _resolve_latest_poll_info(
     return latest, n_polls_2026, n_polls_cycle
 
 
+def _safe_hex_color(value: Any, *, fallback: str = _DEFAULT_PARTY_COLOR) -> str:
+    """Return a validated 6-digit CSS hex color string or ``fallback``."""
+    if isinstance(value, str):
+        candidate = value.strip()
+        if _HEX_COLOR_RE.fullmatch(candidate):
+            return candidate
+    return fallback
+
+
+def _sanitize_display_text(
+    value: Any,
+    *,
+    max_len: int = _MAX_DISPLAY_LABEL_LEN,
+) -> str:
+    """Sanitize untrusted display text at the masthead boundary.
+
+    Strips ASCII control characters and Unicode bidi/formatting controls,
+    rejects URL-bearing text, normalizes whitespace, and caps length.
+    """
+    if value is None:
+        return ""
+    cleaned = _DISALLOWED_DISPLAY_CHARS_RE.sub("", str(value))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned or _DISPLAY_URL_RE.search(cleaned):
+        return ""
+    if len(cleaned) > max_len:
+        if max_len <= 1:
+            return cleaned[:max_len]
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _sanitize_latest_poll(latest: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Sanitize and bound external text fields inside ``metadata.latest_poll``."""
+    if not isinstance(latest, dict):
+        return None
+    pollster = _sanitize_display_text(latest.get("pollster"))
+    if not pollster:
+        return None
+    raw_others = latest.get("same_day_others")
+    sanitized_others: list[str] = []
+    if isinstance(raw_others, list | tuple):
+        for item in raw_others:
+            cleaned = _sanitize_display_text(item)
+            if cleaned:
+                sanitized_others.append(cleaned)
+    visible_others = sanitized_others[:_MAX_SAME_DAY_OTHERS_DISPLAY]
+    raw_prior_extra = latest.get("same_day_others_extra")
+    prior_extra = (
+        raw_prior_extra
+        if isinstance(raw_prior_extra, int)
+        and not isinstance(raw_prior_extra, bool)
+        and raw_prior_extra > 0
+        else 0
+    )
+    extra_others = prior_extra + max(0, len(sanitized_others) - len(visible_others))
+    raw_sample = latest.get("sample_size")
+    sample_size = (
+        raw_sample
+        if isinstance(raw_sample, int) and not isinstance(raw_sample, bool) and raw_sample > 0
+        else None
+    )
+    out = dict(latest)
+    out["pollster"] = pollster
+    out["media"] = _sanitize_display_text(latest.get("media"))
+    out["same_day_others"] = visible_others
+    out["same_day_others_extra"] = extra_others
+    out["sample_size"] = sample_size
+    for date_key in ("fieldwork_start", "fieldwork_end", "pub_date", "effective_date"):
+        if out.get(date_key) is not None:
+            clean_date = _sanitize_display_text(out[date_key], max_len=32)
+            out[date_key] = clean_date or None
+    return out
+
+
 def _build_freshness_context(
     meta_dict: dict[str, Any],
 ) -> dict[str, Any]:
     """Create human-readable Spanish freshness labels for the masthead bar."""
-    latest = meta_dict.get("latest_poll") or None
+    raw_latest = meta_dict.get("latest_poll") or None
+    latest = _sanitize_latest_poll(raw_latest if isinstance(raw_latest, dict) else None)
     latest_ctx: dict[str, Any] | None = None
-    if isinstance(latest, dict) and latest.get("pollster"):
+    if latest is not None:
         fw_start = latest.get("fieldwork_start")
         fw_end = latest.get("fieldwork_end")
         eff_date = latest.get("effective_date") or latest.get("pub_date") or fw_end
-        others = [str(x) for x in (latest.get("same_day_others") or []) if str(x).strip()]
+        fieldwork_label = _sanitize_display_text(_format_es_date_range(fw_start, fw_end)) or "—"
+        date_label = _sanitize_display_text(_format_es_date(eff_date)) or "—"
         latest_ctx = {
-            "pollster": str(latest["pollster"]),
-            "media": str(latest.get("media") or "").strip(),
-            "fieldwork_label": _format_es_date_range(fw_start, fw_end),
-            "date_label": _format_es_date(eff_date),
+            "pollster": latest["pollster"],
+            "media": latest["media"],
+            "fieldwork_label": fieldwork_label,
+            "date_label": date_label,
             "effective_date": str(eff_date or ""),
-            "sample_size": latest.get("sample_size"),
+            "sample_size": latest["sample_size"],
             "is_cis": bool(latest.get("is_cis", False)),
-            "same_day_others": others,
+            "same_day_others": list(latest["same_day_others"]),
+            "same_day_others_extra": int(latest["same_day_others_extra"]),
         }
 
     is_tracker = bool(meta_dict.get("tracker_mode", False))
@@ -243,42 +333,35 @@ def _load_ratings_csv(
     csv_path: Path | None,
     fallback_scorecard: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Load pollster ratings CSV rows with typed numeric fields or fall back safely."""
+    """Load validated pollster ratings CSV rows via ``load_pollster_ratings``."""
     if csv_path is None or not csv_path.is_file():
         return list(fallback_scorecard)
 
-    int_cols = {"n_elections", "n_polls_2026"}
-    float_cols = {
-        "shrunk_mae",
-        "grade_weight",
-        "herding_ratio",
-        "herding_penalty",
-        "delta_PP",
-        "delta_PSOE",
-        "delta_VOX",
-        "delta_FA",
-        "delta_PODEMOS",
-    }
-    rows: list[dict[str, Any]] = []
-    with csv_path.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh)
-        for raw in reader:
-            row: dict[str, Any] = {}
-            for key, val in raw.items():
-                if key in int_cols:
-                    fval = float(val or 0)
-                    if not math.isfinite(fval):
-                        raise ValueError(f"Non-finite integer value for {key}: {val!r}")
-                    row[key] = int(fval)
-                elif key in float_cols:
-                    fval = float(val or 0.0)
-                    if not math.isfinite(fval):
-                        raise ValueError(f"Non-finite float value for {key}: {val!r}")
-                    row[key] = round(fval, 4)
-                else:
-                    row[key] = str(val or "").strip()
-            if row.get("pollster"):
-                rows.append(row)
+    try:
+        records = load_pollster_ratings(csv_path)
+    except SchemaValidationError:
+        raise
+    except (KeyError, TypeError, ValueError, OSError, csv.Error) as exc:
+        raise SchemaValidationError(f"Invalid pollster ratings CSV {csv_path}: {exc}") from exc
+
+    rows: list[dict[str, Any]] = [
+        {
+            "pollster": rec.pollster,
+            "n_elections": int(rec.n_elections),
+            "n_polls_2026": int(rec.n_polls_2026),
+            "shrunk_mae": round(float(rec.shrunk_mae), 4),
+            "grade": rec.grade,
+            "grade_weight": round(float(rec.grade_weight), 4),
+            "herding_ratio": round(float(rec.herding_ratio), 4),
+            "herding_penalty": round(float(rec.herding_penalty), 4),
+            "delta_PP": round(float(rec.delta_PP), 4),
+            "delta_PSOE": round(float(rec.delta_PSOE), 4),
+            "delta_VOX": round(float(rec.delta_VOX), 4),
+            "delta_FA": round(float(rec.delta_FA), 4),
+            "delta_PODEMOS": round(float(rec.delta_PODEMOS), 4),
+        }
+        for rec in records
+    ]
     return rows or list(fallback_scorecard)
 
 
@@ -368,7 +451,11 @@ def build_dashboard_payload(
         bundle, polls_dir=polls_dir
     )
     if latest_poll is not None:
-        meta_dict["latest_poll"] = latest_poll
+        sanitized_latest = _sanitize_latest_poll(latest_poll)
+        if sanitized_latest is not None:
+            meta_dict["latest_poll"] = sanitized_latest
+        else:
+            meta_dict.pop("latest_poll", None)
     if n_polls_2026 is not None:
         meta_dict["n_polls_2026"] = int(n_polls_2026)
     if n_polls_cycle is not None:
@@ -475,7 +562,7 @@ def generate_dashboard(
             {
                 "id": pid,
                 "short_name": pmeta.get("short_name", pid),
-                "color": pmeta.get("color", "#64748B"),
+                "color": _safe_hex_color(pmeta.get("color")),
                 "mean_seats": s_obj["mean"],
                 "median": s_obj["median"],
                 "p10": s_obj["p10"],
@@ -523,6 +610,7 @@ def generate_dashboard(
     rendered = rendered.replace("__ELECCIONES_CSP_SHA256__", csp_hash, 1)
 
     resolved_output = output_path or (get_docs_dir() / "index.html")
-    resolved_output.parent.mkdir(parents=True, exist_ok=True)
-    resolved_output.write_text(rendered, encoding="utf-8")
+    if resolved_output.is_symlink():
+        raise ValueError(f"Refusing to write dashboard to symlink path: {resolved_output}")
+    atomic_write_text(resolved_output, rendered)
     return resolved_output

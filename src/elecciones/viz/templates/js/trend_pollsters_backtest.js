@@ -125,10 +125,12 @@
           const col = x > 0.35 ? "#15803d" : x < -0.35 ? "#b91c1c" : "#57534e";
           return `<span style="color:${col};font-weight:${Math.abs(x) > 0.35 ? 700 : 400};">${x >= 0 ? "+" : ""}${x.toFixed(2)}</span>`;
         };
-        tbody.innerHTML = list.map(r => `
+        tbody.innerHTML = list.map(r => {
+          const safeGrade = ["A", "B", "C"].includes(r.grade) ? r.grade : "C";
+          return `
           <tr>
             <td><strong>${esc(r.pollster)}</strong></td>
-            <td><span class="grade-pill grade-${esc(r.grade)}">${esc(r.grade)}</span></td>
+            <td><span class="grade-pill grade-${safeGrade}">${esc(safeGrade)}</span></td>
             <td class="num">${Number(r.n_elections || 0)}</td>
             <td class="num">${Number(r.n_polls_2026 || 0)}</td>
             <td class="num"><strong>${Number(r.shrunk_mae).toFixed(2)}</strong></td>
@@ -139,7 +141,8 @@
             <td class="num">${fmtHouse(r.delta_FA)}</td>
             <td class="num">${fmtHouse(r.delta_PODEMOS)}</td>
           </tr>
-        `).join("");
+        `;
+        }).join("");
       }
 
       function renderBacktest() {
