@@ -447,6 +447,9 @@ _SORTED_PROVINCE_ALIASES: Final[tuple[tuple[str, str], ...]] = tuple(
 )
 
 _INFOELECTORAL_DAT_RE: Final[re.Pattern[str]] = re.compile(r"^0[378][0-9A-Za-z_.-]+\.DAT$")
+_INFOELECTORAL_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^\d{8}$")
+_ELECTION_ID_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}$")
+_BOE_INT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^(?:\d{1,3}(?:\.\d{3})+|\d+)$")
 
 
 def resolve_cpro_from_name(raw_name: str) -> str:
@@ -486,6 +489,15 @@ def ensure_cached_file(
     raw_cache_dir: Path | None = None,
 ) -> Path:
     """Return local path inside ``data/raw_cache/``, downloading if missing and online."""
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Invalid cache filename (expected plain basename): {filename!r}")
     cache_dir = raw_cache_dir or get_raw_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / filename
@@ -507,6 +519,10 @@ def _ensure_infoelectoral_dir(
     offline: bool = False,
     raw_cache_dir: Path | None = None,
 ) -> Path:
+    if not isinstance(election_code, str) or not _INFOELECTORAL_CODE_RE.match(election_code):
+        raise ValueError(f"Invalid Infoelectoral election_code: {election_code!r}")
+    if not offline and election_code not in INFOELECTORAL_DAT_URLS:
+        raise ValueError(f"Unsupported Infoelectoral election_code: {election_code!r}")
     cache_dir = raw_cache_dir or get_raw_cache_dir()
     subdir = cache_dir / "infoelectoral" / election_code
     if subdir.is_dir() and list(subdir.glob("08*.DAT")) and list(subdir.glob("07*.DAT")):
@@ -588,15 +604,6 @@ def parse_boe_2023_cuadro_uno(pdf_path: Path) -> dict[str, dict[str, int]]:
     if len(proc.stdout) > 20_000_000:
         raise SchemaValidationError(f"Unexpected oversized pdftotext stdout for {pdf_path}")
     out: dict[str, dict[str, int]] = {}
-    line_re = re.compile(
-        r"^\s*([^\d]+?)\s+"
-        r"(\d{1,3}(?:\.\d{3})+|\d+)\s+"
-        r"(\d{1,3}(?:\.\d{3})+|\d+)\s+"
-        r"(\d{1,3}(?:\.\d{3})+|\d+)\s+"
-        r"(\d{1,3}(?:\.\d{3})+|\d+)\s+"
-        r"(\d{1,3}(?:\.\d{3})+|\d+)\s+"
-        r"(\d{1,3}(?:\.\d{3})+|\d+)\s*$"
-    )
     in_cuadro_uno = False
     for ln in proc.stdout.splitlines():
         if "Votos a Candidaturas" in ln or ln.strip() == "CUADRO I":
@@ -606,22 +613,32 @@ def parse_boe_2023_cuadro_uno(pdf_path: Path) -> dict[str, dict[str, int]]:
             continue
         if ln.strip() == "CUADRO II":
             break
-        m = line_re.match(ln)
-        if not m:
+        stripped = ln.strip()
+        if not stripped:
             continue
-        prov_name = m.group(1).strip()
+        parts = stripped.rsplit(None, 6)
+        if len(parts) != 7:
+            continue
+        prov_name, tok_censo, tok_vot, tok_val, tok_cand, tok_bl, tok_nul = parts
+        if any(ch.isdigit() for ch in prov_name):
+            continue
+        if not all(
+            _BOE_INT_TOKEN_RE.match(tok)
+            for tok in (tok_censo, tok_vot, tok_val, tok_cand, tok_bl, tok_nul)
+        ):
+            continue
         if "total" in strip_accents(prov_name).lower():
             continue
         try:
             cpro = resolve_cpro_from_name(prov_name)
         except SchemaValidationError:
             continue
-        censo = _parse_es_int(m.group(2))
-        votantes = _parse_es_int(m.group(3))
-        validos = _parse_es_int(m.group(4))
-        candidaturas = _parse_es_int(m.group(5))
-        blancos = _parse_es_int(m.group(6))
-        nulos = _parse_es_int(m.group(7))
+        censo = _parse_es_int(tok_censo)
+        votantes = _parse_es_int(tok_vot)
+        validos = _parse_es_int(tok_val)
+        candidaturas = _parse_es_int(tok_cand)
+        blancos = _parse_es_int(tok_bl)
+        nulos = _parse_es_int(tok_nul)
         if validos == candidaturas + blancos and votantes == validos + nulos:
             out[cpro] = {
                 "censo": censo,
@@ -1105,6 +1122,8 @@ def build_congress_from_dat(
     write_file: bool = True,
 ) -> list[ConstituencyElectionResult]:
     """Build and verify a 52-district historical Congress CSV from Infoelectoral ``.DAT`` files."""
+    if not isinstance(election_id, str) or not _ELECTION_ID_RE.match(election_id):
+        raise ValueError(f"Invalid election_id (expected YYYY-MM): {election_id!r}")
     snap_path = (elections_dir or get_elections_dir()) / (
         f"congress_{election_id.replace('-', '_')}.csv"
     )
@@ -1625,25 +1644,111 @@ def _wikitext_cell_value(raw_cell: str) -> str:
     return _strip_wiki_markup(body)
 
 
-def _strip_wiki_markup(cell: str) -> str:
-    txt = re.sub(r"<ref[^>]*>.*?</ref>", "", cell, flags=re.DOTALL)
-    txt = re.sub(r"<sup[^>]*>.*?</sup>", "", txt, flags=re.DOTALL)
-    txt = re.sub(r"'''?", "", txt)
-    txt = re.sub(r"\[\[[^|\]]+\|([^\]]+)\]\]", r"\1", txt)
-    txt = re.sub(r"\[\[([^\]]+)\]\]", r"\1", txt)
-    for _ in range(5):
-        nxt = re.sub(r"\{\{[^{}]*\}\}", "", txt)
-        if nxt == txt:
+_WIKITEXT_MAX_COLS: Final[int] = 120
+_WIKITEXT_MAX_ROWS: Final[int] = 5_000
+_PROVINCE_NAME_BY_CPRO: Final[dict[str, str]] = {row[0]: row[1] for row in PROVINCE_SPECS}
+
+
+def _strip_html_tag_blocks(text: str, tag: str) -> str:
+    """Linearly strip ``<tag...>...</tag>`` blocks without quadratic regex backtracking."""
+    open_tok = f"<{tag}"
+    close_tok = f"</{tag}>"
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find(open_tok, pos)
+        if start < 0:
+            out.append(text[pos:])
             break
-        txt = nxt
-    txt = re.sub(r"\{\{[^}]*\}\}", "", txt)
+        gt = text.find(">", start + len(open_tok))
+        if gt < 0:
+            out.append(text[pos:])
+            break
+        close = text.find(close_tok, gt + 1)
+        if close < 0:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        pos = close + len(close_tok)
+    return "".join(out)
+
+
+def _strip_wiki_links(text: str) -> str:
+    """Linearly unwrap ``[[Target|Display]]`` and ``[[Target]]`` wiki links."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find("[[", pos)
+        if start < 0:
+            out.append(text[pos:])
+            break
+        end = text.find("]]", start + 2)
+        if end < 0:
+            out.append(text[pos:])
+            break
+        nested = text.find("[[", start + 2, end)
+        if nested >= 0:
+            out.append(text[pos:nested])
+            pos = nested
+            continue
+        out.append(text[pos:start])
+        inner = text[start + 2 : end]
+        pipe = inner.find("|")
+        out.append(inner[pipe + 1 :] if pipe >= 0 else inner)
+        pos = end + 2
+    return "".join(out)
+
+
+def _strip_wiki_templates(text: str) -> str:
+    """Linearly remove balanced ``{{...}}`` templates (including nested templates)."""
+    frames: list[list[str]] = [[]]
+    i = 0
+    n = len(text)
+    while i < n:
+        two = text[i : i + 2]
+        if two == "{{":
+            frames.append(["{{"])
+            i += 2
+        elif two == "}}" and len(frames) > 1:
+            frames.pop()
+            i += 2
+        else:
+            frames[-1].append(text[i])
+            i += 1
+    return "".join("".join(frame) for frame in frames)
+
+
+def _strip_wiki_markup(cell: str) -> str:
+    txt = _strip_html_tag_blocks(cell, "ref")
+    txt = _strip_html_tag_blocks(txt, "sup")
+    txt = txt.replace("'''", "").replace("''", "")
+    txt = _strip_wiki_links(txt)
+    txt = _strip_wiki_templates(txt)
     return re.sub(r"\s+", " ", txt).strip()
 
 
-_DISPLAY_SCOPE_RENAMES: Final[dict[str, str]] = {
-    "Biscay": "Bizkaia",
-    "Seville": "Sevilla",
-}
+def _expand_wikitext_grid(
+    data_cells_by_row: list[list[tuple[int, int, str]]],
+) -> dict[tuple[int, int], str]:
+    """Expand regional wikitext cells onto a strictly bounded 2D occupancy grid."""
+    grid: dict[tuple[int, int], str] = {}
+    max_rows = len(data_cells_by_row)
+    for dr, cells in enumerate(data_cells_by_row):
+        col = 0
+        for cs, rs, txt in cells:
+            while (dr, col) in grid and col < _WIKITEXT_MAX_COLS:
+                col += 1
+            if col >= _WIKITEXT_MAX_COLS:
+                break
+            rs_lim = min(rs, max_rows - dr)
+            cs_lim = min(cs, _WIKITEXT_MAX_COLS - col)
+            for r_off in range(rs_lim):
+                for c_off in range(cs_lim):
+                    grid[(dr + r_off, col + c_off)] = txt
+            col += cs_lim
+    return grid
 
 
 def _parse_wikitext_regional_constituencies(
@@ -1653,7 +1758,7 @@ def _parse_wikitext_regional_constituencies(
     if not m_dist:
         raise SchemaValidationError(f"Missing Distribution by constituency in {title}")
     block = m_dist.group(1)
-    raw_rows = re.split(r"\n\|-\s*", block)
+    raw_rows = re.split(r"\n\|-\s*", block)[: _WIKITEXT_MAX_ROWS + 4]
     header_parties: list[str] = []
     data_cells_by_row: list[list[tuple[int, int, str]]] = []
 
@@ -1678,35 +1783,27 @@ def _parse_wikitext_regional_constituencies(
             continue
         if lines[0].startswith("!"):
             continue
+        if len(data_cells_by_row) >= _WIKITEXT_MAX_ROWS:
+            break
 
         cells: list[tuple[int, int, str]] = []
         for ln in lines:
             if not ln.startswith("|"):
                 continue
-            parts = ln[1:].split("||")
-            for pt in parts:
+            for pt in ln[1:].split("||"):
+                if len(cells) >= _WIKITEXT_MAX_COLS:
+                    break
                 cs_m = re.search(r'colspan="(\d+)"', pt)
                 rs_m = re.search(r'rowspan="(\d+)"', pt)
                 cs = min(40, max(1, int(cs_m.group(1)))) if cs_m else 1
                 rs = min(64, max(1, int(rs_m.group(1)))) if rs_m else 1
                 cells.append((cs, rs, _wikitext_cell_value(pt)))
+            if len(cells) >= _WIKITEXT_MAX_COLS:
+                break
         if cells:
             data_cells_by_row.append(cells)
 
-    # Expand bounded 2D occupancy grid across rowspan & colspan
-    grid: dict[tuple[int, int], str] = {}
-    max_rows = len(data_cells_by_row)
-    for dr, cells in enumerate(data_cells_by_row):
-        col = 0
-        for cs, rs, txt in cells:
-            while (dr, col) in grid and col < 120:
-                col += 1
-            rs_lim = min(rs, max_rows - dr + 64)
-            cs_lim = min(cs, 40)
-            for r_off in range(rs_lim):
-                for c_off in range(cs_lim):
-                    grid[(dr + r_off, col + c_off)] = txt
-            col += cs_lim
+    grid = _expand_wikitext_grid(data_cells_by_row)
 
     out_rows: list[dict[str, Any]] = []
     for dr in range(len(data_cells_by_row)):
@@ -1714,7 +1811,7 @@ def _parse_wikitext_regional_constituencies(
         if not label0 or any(k in strip_accents(label0).lower() for k in ("total", "source")):
             continue
         cpro = resolve_cpro_from_name(label0)
-        scope_name = _DISPLAY_SCOPE_RENAMES.get(label0, label0)
+        scope_name = _PROVINCE_NAME_BY_CPRO[cpro]
         shares: dict[str, float] = {}
         seats: dict[str, int] = {}
         for idx, pid in enumerate(header_parties):
@@ -1952,51 +2049,85 @@ _RTVE_CCAA_SLUGS: Final[dict[int, str]] = {
 }
 
 
+_RTVE_SLUG_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"\A[a-z0-9-]+\Z")
+_RTVE_MAX_FALLBACK_SLUGS: Final[int] = 100
+
+
+def _reject_nonfinite_json(token: str) -> Any:
+    raise SchemaValidationError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _loads_strict_json(raw: bytes | str, context: str) -> Any:
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        return json.loads(text, parse_constant=_reject_nonfinite_json)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SchemaValidationError(f"Malformed JSON in {context}: {exc}") from exc
+
+
+def _require_rtve_int(value: Any, context: str) -> int:
+    if isinstance(value, bool):
+        raise SchemaValidationError(f"{context} must be an integer, got bool")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        tok = value.strip()
+        if tok.isdigit():
+            return int(tok)
+    raise SchemaValidationError(
+        f"{context} must be a non-negative integer, got {type(value).__name__} ({value!r})"
+    )
+
+
+def _extract_rtve_zonas(mapa_json: Any) -> list[dict[str, Any]]:
+    if not isinstance(mapa_json, dict):
+        raise SchemaValidationError(
+            f"RTVE 2026-mapa.json root must be a JSON object, got {type(mapa_json).__name__}"
+        )
+    mapa_obj = mapa_json.get("mapa")
+    if not isinstance(mapa_obj, dict):
+        raise SchemaValidationError("RTVE 2026-mapa.json missing 'mapa' object")
+    raw_zonas = mapa_obj.get("zonas")
+    if not isinstance(raw_zonas, list):
+        raise SchemaValidationError("RTVE 2026-mapa.json missing 'mapa.zonas' list")
+    zonas: list[dict[str, Any]] = []
+    for idx, z in enumerate(raw_zonas):
+        if not isinstance(z, dict):
+            raise SchemaValidationError(
+                f"RTVE 2026-mapa.json zonas[{idx}] must be an object, got {type(z).__name__}"
+            )
+        prov_id = _require_rtve_int(z.get("id_provincia"), f"zonas[{idx}].id_provincia")
+        if prov_id != 99:
+            zonas.append(z)
+    return zonas
+
+
 def _fetch_rtve_2026_bundle(
     cache_dir: Path,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Download RTVE 2026-11 Congress mapa + 52-district participacion JSONs safely."""
     cache_dir.mkdir(parents=True, exist_ok=True)
+    all_cpros_set = set(ALL_CPROS)
     with make_http_client(timeout=30.0) as client:
-        mapa_json: dict[str, Any] = json.loads(
-            stream_download_bytes(client, RTVE_CONGRESS_2026_MAPA_URL, max_bytes=10 * 1024 * 1024)
+        mapa_json = _loads_strict_json(
+            stream_download_bytes(client, RTVE_CONGRESS_2026_MAPA_URL, max_bytes=10 * 1024 * 1024),
+            "RTVE 2026-mapa.json",
         )
-        zonas = [z for z in mapa_json["mapa"]["zonas"] if int(z["id_provincia"]) != 99]
-        by_norm = {str(z["nNormalizado"]): z for z in zonas}
-
-        part_by_cpro: dict[str, dict[str, Any]] = {}
-        seen_slugs: set[str] = set()
-
-        def _collect_participacion(slugs: list[str]) -> None:
-            for slug in slugs:
-                if slug in seen_slugs:
-                    continue
-                seen_slugs.add(slug)
-                ccaa, prov = slug.split("/", 1)
-                u = (
-                    f"{RTVE_CONGRESS_2026_PARTICIPACION_BASE}/{ccaa}/{prov}/"
-                    f"2026-participacion-{ccaa}-{prov}.json"
-                )
-                try:
-                    raw_part = stream_download_bytes(client, u, max_bytes=5 * 1024 * 1024)
-                except httpx.HTTPStatusError:
-                    continue
-                pj = json.loads(raw_part)
-                z = by_norm.get(prov)
-                if z is None:
-                    p_name = str(pj.get("nombre", "")).lower()
-                    for zn in zonas:
-                        if str(zn.get("nombre", "")).lower() == p_name:
-                            z = zn
-                            break
-                if z is not None:
-                    cpro = f"{int(z['id_provincia']):02d}"
-                    part_by_cpro[cpro] = pj
-
+        zonas = _extract_rtve_zonas(mapa_json)
+        by_norm: dict[str, dict[str, Any]] = {}
         static_slugs: list[str] = []
         for z in zonas:
+            raw_norm = z.get("nNormalizado")
+            norm = str(raw_norm).strip() if isinstance(raw_norm, str) else ""
+            if raw_norm is not None and not isinstance(raw_norm, str):
+                raise SchemaValidationError(
+                    f"Invalid RTVE nNormalizado type: {type(raw_norm).__name__}"
+                )
+            if norm:
+                if not _RTVE_SLUG_SEGMENT_RE.match(norm):
+                    raise SchemaValidationError(f"Invalid RTVE nNormalizado slug: {norm!r}")
+                by_norm[norm] = z
             raw_aid = z.get("id_autonomia")
-            norm = str(z.get("nNormalizado") or "").strip()
             if (
                 isinstance(raw_aid, int)
                 and not isinstance(raw_aid, bool)
@@ -2005,10 +2136,48 @@ def _fetch_rtve_2026_bundle(
             ):
                 static_slugs.append(f"{_RTVE_CCAA_SLUGS[raw_aid]}/{norm}")
 
+        part_by_cpro: dict[str, dict[str, Any]] = {}
+        seen_slugs: set[str] = set()
+
+        def _collect_participacion(slugs: list[str]) -> None:
+            for slug in slugs:
+                if set(part_by_cpro.keys()) == all_cpros_set:
+                    break
+                if slug in seen_slugs or "/" not in slug:
+                    continue
+                seen_slugs.add(slug)
+                ccaa, prov = slug.split("/", 1)
+                if not _RTVE_SLUG_SEGMENT_RE.match(ccaa) or not _RTVE_SLUG_SEGMENT_RE.match(prov):
+                    continue
+                u = (
+                    f"{RTVE_CONGRESS_2026_PARTICIPACION_BASE}/{ccaa}/{prov}/"
+                    f"2026-participacion-{ccaa}-{prov}.json"
+                )
+                try:
+                    raw_part = stream_download_bytes(client, u, max_bytes=5 * 1024 * 1024)
+                except httpx.HTTPStatusError:
+                    continue
+                pj = _loads_strict_json(raw_part, f"RTVE participacion {slug}")
+                if not isinstance(pj, dict):
+                    raise SchemaValidationError(
+                        f"RTVE participacion {slug} must be a JSON object, got {type(pj).__name__}"
+                    )
+                z = by_norm.get(prov)
+                if z is None:
+                    p_name = str(pj.get("nombre", "")).lower()
+                    for zn in zonas:
+                        if str(zn.get("nombre", "")).lower() == p_name:
+                            z = zn
+                            break
+                if z is not None:
+                    cpro = f"{_require_rtve_int(z.get('id_provincia'), 'id_provincia'):02d}"
+                    if cpro in all_cpros_set:
+                        part_by_cpro[cpro] = pj
+
         if len(static_slugs) == len(ALL_CPROS):
             _collect_participacion(sorted(set(static_slugs)))
 
-        if set(part_by_cpro.keys()) != set(ALL_CPROS):
+        if set(part_by_cpro.keys()) != all_cpros_set:
             try:
                 idx_text = stream_download_bytes(
                     client, RTVE_CONGRESS_2026_INDEX_URL, max_bytes=10 * 1024 * 1024
@@ -2024,11 +2193,11 @@ def _fetch_rtve_2026_bundle(
                             idx_text,
                         )
                     )
-                )
+                )[:_RTVE_MAX_FALLBACK_SLUGS]
                 _collect_participacion(prov_slugs)
 
-    if set(part_by_cpro.keys()) != set(ALL_CPROS):
-        missing = sorted(set(ALL_CPROS) - set(part_by_cpro.keys()))
+    if set(part_by_cpro.keys()) != all_cpros_set:
+        missing = sorted(all_cpros_set - set(part_by_cpro.keys()))
         raise SchemaValidationError(f"RTVE 2026-11 participacion missing districts: {missing}")
 
     atomic_write_text(cache_dir / "2026-mapa.json", json.dumps(mapa_json, ensure_ascii=False))
@@ -2062,16 +2231,25 @@ def build_congress_2026_from_rtve(
             )
         mapa_json, part_by_cpro = _fetch_rtve_2026_bundle(cache_dir)
     else:
-        mapa_json = json.loads(mapa_path.read_text(encoding="utf-8"))
-        part_by_cpro = json.loads(part_bundle_path.read_text(encoding="utf-8"))
+        mapa_json = _loads_strict_json(
+            mapa_path.read_text(encoding="utf-8"), str(mapa_path)
+        )
+        part_by_cpro_raw = _loads_strict_json(
+            part_bundle_path.read_text(encoding="utf-8"), str(part_bundle_path)
+        )
+        if not isinstance(part_by_cpro_raw, dict):
+            raise SchemaValidationError(
+                f"RTVE participacion cache must be a JSON object: {part_bundle_path}"
+            )
+        part_by_cpro = part_by_cpro_raw
 
     from elecciones.models.dhondt import allocate_dhondt_loreg
 
-    zonas_by_cpro = {
-        f"{int(z['id_provincia']):02d}": z
-        for z in mapa_json["mapa"]["zonas"]
-        if int(z["id_provincia"]) != 99
-    }
+    zonas = _extract_rtve_zonas(mapa_json)
+    zonas_by_cpro: dict[str, dict[str, Any]] = {}
+    for z in zonas:
+        cpro = f"{_require_rtve_int(z.get('id_provincia'), 'zonas[].id_provincia'):02d}"
+        zonas_by_cpro[cpro] = z
     if set(zonas_by_cpro.keys()) != set(ALL_CPROS):
         raise SchemaValidationError(f"RTVE 2026-11 mapa covered {len(zonas_by_cpro)} != 52")
 
@@ -2080,25 +2258,42 @@ def build_congress_2026_from_rtve(
     seat_mismatches = 0
     for cpro in ALL_CPROS:
         z = zonas_by_cpro[cpro]
-        pj = part_by_cpro[cpro]
-        censo = int(pj["escrutado_absoluto"])
-        votantes = int(pj["participacion_absoluto"])
-        nulos = int(pj["nulos_absoluto"])
-        blancos = int(pj["en_blanco_absoluto"])
+        pj = part_by_cpro.get(cpro)
+        if not isinstance(pj, dict):
+            raise SchemaValidationError(
+                f"RTVE 2026-11 participacion missing object for cpro={cpro}"
+            )
+        censo = _require_rtve_int(pj.get("escrutado_absoluto"), f"{cpro}.escrutado_absoluto")
+        votantes = _require_rtve_int(
+            pj.get("participacion_absoluto"), f"{cpro}.participacion_absoluto"
+        )
+        nulos = _require_rtve_int(pj.get("nulos_absoluto"), f"{cpro}.nulos_absoluto")
+        blancos = _require_rtve_int(pj.get("en_blanco_absoluto"), f"{cpro}.en_blanco_absoluto")
         validos = votantes - nulos
 
+        raw_partidos = z.get("partidos")
+        if not isinstance(raw_partidos, list):
+            raise SchemaValidationError(
+                f"RTVE 2026-11 mapa missing 'partidos' list for cpro={cpro}"
+            )
         pv: dict[str, int] = defaultdict(int)
         ps: dict[str, int] = defaultdict(int)
-        for cand in z["partidos"]:
-            cid = _map_rtve_2026_party(cand.get("siglas_n"), cpro)
-            pv[cid] += int(cand["votos"])
-            ps[cid] += int(cand["escanos"])
+        for p_idx, cand in enumerate(raw_partidos):
+            if not isinstance(cand, dict):
+                raise SchemaValidationError(
+                    f"RTVE 2026-11 partidos[{p_idx}] in cpro={cpro} must be an object"
+                )
+            raw_siglas = cand.get("siglas_n")
+            siglas_str = raw_siglas if isinstance(raw_siglas, str) else None
+            cid = _map_rtve_2026_party(siglas_str, cpro)
+            pv[cid] += _require_rtve_int(cand.get("votos"), f"{cpro}.partidos[{p_idx}].votos")
+            ps[cid] += _require_rtve_int(cand.get("escanos"), f"{cpro}.partidos[{p_idx}].escanos")
 
         res = ConstituencyElectionResult(
             election_id="2026-11",
             cpro=cpro,
             constituency=spec_by_cpro[cpro][1],
-            seats=int(z["escanos_total"]),
+            seats=_require_rtve_int(z.get("escanos_total"), f"{cpro}.escanos_total"),
             censo=censo,
             votantes=votantes,
             nulos=nulos,
@@ -2185,6 +2380,8 @@ def load_congress_results(
     elections_dir: Path | None = None,
 ) -> list[ConstituencyElectionResult]:
     """Load and schema-validate a committed ``congress_*.csv`` snapshot."""
+    if not isinstance(election_id, str) or not _ELECTION_ID_RE.match(election_id):
+        raise ValueError(f"Invalid election_id (expected YYYY-MM): {election_id!r}")
     target = (elections_dir or get_elections_dir()) / (
         f"congress_{election_id.replace('-', '_')}.csv"
     )
