@@ -17,6 +17,7 @@ import math
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date, timedelta
+from typing import Final
 
 import numpy as np
 
@@ -27,17 +28,31 @@ from elecciones.config import (
     ModelHyperparameters,
 )
 from elecciones.models.kernel_aggregator import (
-    BASELINE_ANCHOR_POLLSTER,
+    _UNRATED_CIS_QUAL,
+    _UNRATED_NON_CIS_QUAL,
     DEFAULT_NATIONAL_BLANK_SHARE,
     Stage1Result,
     _infer_tracked_parties,
+    _merge_anchor_poll,
     _non_recency_poll_weight,
     aggregate_kernel,
     compute_wave_overlap_penalties,
     filter_polls_as_of,
+    is_baseline_anchor_poll,
     resolve_target_election_date,
 )
 from elecciones.schemas import PollRecord, PollsterRatingRecord
+
+_MAX_STATE_SPACE_POLLS: Final[int] = 2_000
+_HUBER_Z_THRESHOLD: Final[float] = 4.0
+_HUBER_ABS_CAP: Final[float] = 0.12
+_HUBER_MIN_THRESH: Final[float] = 0.025
+
+_OBS_DIRECT_ANCHOR: Final[int] = 0
+_OBS_DIRECT: Final[int] = 1
+_OBS_FA_FV: Final[int] = 2
+_OBS_SUMAR_PRE2024: Final[int] = 3
+_OBS_SUMAR_POST2024: Final[int] = 4
 
 
 def _alr_to_cand_probs(x: np.ndarray, scale: float) -> np.ndarray:
@@ -67,6 +82,25 @@ def _alr_jacobian_full(s_full: np.ndarray) -> np.ndarray:
     return j_full
 
 
+def _safe_sub_days(ref: date, days: int) -> date:
+    if days <= 0:
+        return ref
+    if (ref - date.min).days <= days:
+        return date.min
+    return ref - timedelta(days=days)
+
+
+def _safe_add_days_clamped(ref: date, days: int) -> date:
+    max_allowed = date.max - timedelta(days=1)
+    if ref >= max_allowed:
+        return max_allowed
+    if days <= 0:
+        return ref
+    if (max_allowed - ref).days <= days:
+        return max_allowed
+    return ref + timedelta(days=days)
+
+
 def _build_time_grid(
     earliest_poll: date,
     as_of: date,
@@ -74,20 +108,33 @@ def _build_time_grid(
     poll_dates: Sequence[date],
     lookback_days: int = 180,
 ) -> list[date]:
-    """Build compact non-uniform grid: dense daily near campaign end + all poll midpoints."""
-    start = min(earliest_poll, as_of - timedelta(days=lookback_days))
-    dates_set: set[date] = {start, as_of, horizon_date}
-    dense_start = max(start, as_of - timedelta(days=50))
+    """Build compact non-uniform grid clamped to safe lookback/horizon bounds."""
+    eff_lookback = max(1, int(lookback_days))
+    max_lookback = max(eff_lookback, 365)
+    min_start = _safe_sub_days(as_of, max_lookback)
+    max_horizon = _safe_add_days_clamped(as_of, 365)
+    eff_as_of = min(as_of, max_horizon)
+    eff_horizon = min(max(horizon_date, eff_as_of), max_horizon)
+
+    raw_start = min(earliest_poll, _safe_sub_days(eff_as_of, eff_lookback))
+    start = min(eff_as_of, max(min_start, raw_start))
+
+    dates_set: set[date] = {start, eff_as_of, eff_horizon}
+    dense_start = max(start, _safe_sub_days(eff_as_of, 50))
     cur = start
     while cur < dense_start:
         dates_set.add(cur)
+        if (dense_start - cur).days <= 5:
+            break
         cur += timedelta(days=5)
     cur = dense_start
-    while cur <= horizon_date:
+    while cur <= eff_horizon:
         dates_set.add(cur)
+        if cur >= eff_horizon:
+            break
         cur += timedelta(days=1)
     for d in poll_dates:
-        if start <= d <= horizon_date:
+        if start <= d <= eff_horizon:
             dates_set.add(d)
     return sorted(dates_set)
 
@@ -106,12 +153,13 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
     blank_share: float = DEFAULT_NATIONAL_BLANK_SHARE,
     lookback_days: int = 180,
     n_iter: int = 5,
+    anchor_poll: PollRecord | None = None,
 ) -> Stage1Result:
     """Run Stage 1B Iterated Extended RTS Kalman Smoother in ALR coordinates."""
     t_elec = target_election_date or resolve_target_election_date(election_id, as_of=as_of)
-    horizon_date = max(as_of, t_elec)
+    combined_polls = _merge_anchor_poll(polls, anchor_poll)
     active_polls = filter_polls_as_of(
-        polls, as_of, exclude_cis_headline=exclude_cis_headline
+        combined_polls, as_of, exclude_cis_headline=exclude_cis_headline
     )
     if not active_polls:
         raise ValueError(f"No polls available <= {as_of} (exclude_cis={exclude_cis_headline})")
@@ -129,6 +177,7 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
         exclude_cis_headline=exclude_cis_headline,
         reference_pollsters=reference_pollsters,
         blank_share=blank_share,
+        anchor_poll=anchor_poll,
     )
 
     k = len(parties)
@@ -137,17 +186,24 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
     house_effects = kernel_seed.house_effects
     p_idx = {p: idx for idx, p in enumerate(parties)}
 
-    # Keep polls within lookback window for state-space smoothing
-    start_bound = as_of - timedelta(days=lookback_days)
+    # Keep polls within lookback window for state-space smoothing, bounded for large N
+    start_bound = _safe_sub_days(as_of, max(1, int(lookback_days)))
     ss_polls = [p for p in active_polls if p.midpoint_date >= start_bound]
     if not ss_polls:
         ss_polls = active_polls[-min(25, len(active_polls)) :]
+    if len(ss_polls) > _MAX_STATE_SPACE_POLLS:
+        anchors = [p for p in ss_polls if is_baseline_anchor_poll(p, anchor_poll)]
+        tail = ss_polls[-_MAX_STATE_SPACE_POLLS:]
+        tail_ids = {id(p) for p in tail}
+        ss_polls = [*(a for a in anchors if id(a) not in tail_ids), *tail]
 
     earliest_poll = min(p.midpoint_date for p in ss_polls)
-    eval_date = t_elec if t_elec >= earliest_poll else as_of
-    horizon_date = max(as_of, eval_date)
+    max_horizon = _safe_add_days_clamped(as_of, 365)
+    eff_as_of = min(as_of, max_horizon)
+    eval_date = min(t_elec if t_elec >= earliest_poll else eff_as_of, max_horizon)
+    horizon_date = min(max(eff_as_of, eval_date), max_horizon)
 
-    overlap_u = compute_wave_overlap_penalties(ss_polls)
+    overlap_u = compute_wave_overlap_penalties(ss_polls, anchor_poll=anchor_poll)
     grid = _build_time_grid(
         earliest_poll,
         as_of,
@@ -155,44 +211,45 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
         [p.midpoint_date for p in ss_polls],
         lookback_days=lookback_days,
     )
-    if eval_date not in grid:
-        grid = sorted({*grid, eval_date})
+    clamped_eval_date = min(max(eval_date, grid[0]), grid[-1])
+    if clamped_eval_date not in grid:
+        grid = sorted({*grid, clamped_eval_date})
     grid_ord = [d.toordinal() for d in grid]
     ord_to_t = {o: idx for idx, o in enumerate(grid_ord)}
     n_t = len(grid)
-    eval_idx = ord_to_t[eval_date.toordinal()]
+    eval_idx = ord_to_t[clamped_eval_date.toordinal()]
 
-    # Build sparse measurement specs (C_i, y_i, delta_i, var_diag_i) per poll
-    polls_at_t: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = (
-        defaultdict(list)
-    )
+    # Build sparse measurement specs (C_i, y_i, delta_i, n_eff, eff_weight, kinds_i, is_anchor)
+    polls_at_t: dict[
+        int, list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, np.ndarray, bool]]
+    ] = defaultdict(list)
 
     obs_scale_sq = hyperparams.state_space_obs_scale ** 2
     for pi, poll in enumerate(ss_polls):
         t_step = ord_to_t.get(poll.midpoint_date.toordinal())
         if t_step is None:
             continue
-        is_anchor = poll.pollster == BASELINE_ANCHOR_POLLSTER
+        is_anchor = is_baseline_anchor_poll(poll, anchor_poll)
         cap = (
             hyperparams.sample_size_cap_cis
             if poll.is_cis
             else (20_000 if is_anchor else hyperparams.sample_size_cap_general)
         )
-        n_eff = float(min(poll.sample_size or 1000, cap))
+        n_eff = float(max(100, min(poll.sample_size or 1000, cap)))
         rating = ratings_map.get(poll.pollster)
         if is_anchor:
             qual = 1.6
         elif rating is not None:
             qual = max(0.10, rating.grade_weight) * max(0.25, rating.herding_penalty)
         else:
-            qual = 0.45 if poll.is_cis else 0.78
+            qual = _UNRATED_CIS_QUAL if poll.is_cis else _UNRATED_NON_CIS_QUAL
         eff_weight = max(0.02, float(overlap_u[pi]) * qual)
 
         he = {} if is_anchor else house_effects.get(poll.pollster, {})
         c_rows: list[np.ndarray] = []
         y_vals: list[float] = []
         d_vals: list[float] = []
-        var_vals: list[float] = []
+        kind_vals: list[int] = []
         has_explicit_fa_or_fv = "FA" in poll.party_shares or "FA_FV" in poll.party_shares
 
         for party, raw_share in poll.party_shares.items():
@@ -203,13 +260,7 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
                 c_rows.append(row)
                 y_vals.append(raw_share)
                 d_vals.append(he.get(party, 0.0))
-                p_safe = max(0.004, min(0.95, raw_share))
-                srs = (p_safe * (1.0 - p_safe)) / max(100.0, n_eff)
-                var_vals.append(
-                    (srs / eff_weight)
-                    if is_anchor
-                    else ((srs + obs_scale_sq * (p_safe + 0.03) ** 1.1) / eff_weight)
-                )
+                kind_vals.append(_OBS_DIRECT_ANCHOR if is_anchor else _OBS_DIRECT)
             elif party == "FA_FV" and "FA" in p_idx and "COMPROMIS_FV" in p_idx:
                 if "FA" not in poll.party_shares and "COMPROMIS_FV" not in poll.party_shares:
                     row = np.zeros(k, dtype=np.float64)
@@ -218,9 +269,7 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
                     c_rows.append(row)
                     y_vals.append(raw_share)
                     d_vals.append(he.get("FA", 0.0) + he.get("COMPROMIS_FV", 0.0))
-                    p_safe = max(0.005, min(0.95, raw_share))
-                    srs = (p_safe * (1.0 - p_safe)) / max(100.0, n_eff)
-                    var_vals.append((srs + obs_scale_sq * (p_safe + 0.03) ** 1.1) / eff_weight)
+                    kind_vals.append(_OBS_FA_FV)
             elif party == "SUMAR" and not has_explicit_fa_or_fv and "FA" in p_idx:
                 row = np.zeros(k, dtype=np.float64)
                 row[p_idx["FA"]] = 1.0
@@ -245,21 +294,14 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
                     c_rows.append(row)
                     y_vals.append(raw_share)
                     d_vals.append(d_sum)
-                    p_safe = max(0.005, min(0.95, raw_share))
-                    srs = (p_safe * (1.0 - p_safe)) / max(100.0, n_eff)
-                    var_vals.append((srs + obs_scale_sq * 0.25) / (0.65 * eff_weight))
+                    kind_vals.append(_OBS_SUMAR_PRE2024)
                 else:
                     c_rows.append(row)
                     y_vals.append(raw_share)
                     d_vals.append(
                         he.get("FA", 0.0) + (he.get("COMPROMIS_FV", 0.0) if include_fv else 0.0)
                     )
-                    p_safe = max(0.005, min(0.95, raw_share))
-                    srs = (p_safe * (1.0 - p_safe)) / max(100.0, n_eff)
-                    var_vals.append(
-                        (srs + obs_scale_sq * ((p_safe + 0.03) ** 1.1 + 0.08))
-                        / (0.75 * eff_weight)
-                    )
+                    kind_vals.append(_OBS_SUMAR_POST2024)
 
         if c_rows:
             polls_at_t[t_step].append(
@@ -267,27 +309,46 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
                     np.vstack(c_rows),
                     np.asarray(y_vals, dtype=np.float64),
                     np.asarray(d_vals, dtype=np.float64),
-                    np.asarray(var_vals, dtype=np.float64),
+                    n_eff,
+                    eff_weight,
+                    np.asarray(kind_vals, dtype=np.int8),
+                    is_anchor,
                 )
             )
 
-    # Fixed initial ALR prior (mu_0) from earliest-window kernel seed kept invariant across IEKS
+    # Fixed initial ALR prior (mu_0) from quality-weighted earliest-window seed kept invariant
     otros_0 = max(1e-4, kernel_seed.mean_shares.get("OTROS", 0.02))
     x_init = np.array(
         [math.log(max(1e-4, kernel_seed.mean_shares[p]) / otros_0) for p in parties],
         dtype=np.float64,
     )
-    earliest_sub = ss_polls[: min(8, len(ss_polls))]
-    if earliest_sub:
+    earliest_n = min(8, len(ss_polls))
+    if earliest_n > 0:
         early_sum = np.zeros(k, dtype=np.float64)
-        early_cnt = np.zeros(k, dtype=np.float64)
-        for ep in earliest_sub:
+        early_w = np.zeros(k, dtype=np.float64)
+        for ei in range(earliest_n):
+            ep = ss_polls[ei]
+            ep_w = max(
+                1e-4,
+                _non_recency_poll_weight(
+                    ep,
+                    float(overlap_u[ei]),
+                    ratings_map,
+                    hyperparams,
+                    anchor_poll=anchor_poll,
+                ),
+            )
+            ep_is_anchor = is_baseline_anchor_poll(ep, anchor_poll)
             for col, p_name in enumerate(parties):
                 if p_name in ep.party_shares:
-                    early_sum[col] += ep.party_shares[p_name]
-                    early_cnt[col] += 1.0
+                    val = ep.party_shares[p_name]
+                    seed_p = kernel_seed.mean_shares[p_name]
+                    if not ep_is_anchor and abs(val - seed_p) > _HUBER_ABS_CAP:
+                        continue
+                    early_sum[col] += ep_w * val
+                    early_w[col] += ep_w
         early_tracked_sum = float(
-            np.sum(np.where(early_cnt > 0.0, early_sum / np.maximum(1.0, early_cnt), 0.0))
+            np.sum(np.where(early_w > 0.0, early_sum / np.maximum(1e-12, early_w), 0.0))
         )
         early_otros = max(1e-4, scale - early_tracked_sum)
         mu0_vals = np.array(
@@ -295,8 +356,8 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
                 math.log(
                     max(
                         1e-4,
-                        (early_sum[c] / early_cnt[c])
-                        if early_cnt[c] > 0.0
+                        (early_sum[c] / early_w[c])
+                        if early_w[c] > 0.0
                         else kernel_seed.mean_shares[parties[c]],
                     )
                     / early_otros
@@ -346,10 +407,55 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
             pp_inv = np.linalg.inv(p_pred[t] + 1e-10 * eye_k)
             info_mat = pp_inv.copy()
             info_rhs = pp_inv @ xp
-            for c_mat, y_obs, d_off, var_vec in obs_list:
+            for (
+                c_mat,
+                y_obs,
+                d_off,
+                poll_n_eff,
+                poll_eff_w,
+                kinds_arr,
+                poll_is_anchor,
+            ) in obs_list:
                 h_mat = c_mat @ j_top
+                pi_obs = c_mat @ pi_top_lin
+                p_floor = np.where(kinds_arr >= _OBS_FA_FV, 0.005, 0.004)
+                p_safe = np.clip(pi_obs, p_floor, 0.95)
+                srs = (p_safe * (1.0 - p_safe)) / max(100.0, poll_n_eff)
+
+                raw_var = np.empty_like(srs)
+                w_scale = np.full_like(srs, poll_eff_w)
+                m_anc = kinds_arr == _OBS_DIRECT_ANCHOR
+                m_dir = (kinds_arr == _OBS_DIRECT) | (kinds_arr == _OBS_FA_FV)
+                m_pre = kinds_arr == _OBS_SUMAR_PRE2024
+                m_post = kinds_arr == _OBS_SUMAR_POST2024
+                if np.any(m_anc):
+                    raw_var[m_anc] = srs[m_anc]
+                if np.any(m_dir):
+                    raw_var[m_dir] = srs[m_dir] + obs_scale_sq * (p_safe[m_dir] + 0.03) ** 1.1
+                if np.any(m_pre):
+                    raw_var[m_pre] = srs[m_pre] + obs_scale_sq * 0.25
+                    w_scale[m_pre] = 0.65 * poll_eff_w
+                if np.any(m_post):
+                    raw_var[m_post] = srs[m_post] + obs_scale_sq * (
+                        (p_safe[m_post] + 0.03) ** 1.1 + 0.08
+                    )
+                    w_scale[m_post] = 0.75 * poll_eff_w
+
+                var_vec = raw_var / np.maximum(1e-6, w_scale)
+                pred_y = pi_obs + d_off
+                if not poll_is_anchor:
+                    resid_abs = np.abs(y_obs - pred_y)
+                    sigma_raw = np.sqrt(np.maximum(1e-9, raw_var))
+                    thresh = np.maximum(
+                        _HUBER_MIN_THRESH,
+                        np.minimum(_HUBER_Z_THRESHOLD * sigma_raw, _HUBER_ABS_CAP),
+                    )
+                    over = resid_abs > thresh
+                    if np.any(over):
+                        ratio = resid_abs[over] / thresh[over]
+                        var_vec[over] *= ratio * ratio * ratio
+
                 r_inv = 1.0 / np.maximum(1e-9, var_vec)
-                pred_y = c_mat @ pi_top_lin + d_off
                 y_eff = y_obs - pred_y + h_mat @ x_lin
                 hw = h_mat.T * r_inv[None, :]
                 info_mat += hw @ h_mat
@@ -376,10 +482,10 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
         if _it < n_iter - 1:
             x_nom = 0.25 * x_nom + 0.75 * x_smooth
 
-    # Evaluate at eval_date = min(t_elec, max(as_of, start)), preventing post-election diffusion
+    # Evaluate at clamped_eval_date, preventing unbounded post-election diffusion
     x_eval = x_smooth[eval_idx]
     p_eval_alr = p_smooth[eval_idx]
-    extra_days = max(0, (eval_date - grid[eval_idx]).days)
+    extra_days = min(365, max(0, (clamped_eval_date - grid[eval_idx]).days))
     if extra_days > 0:
         p_eval_alr = p_eval_alr + float(extra_days) * rw_var_day * eye_k
 
@@ -396,7 +502,7 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
     }
 
     # Trend series over trailing 100 days (clamped to >= 29-N in tracker mode)
-    raw_trend_start = as_of - timedelta(days=100)
+    raw_trend_start = _safe_sub_days(as_of, 100)
     trend_start = (
         max(raw_trend_start, ELECTION_DATE_2026)
         if election_id == CURRENT_TRACKER_CYCLE_ID and as_of >= ELECTION_DATE_2026
@@ -436,7 +542,13 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
     ss_w = np.array(
         [
             math.exp(-decay_rate * max(0.0, float((as_of - p.midpoint_date).days)))
-            * _non_recency_poll_weight(p, float(overlap_u[pi]), ratings_map, hyperparams)
+            * _non_recency_poll_weight(
+                p,
+                float(overlap_u[pi]),
+                ratings_map,
+                hyperparams,
+                anchor_poll=anchor_poll,
+            )
             for pi, p in enumerate(ss_polls)
         ],
         dtype=np.float64,
@@ -444,7 +556,7 @@ def smooth_state_space(  # noqa: C901 — Kalman/RTS multi-party latent state sm
     w_sum_ss = float(ss_w.sum())
     w_sq_ss = float(np.sum(ss_w**2))
     n_eff = float((w_sum_ss * w_sum_ss) / max(1e-12, w_sq_ss)) if w_sum_ss > 0.0 else 1.0
-    n_real_ss = sum(1 for p in ss_polls if p.pollster != BASELINE_ANCHOR_POLLSTER)
+    n_real_ss = sum(1 for p in ss_polls if not is_baseline_anchor_poll(p, anchor_poll))
 
     return Stage1Result(
         as_of_date=as_of,

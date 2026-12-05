@@ -35,7 +35,7 @@ from elecciones.config import (
 from elecciones.models.dhondt import allocate_active_matrix_chunk
 from elecciones.models.kernel_aggregator import Stage1Result
 from elecciones.models.provincial import Stage2Projection
-from elecciones.schemas import BacktestSummary, PartiesCatalog
+from elecciones.schemas import BacktestSummary, PartiesCatalog, SchemaValidationError
 
 _RIGHT_BLOC_PARTIES: Final[frozenset[str]] = frozenset(
     {"PP", "UPN_PP", "VOX", "SALF", "NA_SUMA", "UPN", "JUNTS", "AC", "PAR", "CCA"}
@@ -62,6 +62,28 @@ _LEFT_BLOC_PARTIES: Final[frozenset[str]] = frozenset(
 )
 
 
+def _require_finite_param(
+    value: Any,
+    name: str,
+    *,
+    lo: float,
+    hi: float,
+    strict_lo: bool = False,
+) -> float:
+    """Validate that a covariance/calibration parameter is a finite number in bounds."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise SchemaValidationError(f"{name} must be a finite number, got {value!r}")
+    fv = float(value)
+    if not math.isfinite(fv):
+        raise SchemaValidationError(f"{name} must be finite, got {value!r}")
+    if (fv <= lo if strict_lo else fv < lo) or fv > hi:
+        bound_lo = f"({lo}" if strict_lo else f"[{lo}"
+        raise SchemaValidationError(f"{name} must be in {bound_lo}, {hi}], got {fv}")
+    return fv
+
+
 @dataclass(frozen=True, slots=True)
 class HierarchicalCovarianceConfig:
     """Calibrated parameters for hierarchical log-ratio Student-t simulation."""
@@ -78,23 +100,53 @@ class HierarchicalCovarianceConfig:
     turnout_prov_sd: float = 0.10
     blank_log_sd: float = 0.22
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "student_t_df",
+            _require_finite_param(
+                self.student_t_df, "student_t_df", lo=2.0, hi=1e6, strict_lo=True
+            ),
+        )
+        for field_name in (
+            "nat_scale",
+            "ccaa_scale",
+            "prov_scale",
+            "bloc_right_scale",
+            "bloc_left_scale",
+            "stage1_cov_weight",
+            "blackout_rw_var_per_day",
+            "turnout_nat_sd",
+            "turnout_prov_sd",
+            "blank_log_sd",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _require_finite_param(getattr(self, field_name), field_name, lo=0.0, hi=10.0),
+            )
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HierarchicalCovarianceConfig:
+        if not isinstance(data, Mapping):
+            raise SchemaValidationError(
+                f"HierarchicalCovarianceConfig requires a mapping, got {type(data).__name__}"
+            )
         defaults = cls()
         return cls(
-            student_t_df=float(data.get("student_t_df", defaults.student_t_df)),
-            nat_scale=float(data.get("nat_scale", defaults.nat_scale)),
-            ccaa_scale=float(data.get("ccaa_scale", defaults.ccaa_scale)),
-            prov_scale=float(data.get("prov_scale", defaults.prov_scale)),
-            bloc_right_scale=float(data.get("bloc_right_scale", defaults.bloc_right_scale)),
-            bloc_left_scale=float(data.get("bloc_left_scale", defaults.bloc_left_scale)),
-            stage1_cov_weight=float(data.get("stage1_cov_weight", defaults.stage1_cov_weight)),
-            blackout_rw_var_per_day=float(
-                data.get("blackout_rw_var_per_day", defaults.blackout_rw_var_per_day)
+            student_t_df=data.get("student_t_df", defaults.student_t_df),
+            nat_scale=data.get("nat_scale", defaults.nat_scale),
+            ccaa_scale=data.get("ccaa_scale", defaults.ccaa_scale),
+            prov_scale=data.get("prov_scale", defaults.prov_scale),
+            bloc_right_scale=data.get("bloc_right_scale", defaults.bloc_right_scale),
+            bloc_left_scale=data.get("bloc_left_scale", defaults.bloc_left_scale),
+            stage1_cov_weight=data.get("stage1_cov_weight", defaults.stage1_cov_weight),
+            blackout_rw_var_per_day=data.get(
+                "blackout_rw_var_per_day", defaults.blackout_rw_var_per_day
             ),
-            turnout_nat_sd=float(data.get("turnout_nat_sd", defaults.turnout_nat_sd)),
-            turnout_prov_sd=float(data.get("turnout_prov_sd", defaults.turnout_prov_sd)),
-            blank_log_sd=float(data.get("blank_log_sd", defaults.blank_log_sd)),
+            turnout_nat_sd=data.get("turnout_nat_sd", defaults.turnout_nat_sd),
+            turnout_prov_sd=data.get("turnout_prov_sd", defaults.turnout_prov_sd),
+            blank_log_sd=data.get("blank_log_sd", defaults.blank_log_sd),
         )
 
     def to_dict(self) -> dict[str, float]:
@@ -647,11 +699,27 @@ def load_calibrated_config(
 
     summary = BacktestSummary.load_json(target)
     cp = summary.calibrated_parameters
-    wk = float(cp.get("ensemble_weight_kernel", base_hyperparams.ensemble_weight_kernel))
-    ws = float(
-        cp.get("ensemble_weight_state_space", base_hyperparams.ensemble_weight_state_space)
+    if not isinstance(cp, Mapping):
+        raise SchemaValidationError("calibrated_parameters must be a mapping")
+    wk = _require_finite_param(
+        cp.get("ensemble_weight_kernel", base_hyperparams.ensemble_weight_kernel),
+        "ensemble_weight_kernel",
+        lo=0.0,
+        hi=1e6,
     )
+    ws = _require_finite_param(
+        cp.get("ensemble_weight_state_space", base_hyperparams.ensemble_weight_state_space),
+        "ensemble_weight_state_space",
+        lo=0.0,
+        hi=1e6,
+    )
+    if wk + ws <= 0.0:
+        raise SchemaValidationError(
+            "calibrated ensemble_weight_kernel + ensemble_weight_state_space must be > 0"
+        )
     cov_raw = cp.get("covariance", {})
+    if not isinstance(cov_raw, Mapping):
+        raise SchemaValidationError("calibrated covariance block must be a mapping")
     cov_cfg = HierarchicalCovarianceConfig.from_dict(cov_raw)
     hp = replace(
         base_hyperparams,

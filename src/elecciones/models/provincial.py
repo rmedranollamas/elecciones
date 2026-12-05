@@ -834,6 +834,7 @@ def shrink_provinces_with_cis_and_regional_polls(  # noqa: C901 — CIS + region
     regional_polls: Sequence[RegionalPollRecord] | None = None,
     ratings_map: Mapping[str, PollsterRatingRecord] | None = None,
     hyperparams: ModelHyperparameters = DEFAULT_HYPERPARAMETERS,
+    exclude_cis_headline: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Empirical-Bayes shrinkage toward CIS #3584 provincial cross-tabs and 2026 local polls."""
     cpros = ALL_CPROS
@@ -853,7 +854,7 @@ def shrink_provinces_with_cis_and_regional_polls(  # noqa: C901 — CIS + region
     did_shrink = False
 
     # Step 3A: Precision-weighted blend with nationally de-biased CIS #3584 provincial shares
-    if cis_prov:
+    if cis_prov and not exclude_cis_headline:
         for i, cpro in enumerate(cpros):
             c_row = cis_prov.get(cpro)
             if not c_row:
@@ -880,6 +881,7 @@ def shrink_provinces_with_cis_and_regional_polls(  # noqa: C901 — CIS + region
             rp
             for rp in regional_polls
             if not is_benchmark_or_excluded_pollster(rp.pollster)
+            and not (exclude_cis_headline and rp.is_cis)
             and rp.fieldwork_end <= as_of
             and (rp.pub_date is None or rp.pub_date <= as_of)
             and (as_of - rp.fieldwork_end).days <= 210
@@ -905,9 +907,9 @@ def shrink_provinces_with_cis_and_regional_polls(  # noqa: C901 — CIS + region
         def _poll_precision(rp: RegionalPollRecord) -> float:
             age_d = max(0, (as_of - rp.fieldwork_end).days)
             rec = math.exp(-age_d / 32.0)
-            n_cap = float(min(rp.sample_size or 800, 3000))
+            n_cap = float(max(100, min(rp.sample_size or 800, 3000)))
             rating = ratings_map.get(rp.pollster) if ratings_map else None
-            qual = max(0.25, rating.grade_weight) if rating else 1.0
+            qual = max(0.25, rating.grade_weight) if rating else 0.35
             if is_partisan_internal_pollster(rp.pollster) or rp.pollster == "ERC":
                 qual *= 0.15
             return rec * qual * (n_cap / max(0.5, hyperparams.stage2_regional_divisor))
@@ -1194,6 +1196,7 @@ def project_2026_provinces(
             regional_polls=regional_polls,
             ratings_map=ratings_map,
             hyperparams=hyperparams,
+            exclude_cis_headline=exclude_cis_headline,
         )
     else:
         final_mat = pre_mat.copy()
@@ -1279,6 +1282,7 @@ def project_tracker_provinces(
     polls_dir: Path | None = None,
     metadata_dir: Path | None = None,
     apply_shrinkage: bool = True,
+    exclude_cis_headline: bool = False,
 ) -> Stage2Projection:
     """Project post-29-N ongoing tracker Stage 1 support across all 52 provinces.
 
@@ -1364,6 +1368,7 @@ def project_tracker_provinces(
             if rp.fieldwork_end >= TRACKER_CYCLE_START_DATE
             and rp.fieldwork_end <= as_of
             and (rp.pub_date is None or rp.pub_date <= as_of)
+            and not (exclude_cis_headline and rp.is_cis)
         ]
         if (apply_shrinkage and regional_polls)
         else []
@@ -1383,6 +1388,7 @@ def project_tracker_provinces(
             regional_polls=eligible_reg,
             ratings_map=ratings_map,
             hyperparams=hyperparams,
+            exclude_cis_headline=exclude_cis_headline,
         )
     else:
         final_mat = pre_mat.copy()

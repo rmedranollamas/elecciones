@@ -41,7 +41,7 @@ from elecciones.models.covariance import (
     run_hierarchical_monte_carlo,
 )
 from elecciones.models.ensemble import combine_stage1_results, run_stage1
-from elecciones.models.kernel_aggregator import Stage1Result
+from elecciones.models.kernel_aggregator import Stage1Result, filter_polls_as_of
 from elecciones.models.pollster_ratings import compute_pollster_ratings
 from elecciones.models.provincial import Stage2Projection, project_historical_provinces
 from elecciones.schemas import (
@@ -558,6 +558,7 @@ def run_backtest(
     metadata_dir: Path | None = None,
     output_path: Path | None = None,
     write_output: bool = True,
+    exclude_cis_headline: bool = False,
 ) -> BacktestSummary:
     """Execute strict nested LOOCV backtest across 2015-D .. 2026-N and save summary."""
     polls_root = polls_dir or get_polls_dir()
@@ -595,6 +596,10 @@ def run_backtest(
 
         for h in sorted_horizons:
             as_of = edate - timedelta(days=h)
+            avail_all = filter_polls_as_of(epolls, as_of, exclude_cis_headline=False)
+            if not avail_all:
+                continue
+            eff_exclude_cis = exclude_cis_headline and any(not p.is_cis for p in avail_all)
             ratings_eid = compute_pollster_ratings(
                 historical_polls=hist_polls,
                 polls_2026=epolls if eid == "2026-11" else [],
@@ -612,7 +617,7 @@ def run_backtest(
                 target_election_date=edate,
                 ratings=ratings_eid,
                 hyperparams=hyperparams,
-                exclude_cis_headline=False,
+                exclude_cis_headline=eff_exclude_cis,
                 compute_cis_sensitivity=False,
             )
             ss_s1 = run_stage1(
@@ -624,7 +629,7 @@ def run_backtest(
                 ratings=ratings_eid,
                 tracked_parties=tuple(p for p in k_s1.parties if p != "OTROS"),
                 hyperparams=hyperparams,
-                exclude_cis_headline=False,
+                exclude_cis_headline=eff_exclude_cis,
                 compute_cis_sensitivity=False,
             )
             k_s2 = project_historical_provinces(
@@ -658,6 +663,12 @@ def run_backtest(
                 )
             )
 
+    active_election_ids = tuple(
+        eid for eid in election_ids if any(c.election_id == eid for c in cached_cases)
+    )
+    if not active_election_ids:
+        raise ValueError("No backtest elections had eligible polls for the requested horizons")
+
     inner_cal_sims = min(1000, n_sims)
     en_s2_cache: dict[tuple[str, int, float], Stage2Projection] = {}
     n_metric_lists = 14
@@ -679,12 +690,12 @@ def run_backtest(
         for m in model_names
     }
 
-    # Strict 5-fold outer LOOCV: fit inner (w_kernel, cov_cfg) on 4 training cycles, score 5th
-    for fold_idx, held_eid in enumerate(election_ids):
+    # Strict outer LOOCV: fit inner (w_kernel, cov_cfg) on training cycles, score held-out cycle
+    for fold_idx, held_eid in enumerate(active_election_ids):
         train_cases = [c for c in cached_cases if c.election_id != held_eid]
         held_cases = [c for c in cached_cases if c.election_id == held_eid]
         fold_hp, fold_cov, _ = _calibrate_ensemble_and_scales(
-            train_cases,
+            train_cases or held_cases,
             hyperparams,
             consts=consts,
             elec_root=elec_root,
@@ -746,7 +757,7 @@ def run_backtest(
         fold_tiers["ensemble"],
     )
 
-    # Fit production 2026 parameters once across all 5 historical elections
+    # Fit production 2026 parameters once across all historical elections
     prod_hp, prod_cov, emp_hier = _calibrate_ensemble_and_scales(
         cached_cases,
         hyperparams,
@@ -787,9 +798,9 @@ def run_backtest(
     }
 
     summary = BacktestSummary(
-        elections=election_ids,
-        total_constituency_races=len(election_ids) * 52,
-        total_seats=len(election_ids) * 350,
+        elections=active_election_ids,
+        total_constituency_races=len(active_election_ids) * 52,
+        total_seats=len(active_election_ids) * 350,
         horizons=horizons_block,
         models={
             "kernel": k_all,
