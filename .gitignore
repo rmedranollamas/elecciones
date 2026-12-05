@@ -119,8 +119,14 @@ celerybeat.pid
 # SageMath parsed files
 *.sage.py
 
-# Environments
+# Environments & local credentials
 .env
+.env.*
+*.pem
+*.key
+*.p12
+.pypirc
+.netrc
 .venv
 env/
 venv/

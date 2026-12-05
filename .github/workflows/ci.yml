@@ -9,13 +9,24 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    # Weekly off-minute audit catches newly disclosed advisories during quiet periods.
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test-and-lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,14 +34,21 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.12"
+          require-checksums: true
           enable-cache: true
 
-      - name: Install Python 3.11 & dependencies
+      - name: Install pinned Python & dependencies
+        env:
+          UV_MALWARE_CHECK: "1"
         run: |
-          uv python install 3.11
+          uv python install
           uv sync --frozen
+
+      - name: Audit locked dependencies
+        run: uv audit --locked --ignore-until-fixed GHSA-g36m-r6gw-cj73
 
       - name: Ruff lint
         run: uv run ruff check .
@@ -48,3 +66,21 @@ jobs:
           uv run elecciones forecast --as-of 2026-11-16 --n-sims 2000 --output "${RUNNER_TEMP}/smoke_fc.json"
           uv run elecciones dashboard --input "${RUNNER_TEMP}/smoke_fc.json" --output "${RUNNER_TEMP}/smoke_dash.html"
           test -s "${RUNNER_TEMP}/smoke_dash.html"
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dependency review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          allow-ghsas: GHSA-g36m-r6gw-cj73
