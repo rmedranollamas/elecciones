@@ -46,6 +46,9 @@ BLACKOUT_CUTOFF_DATE_2026: Final[date] = date(2026, 11, 23)
 BLACKOUT_START_CET: Final[datetime] = datetime(2026, 11, 24, 0, 0, 0, tzinfo=MADRID_TZ)
 BLACKOUT_END_CET: Final[datetime] = datetime(2026, 11, 29, 20, 0, 0, tzinfo=MADRID_TZ)
 ELECTION_NIGHT_END_CET: Final[datetime] = datetime(2026, 11, 29, 23, 59, 59, tzinfo=MADRID_TZ)
+CYCLE_BLACKOUT_WINDOWS: Final[dict[str, tuple[datetime, datetime]]] = {
+    "2026-11": (BLACKOUT_START_CET, BLACKOUT_END_CET),
+}
 BLACKOUT_BANNER: Final[str] = (
     "LOREG Art. 69.7 blackout window active "
     "(2026-11-24 00:00 CET to 2026-11-29 20:00 CET); "
@@ -280,15 +283,36 @@ def is_in_blackout_window(
 
     The prohibition for 29-N ran from ``2026-11-24 00:00 CET`` until polls closed at
     ``2026-11-29 20:00 CET``. Post-29-N ongoing tracking (``cycle='next'``) has no
-    active blackout window unless explicitly pinned to a called future election.
+    active blackout window unless explicitly pinned to a called future election in
+    ``CYCLE_BLACKOUT_WINDOWS``.
     """
-    if cycle is not None and resolve_cycle_id(cycle) != "2026-11":
+    dt = _coerce_madrid_datetime(now)
+    target_cycle = "2026-11" if cycle is None else resolve_cycle_id(cycle)
+    window = CYCLE_BLACKOUT_WINDOWS.get(target_cycle)
+    if window is None:
         return False
-    return evaluate_lifecycle(now).blackout_active
+    start_cet, end_cet = window
+    return start_cet <= dt < end_cet
+
+
+def is_cycle_post_election(
+    now: str | datetime | date | None = None,
+    *,
+    cycle: str | None = None,
+) -> bool:
+    """Return True if ``now`` is at/after polls close for a completed election cycle."""
+    dt = _coerce_madrid_datetime(now)
+    target_cycle = "2026-11" if cycle is None else resolve_cycle_id(cycle)
+    window = CYCLE_BLACKOUT_WINDOWS.get(target_cycle)
+    if window is None:
+        return False
+    return dt >= window[1]
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> Path:
     """Atomically write ``data`` to ``path`` via a same-directory temp file."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write to symlink path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -318,6 +342,8 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> P
 
 def atomic_write_bytes_if_changed(path: Path, data: bytes) -> bool:
     """Atomically write ``data`` to ``path`` only if content differs; return True if written."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write to symlink path: {path}")
     if path.is_file() and path.read_bytes() == data:
         return False
     atomic_write_bytes(path, data)
@@ -360,17 +386,24 @@ def make_http_client(
     if https_proxy:
         mounts["https://"] = httpx.HTTPTransport(proxy=https_proxy, verify=ssl_ctx)
 
+    normalized_allowed = frozenset(h.strip().lower() for h in allowed_hosts if h and h.strip())
+
     def _validate_request(request: httpx.Request) -> None:
         host = (request.url.host or "").lower()
         if request.url.scheme != "https":
             raise httpx.UnsupportedProtocol(
                 f"Refusing non-HTTPS outbound request to {request.url}"
             )
+        if request.url.port not in (None, 443):
+            raise httpx.UnsupportedProtocol(
+                f"Refusing outbound HTTPS request to non-standard port "
+                f"{request.url.port} on {host}"
+            )
         if request.url.username or request.url.password:
             raise httpx.UnsupportedProtocol(
                 f"Refusing outbound request with embedded credentials to {host}"
             )
-        if allowed_hosts and host not in allowed_hosts:
+        if not normalized_allowed or host not in normalized_allowed:
             raise httpx.UnsupportedProtocol(
                 f"Refusing outbound request to unapproved host {host!r}"
             )
@@ -378,6 +411,7 @@ def make_http_client(
     return httpx.Client(
         timeout=timeout,
         follow_redirects=True,
+        max_redirects=5,
         verify=ssl_ctx,
         transport=transport,
         mounts=None if transport is not None else (mounts or None),

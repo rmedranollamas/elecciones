@@ -21,6 +21,7 @@ from elecciones.config import (
     DEFAULT_N_SIMS,
     ELECTION_DATE_2026,
     HISTORICAL_ELECTION_DATES,
+    POST_ELECTION_BANNER,
     SIMULATION_SEED,
     evaluate_lifecycle,
     get_docs_dir,
@@ -29,6 +30,7 @@ from elecciones.config import (
     get_metadata_dir,
     get_outputs_dir,
     get_polls_dir,
+    is_cycle_post_election,
     is_in_blackout_window,
     resolve_cycle_id,
 )
@@ -285,7 +287,14 @@ def allocate_command(
             typer.echo(json.dumps(batch.to_dict(), indent=2))
         else:
             _render_batch_table(Console(), batch)
-    except (SchemaValidationError, ThresholdExhaustionError, ValueError) as exc:
+    except (
+        SchemaValidationError,
+        ThresholdExhaustionError,
+        ValueError,
+        OverflowError,
+        OSError,
+        UnicodeDecodeError,
+    ) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -314,6 +323,13 @@ def fetch_command(
             help="Skip poll fetch during LOREG Art. 69.7 blackout window.",
         ),
     ] = True,
+    force_post_election: Annotated[
+        bool,
+        typer.Option(
+            "--force-post-election/--no-force-post-election",
+            help="Allow live archival 29-N fetch after polls closed.",
+        ),
+    ] = False,
     now: Annotated[
         str | None,
         typer.Option("--now", help="Override timestamp (ISO-8601) for blackout testing."),
@@ -321,20 +337,28 @@ def fetch_command(
 ) -> None:
     """Ingest election results, Wikipedia polls, and CIS #3584 into data/ snapshots."""
     try:
-        if cycle is not None:
-            resolve_cycle_id(cycle)
-        if respect_blackout and is_in_blackout_window(now, cycle=cycle):
+        resolved_cycle = resolve_cycle_id(cycle) if cycle is not None else None
+        if respect_blackout and is_in_blackout_window(now, cycle=resolved_cycle):
             typer.echo(BLACKOUT_BANNER)
             return
-        if now is not None:
-            lifecycle = evaluate_lifecycle(now)
-            if respect_blackout and lifecycle.post_election and not offline:
-                typer.echo("Post-election archival state (29-N complete); skipping live fetch.")
-                return
+        if (
+            respect_blackout
+            and not force_post_election
+            and not offline
+            and is_cycle_post_election(now, cycle=resolved_cycle)
+        ):
+            typer.echo("Post-election archival state (29-N complete); skipping live fetch.")
+            return
 
         from elecciones.ingest import fetch_all
 
-        summary = fetch_all(since=since, offline=offline)
+        summary = fetch_all(
+            since=since,
+            cycle=resolved_cycle,
+            offline=offline,
+            respect_blackout=respect_blackout,
+            now=now,
+        )
         console = Console()
         table = Table(
             title="Electoral Data Ingestion Summary",
@@ -758,14 +782,17 @@ def dashboard_command(
     ] = None,
 ) -> None:
     """Compile zero-backend interactive HTML editorial dashboard into docs/index.html."""
-    if input_path is not None:
-        resolved_input = input_path
-    elif cycle is not None:
+    resolved_cycle: str | None = None
+    if cycle is not None:
         try:
-            resolved_input = get_forecast_output_path(resolve_cycle_id(cycle))
+            resolved_cycle = resolve_cycle_id(cycle)
         except ValueError as exc:
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
+    if input_path is not None:
+        resolved_input = input_path
+    elif resolved_cycle is not None:
+        resolved_input = get_forecast_output_path(resolved_cycle)
     else:
         tracker_json = get_forecast_output_path(CURRENT_TRACKER_CYCLE_ID)
         resolved_input = (
@@ -775,7 +802,7 @@ def dashboard_command(
     resolved_ratings = ratings_path
     resolved_output = output or (get_docs_dir() / "index.html")
     try:
-        if respect_blackout and is_in_blackout_window(now):
+        if respect_blackout and is_in_blackout_window(now, cycle=resolved_cycle):
             typer.echo(BLACKOUT_BANNER)
             return
 
@@ -792,7 +819,7 @@ def dashboard_command(
             f"Generated standalone editorial dashboard -> {rich_escape(str(out_path))} "
             f"({size_kb:.1f} KB)"
         )
-    except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, SchemaValidationError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -817,6 +844,13 @@ def run_all_command(
             help="Skip pipeline execution during LOREG Art. 69.7 blackout window.",
         ),
     ] = True,
+    force_post_election: Annotated[
+        bool,
+        typer.Option(
+            "--force-post-election/--no-force-post-election",
+            help="Allow archival 29-N pipeline execution after polls closed.",
+        ),
+    ] = False,
     now: Annotated[
         str | None,
         typer.Option("--now", help="Override timestamp (ISO-8601) for blackout testing."),
@@ -886,6 +920,13 @@ def run_all_command(
         if respect_blackout and is_in_blackout_window(now, cycle=blackout_cycle):
             typer.echo(BLACKOUT_BANNER)
             return
+        if (
+            respect_blackout
+            and not force_post_election
+            and is_cycle_post_election(now, cycle=eff_cycle)
+        ):
+            typer.echo(POST_ELECTION_BANNER)
+            return
 
         if engine not in {"ensemble", "kernel", "state_space"}:
             raise ValueError(
@@ -905,7 +946,12 @@ def run_all_command(
 
         console = Console()
         console.print("[bold cyan]1/5[/] Ingesting & validating electoral datasets…")
-        fetch_summary = fetch_all(offline=offline)
+        fetch_summary = fetch_all(
+            cycle=eff_cycle,
+            offline=offline,
+            respect_blackout=respect_blackout,
+            now=now,
+        )
         b_rep = fetch_summary.get("brujula_reconciliation", {})
         if "matched_polls" in b_rep:
             flagged = len(b_rep.get("flagged_discrepancies", []))

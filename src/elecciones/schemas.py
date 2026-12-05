@@ -66,7 +66,15 @@ MISSING_CELL_TOKENS: Final[frozenset[str]] = frozenset(
     {"", "nan", "na", "n/a", "null", "none", "?", "-", "\u2013", "\u2014"}
 )
 
-_HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"\A#[0-9A-Fa-f]{6}\Z")
+MAX_POLL_LABEL_LEN: Final[int] = 64
+_CONTROL_AND_BIDI_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+_URL_PATTERN_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:https?://|www\.)", re.IGNORECASE
+)
+_CSV_FORMULA_PREFIXES: Final[tuple[str, ...]] = ("=", "+", "-", "@", "\t", "\r")
 
 POLL_METADATA_COLUMNS: Final[frozenset[str]] = frozenset(
     {
@@ -95,6 +103,55 @@ class SchemaValidationError(ValueError):
 
 class ThresholdExhaustionError(ValueError):
     """Raised in strict mode when positive valid votes yield zero eligible lists."""
+
+
+def sanitize_poll_text(raw: str) -> str:
+    """Strip ASCII control and Unicode bidi/formatting chars and normalize whitespace."""
+    cleaned = _CONTROL_AND_BIDI_RE.sub("", raw)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def neutralize_csv_cell(value: str) -> str:
+    """Neutralize leading spreadsheet formula triggers (CWE-1236) while keeping internal +-."""
+    if not value:
+        return value
+    if value[0] in _CSV_FORMULA_PREFIXES or value.lstrip(" ").startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def validate_poll_label(
+    value: Any,
+    field_name: str,
+    *,
+    allow_empty: bool = False,
+    reject_reserved_prefix: bool = False,
+    reject_formula_prefix: bool = False,
+    max_len: int = MAX_POLL_LABEL_LEN,
+) -> str:
+    """Sanitize and validate pollster/media labels against control, bidi, URL, and length abuse."""
+    if not isinstance(value, str):
+        raise SchemaValidationError(f"{field_name} must be a string, got {type(value).__name__}")
+    cleaned = sanitize_poll_text(value)
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise SchemaValidationError(f"{field_name} must be a non-empty string")
+    if len(cleaned) > max_len:
+        raise SchemaValidationError(
+            f"{field_name} exceeds maximum length ({len(cleaned)} > {max_len})"
+        )
+    if _URL_PATTERN_RE.search(cleaned):
+        raise SchemaValidationError(f"{field_name} must not contain URLs: {cleaned!r}")
+    if reject_reserved_prefix and cleaned.startswith("__"):
+        raise SchemaValidationError(
+            f"{field_name} must not start with reserved '__' prefix: {cleaned!r}"
+        )
+    if reject_formula_prefix and cleaned[0] in _CSV_FORMULA_PREFIXES:
+        raise SchemaValidationError(
+            f"{field_name} must not start with CSV formula trigger character: {cleaned!r}"
+        )
+    return cleaned
 
 
 def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
@@ -348,7 +405,14 @@ class _PollRecordBase(SchemaModel):
         return self.pub_date if self.pub_date is not None else self.fieldwork_end
 
     def _validate_common_poll_fields(self, *, allow_empty_shares: bool = False) -> None:
-        _require_non_empty_str(self.pollster, "pollster")
+        cleaned_pollster = validate_poll_label(
+            self.pollster, "pollster", allow_empty=False, reject_reserved_prefix=False
+        )
+        cleaned_media = validate_poll_label(
+            self.media, "media", allow_empty=True, reject_reserved_prefix=False
+        )
+        object.__setattr__(self, "pollster", cleaned_pollster)
+        object.__setattr__(self, "media", cleaned_media)
         start = parse_iso_date(self.fieldwork_start)
         end = parse_iso_date(self.fieldwork_end)
         object.__setattr__(self, "fieldwork_start", start)
@@ -990,10 +1054,12 @@ class PollRecord(_PollRecordBase):
         pub = None if _is_missing_cell(raw_pub) else parse_iso_date(str(raw_pub))
         return cls(
             election_id=_require_non_empty_str(r.get("election_id"), "election_id"),
-            pollster=_require_non_empty_str(r.get("pollster"), "pollster"),
+            pollster=validate_poll_label(
+                r.get("pollster"), "pollster", reject_reserved_prefix=True
+            ),
             media=""
             if _is_missing_cell(r.get("media"))
-            else str(r.get("media")).strip(),
+            else validate_poll_label(str(r.get("media")), "media", allow_empty=True),
             fieldwork_start=parse_iso_date(str(r.get("fieldwork_start", ""))),
             fieldwork_end=parse_iso_date(str(r.get("fieldwork_end", ""))),
             pub_date=pub,
@@ -1006,9 +1072,9 @@ class PollRecord(_PollRecordBase):
 
     def to_csv_row(self, party_columns: Sequence[str]) -> dict[str, str]:
         out: dict[str, str] = {
-            "election_id": self.election_id,
-            "pollster": self.pollster,
-            "media": self.media,
+            "election_id": neutralize_csv_cell(self.election_id),
+            "pollster": neutralize_csv_cell(self.pollster),
+            "media": neutralize_csv_cell(self.media),
             "fieldwork_start": self.fieldwork_start.isoformat(),
             "fieldwork_end": self.fieldwork_end.isoformat(),
             "pub_date": self.pub_date.isoformat() if self.pub_date is not None else "",
@@ -1033,8 +1099,12 @@ class PollRecord(_PollRecordBase):
         t = d.get("turnout")
         return cls(
             election_id=_require_non_empty_str(d.get("election_id"), "election_id"),
-            pollster=_require_non_empty_str(d.get("pollster"), "pollster"),
-            media=str(d.get("media", "")).strip(),
+            pollster=validate_poll_label(
+                d.get("pollster"), "pollster", reject_reserved_prefix=True
+            ),
+            media=validate_poll_label(
+                str(d.get("media", "")), "media", allow_empty=True
+            ),
             fieldwork_start=parse_iso_date(d.get("fieldwork_start", "")),
             fieldwork_end=parse_iso_date(d.get("fieldwork_end", "")),
             pub_date=parse_iso_date(pub) if pub is not None else None,
@@ -1116,14 +1186,16 @@ class RegionalPollRecord(_PollRecordBase):
         return cls(
             scope_type=st_lit,
             scope_code=str(r.get("scope_code", "")),
-            pollster=_require_non_empty_str(r.get("pollster"), "pollster"),
+            pollster=validate_poll_label(
+                r.get("pollster"), "pollster", reject_reserved_prefix=True
+            ),
             fieldwork_start=parse_iso_date(str(r.get("fieldwork_start", ""))),
             fieldwork_end=parse_iso_date(str(r.get("fieldwork_end", ""))),
             pub_date=pub,
             sample_size=sample_n,
             media=""
             if _is_missing_cell(r.get("media"))
-            else str(r.get("media")).strip(),
+            else validate_poll_label(str(r.get("media")), "media", allow_empty=True),
             is_cis=parse_bool_token(r.get("is_cis", False), "is_cis"),
             party_shares=_parse_csv_party_shares(r, party_columns),
         )
@@ -1132,8 +1204,8 @@ class RegionalPollRecord(_PollRecordBase):
         out: dict[str, str] = {
             "scope_type": self.scope_type,
             "scope_code": self.scope_code,
-            "pollster": self.pollster,
-            "media": self.media,
+            "pollster": neutralize_csv_cell(self.pollster),
+            "media": neutralize_csv_cell(self.media),
             "fieldwork_start": self.fieldwork_start.isoformat(),
             "fieldwork_end": self.fieldwork_end.isoformat(),
             "pub_date": self.pub_date.isoformat() if self.pub_date is not None else "",
@@ -1162,12 +1234,16 @@ class RegionalPollRecord(_PollRecordBase):
         return cls(
             scope_type=st_lit,
             scope_code=str(d.get("scope_code", "")),
-            pollster=_require_non_empty_str(d.get("pollster"), "pollster"),
+            pollster=validate_poll_label(
+                d.get("pollster"), "pollster", reject_reserved_prefix=True
+            ),
             fieldwork_start=parse_iso_date(d.get("fieldwork_start", "")),
             fieldwork_end=parse_iso_date(d.get("fieldwork_end", "")),
             pub_date=parse_iso_date(pub) if pub is not None else None,
             sample_size=_require_int(n, "sample_size") if n is not None else None,
-            media=str(d.get("media", "")).strip(),
+            media=validate_poll_label(
+                str(d.get("media", "")), "media", allow_empty=True
+            ),
             is_cis=_require_bool(d.get("is_cis", False), "is_cis"),
             party_shares={
                 str(k): _require_float(v, f"party_shares[{k}]")
@@ -2674,6 +2750,18 @@ class ForecastBundle(JsonArtifactMixin):
                 raise SchemaValidationError(
                     f"ForecastBundle.national missing key {req_key!r}"
                 )
+        raw_party_meta = self.national.get("party_meta")
+        if raw_party_meta is not None:
+            pm_map = _require_mapping(raw_party_meta, "national.party_meta")
+            for pid, entry in pm_map.items():
+                entry_map = _require_mapping(entry, f"national.party_meta[{pid}]")
+                if "color" in entry_map:
+                    color_val = entry_map["color"]
+                    if not isinstance(color_val, str) or not _HEX_COLOR_RE.match(color_val):
+                        raise SchemaValidationError(
+                            f"national.party_meta[{pid}].color must match #RRGGBB, "
+                            f"got {color_val!r}"
+                        )
         for tier_key in ("seguros", "probables", "en_juego"):
             if (
                 _require_int(self.tier_totals.get(tier_key), f"tier_totals[{tier_key}]")

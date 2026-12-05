@@ -9,7 +9,9 @@ Manages:
 from __future__ import annotations
 
 import csv
+import io
 import json
+import math
 import re
 from collections.abc import Sequence
 from datetime import date
@@ -21,6 +23,7 @@ import httpx
 from elecciones.config import (
     BLACKOUT_CUTOFF_DATE_2026,
     atomic_write_bytes,
+    atomic_write_text_if_changed,
     get_polls_dir,
     get_raw_cache_dir,
     make_http_client,
@@ -33,6 +36,7 @@ from elecciones.schemas import (
     PollRecord,
     SchemaValidationError,
     parse_iso_date,
+    validate_poll_label,
 )
 
 BRUJULA_POLLS_URL: Final[str] = "https://brujula29n.com/en/polls/"
@@ -134,6 +138,10 @@ def ensure_brujula_js(
         raise
 
 
+def _reject_brujula_nonfinite(token: str) -> Any:
+    raise SchemaValidationError(f"Non-finite JSON constant not allowed in Brújula JS: {token!r}")
+
+
 def parse_brujula_polls(js_path: Path) -> list[PollRecord]:
     """Parse ``window.__DATA__`` Brújula 29N poll array into normalized ``PollRecord``s."""
     text = js_path.read_text(encoding="utf-8")
@@ -141,42 +149,94 @@ def parse_brujula_polls(js_path: Path) -> list[PollRecord]:
     if brace_idx < 0:
         raise SchemaValidationError(f"Invalid JS payload in {js_path}")
     try:
-        payload, _ = json.JSONDecoder().raw_decode(text, brace_idx)
+        payload, _ = json.JSONDecoder(parse_constant=_reject_brujula_nonfinite).raw_decode(
+            text, brace_idx
+        )
     except json.JSONDecodeError as exc:
         raise SchemaValidationError(f"Invalid JSON payload inside {js_path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise SchemaValidationError(f"Expected JSON object in {js_path}")
-    items = payload.get("encuestas", {}).get("encuestas", [])
+    if "encuestas" not in payload:
+        return []
+    raw_encuestas = payload["encuestas"]
+    if not isinstance(raw_encuestas, dict):
+        raise SchemaValidationError(
+            f"Expected 'encuestas' object in {js_path}, got {type(raw_encuestas).__name__}"
+        )
+    items = raw_encuestas.get("encuestas", [])
+    if not isinstance(items, list):
+        raise SchemaValidationError(
+            f"Expected 'encuestas.encuestas' list in {js_path}, got {type(items).__name__}"
+        )
 
     records: list[PollRecord] = []
     for item in items:
         if not isinstance(item, dict):
             continue
         raw_end = item.get("campo_fin")
-        if not raw_end:
+        if not isinstance(raw_end, str) or not raw_end.strip():
             continue
-        d_end = parse_iso_date(str(raw_end))
+        d_end = parse_iso_date(raw_end)
         if d_end > BLACKOUT_CUTOFF_DATE_2026:
             continue
-        raw_start = item.get("campo_ini") or raw_end
-        d_start = parse_iso_date(str(raw_start))
+        raw_start = item.get("campo_ini")
+        d_start = (
+            parse_iso_date(raw_start)
+            if isinstance(raw_start, str) and raw_start.strip()
+            else d_end
+        )
         if d_end < d_start:
             d_start = d_end
 
         casa = str(item.get("casa") or "").strip()
-        pollster = normalize_pollster_key(casa)
-        media = str(item.get("medio") or "").strip()
+        raw_pollster = normalize_pollster_key(casa)
+        raw_media = str(item.get("medio") or "").strip()
+        try:
+            pollster = validate_poll_label(
+                raw_pollster,
+                "pollster",
+                allow_empty=False,
+                reject_reserved_prefix=True,
+                reject_formula_prefix=True,
+            )
+            media = validate_poll_label(
+                raw_media,
+                "media",
+                allow_empty=True,
+                reject_reserved_prefix=False,
+                reject_formula_prefix=True,
+            )
+        except SchemaValidationError:
+            continue
         n_val = item.get("n")
-        sample_size = int(n_val) if isinstance(n_val, (int, float)) and n_val > 0 else None
+        sample_size = (
+            int(n_val)
+            if not isinstance(n_val, bool)
+            and isinstance(n_val, (int, float))
+            and math.isfinite(float(n_val))
+            and n_val > 0
+            else None
+        )
         is_cis = pollster == "CIS"
 
-        raw_pct = item.get("pct") or {}
+        raw_pct = item.get("pct")
+        if raw_pct is None:
+            continue
+        if not isinstance(raw_pct, dict):
+            raise SchemaValidationError(
+                f"Expected 'pct' object in Brújula poll item, got {type(raw_pct).__name__}"
+            )
         shares: dict[str, float] = {}
         for bk, raw_v in raw_pct.items():
             pk = canon_brujula_party(str(bk))
             if pk is None:
                 continue
-            if isinstance(raw_v, (int, float)) and 0.0 <= float(raw_v) <= 100.0:
+            if (
+                not isinstance(raw_v, bool)
+                and isinstance(raw_v, (int, float))
+                and math.isfinite(float(raw_v))
+                and 0.0 <= float(raw_v) <= 100.0
+            ):
                 shares[pk] = shares.get(pk, 0.0) + float(raw_v) / 100.0
         if not shares:
             continue
@@ -285,12 +345,13 @@ def reconcile_with_brujula(
 def ensure_manual_polls_template(manual_csv: Path | None = None) -> Path:
     """Create header-only ``data/polls/manual_polls_2026.csv`` if missing."""
     target = manual_csv or (get_polls_dir() / "manual_polls_2026.csv")
+    if target.is_symlink():
+        raise ValueError(f"Refusing to write manual polls template to symlink path: {target}")
     if target.is_file():
         return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", encoding="utf-8", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(MANUAL_POLLS_COLUMNS)
+    buf = io.StringIO(newline="")
+    csv.writer(buf).writerow(MANUAL_POLLS_COLUMNS)
+    atomic_write_text_if_changed(target, buf.getvalue())
     return target
 
 
