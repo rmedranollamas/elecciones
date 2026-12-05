@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25.0"]
+requires = ["hatchling>=1.33.0,<2.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -8,14 +8,14 @@ version = "0.2.0"
 description = "Probabilistic statistical predictor for Spain's 29-N (2026) Congress of Deputies election under LOREG Art. 163"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.11.5"
+requires-python = ">=3.11.18"
 dependencies = [
     "beautifulsoup4>=4.12.3,<5.0",
     "defusedxml>=0.7.1,<1.0",
     "httpx>=0.27.2,<1.0",
-    "jinja2>=3.1.4,<4.0",
-    "lxml>=5.3.0,<7.0",
-    "numpy>=1.26.4,<3.0",
+    "jinja2>=3.1.6,<4.0",
+    "lxml>=6.2.1,<7.0",
+    "numpy>=2.3.5,<3.0",
     "openpyxl>=3.1.5,<4.0",
     "rich>=13.9.4,<16.0",
     "typer>=0.12.5,<1.0",
@@ -28,10 +28,18 @@ elecciones = "elecciones.cli:app"
 dev = [
     "hypothesis>=6.115.0",
     "mypy>=1.13.0",
-    "pytest>=8.3.3",
+    "pytest>=9.0.3",
     "pytest-cov>=6.0.0",
     "ruff>=0.8.0",
     "types-openpyxl>=3.1.5",
+]
+
+[tool.uv]
+build-constraint-dependencies = [
+    { requirement = "hatchling==1.33.0", hashes = [
+        "sha256:415290b84f464d2884303fca8974d38e7b85579069fab02a15db0828fbb1446d",
+        "sha256:4c422bd4d554fcff5de5b73e9596f85e41e9f97f7e553d8f7595ecb31a627bef",
+    ] },
 ]
 
 [tool.hatch.build.targets.wheel]

@@ -4,8 +4,54 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      dev-tools:
+        patterns:
+          - "hypothesis"
+          - "mypy"
+          - "pytest*"
+          - "ruff"
+          - "types-*"
+        update-types:
+          - "minor"
+          - "patch"
+      runtime-minor-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "hypothesis"
+          - "mypy"
+          - "pytest*"
+          - "ruff"
+          - "types-*"
+        update-types:
+          - "minor"
+          - "patch"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
- 
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

@@ -5,7 +5,7 @@ on:
     branches:
       - main
     paths:
-      - "docs/**"
+      - "docs/index.html"
   workflow_dispatch:
 
 permissions:
@@ -17,22 +17,33 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       skip: ${{ steps.blackout.outputs.skip }}
     permissions:
       contents: read
     steps:
-      - name: Check LOREG Art. 69.7 blackout window (2026-11-24 00:00 CET to 2026-11-29 20:00 CET)
+      - name: Check LOREG Art. 69.7 blackout windows (Europe/Madrid)
         id: blackout
         run: |
+          set -euo pipefail
           NOW_CET=$(TZ=Europe/Madrid date +"%Y-%m-%dT%H:%M:%S")
-          if [[ "$NOW_CET" > "2026-11-23T23:59:59" ]] && [[ "$NOW_CET" < "2026-11-29T20:00:00" ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "LOREG Art. 69.7 blackout active — skipping Pages deployment."
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
+          # Half-open LOREG Art. 69.7 blackout windows [START_CET, END_CET).
+          # Keep in sync with src/elecciones/config.py when future elections are called.
+          BLACKOUT_WINDOWS=(
+            "2026-11|2026-11-24T00:00:00|2026-11-29T20:00:00"
+          )
+          SKIP="false"
+          for entry in "${BLACKOUT_WINDOWS[@]}"; do
+            IFS="|" read -r CYCLE_ID WIN_START WIN_END <<< "$entry"
+            if [[ ! "$NOW_CET" < "$WIN_START" ]] && [[ "$NOW_CET" < "$WIN_END" ]]; then
+              echo "LOREG Art. 69.7 blackout active for ${CYCLE_ID} (${WIN_START} to ${WIN_END} Europe/Madrid) — skipping Pages deployment."
+              SKIP="true"
+              break
+            fi
+          done
+          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         if: steps.blackout.outputs.skip != 'true'
@@ -40,16 +51,29 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Stage docs/index.html for GitHub Pages
+        if: steps.blackout.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          if [[ -L docs/index.html ]] || [[ ! -f docs/index.html ]] || [[ ! -s docs/index.html ]]; then
+            echo "::error::docs/index.html must be a non-empty regular non-symlink file."
+            exit 1
+          fi
+          rm -rf "${RUNNER_TEMP}/pages_site"
+          mkdir -p "${RUNNER_TEMP}/pages_site"
+          cp --no-dereference docs/index.html "${RUNNER_TEMP}/pages_site/index.html"
+
       - name: Upload Pages artifact
         if: steps.blackout.outputs.skip != 'true'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: docs
+          path: ${{ runner.temp }}/pages_site
 
   deploy:
     needs: build
     if: ${{ needs.build.outputs.skip != 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       pages: write
       id-token: write
@@ -58,10 +82,8 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Setup GitHub Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
-        with:
-          enablement: true
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
