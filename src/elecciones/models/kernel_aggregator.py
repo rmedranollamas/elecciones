@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 
 import numpy as np
 
@@ -59,7 +59,7 @@ NATIONAL_2026_TRACKED_PARTIES: Final[tuple[str, ...]] = (
     "CCA",
 )
 
-# Synthetic day-0 election anchor for post-29-N continuous nowcasting
+# Display label for the synthetic day-0 election anchor (never used as a trust check)
 BASELINE_ANCHOR_POLLSTER: Final[str] = "__29N_BASELINE__"
 
 # Prior ratios for splitting legacy ``SUMAR`` rows only when query date predates mid-Oct 2026
@@ -73,6 +73,40 @@ _LEGACY_SUMAR_WEIGHTS: Final[dict[str, float]] = {
 # Approximate national minor-party + blank mass expected outside 14 tracked columns
 DEFAULT_NATIONAL_BLANK_SHARE: Final[float] = 0.0081
 _MIN_OTHER_SHARE: Final[float] = 0.012
+_MAX_ACTIVE_ESTIMATION_POLLS: Final[int] = 1_500
+_LOCAL_TREND_ROW_CHUNK: Final[int] = 256
+_UNRATED_NON_CIS_QUAL: Final[float] = 0.35
+_UNRATED_CIS_QUAL: Final[float] = 0.30
+_KERNEL_OUTLIER_THRESHOLD: Final[float] = 0.15
+
+
+@dataclass(frozen=True, slots=True)
+class _BaselineAnchorPoll(PollRecord):
+    """Programmatic baseline-anchor record; never deserializable from CSV/dict/Wikipedia."""
+
+    _is_programmatic_baseline_anchor: ClassVar[bool] = True
+
+
+def is_baseline_anchor_poll(
+    poll: PollRecord,
+    anchor_poll: PollRecord | None = None,
+) -> bool:
+    """Return True only for a programmatic baseline anchor, never via pollster string matching."""
+    if anchor_poll is not None and poll is anchor_poll:
+        return True
+    return isinstance(poll, _BaselineAnchorPoll)
+
+
+def _merge_anchor_poll(
+    polls: Sequence[PollRecord],
+    anchor_poll: PollRecord | None,
+) -> list[PollRecord]:
+    """Combine out-of-band ``anchor_poll`` with regular polls without duplicating by identity."""
+    if anchor_poll is None:
+        return list(polls)
+    if any(p is anchor_poll for p in polls):
+        return list(polls)
+    return [anchor_poll, *polls]
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,7 +211,7 @@ def build_29n_baseline_poll(elections_dir: Path | None = None) -> PollRecord:
         if party in shares:
             continue
         shares[party] = party_totals.get(party, 0) / validos
-    return PollRecord(
+    return _BaselineAnchorPoll(
         election_id=CURRENT_TRACKER_CYCLE_ID,
         pollster=BASELINE_ANCHOR_POLLSTER,
         media="Ministerio del Interior / RTVE (29-N)",
@@ -218,6 +252,7 @@ def summarize_latest_poll(
     as_of: date,
     *,
     exclude_cis_headline: bool = False,
+    anchor_poll: PollRecord | None = None,
 ) -> tuple[dict[str, Any] | None, int]:
     """Return metadata for the most recent active poll up to ``as_of`` and total poll count."""
     active = [
@@ -227,7 +262,7 @@ def summarize_latest_poll(
             as_of,
             exclude_cis_headline=exclude_cis_headline,
         )
-        if p.pollster != BASELINE_ANCHOR_POLLSTER
+        if not is_baseline_anchor_poll(p, anchor_poll)
     ]
     if not active:
         return None, 0
@@ -264,9 +299,11 @@ def _non_recency_poll_weight(
     overlap_u_i: float,
     ratings_map: dict[str, PollsterRatingRecord] | None,
     hyperparams: ModelHyperparameters,
+    *,
+    anchor_poll: PollRecord | None = None,
 ) -> float:
     """Compute sample-cap x pollster-quality x herding x overlap weight."""
-    if poll.pollster == BASELINE_ANCHOR_POLLSTER:
+    if is_baseline_anchor_poll(poll, anchor_poll):
         cap_s = min(poll.sample_size or 20_000, 20_000)
         w_sample = math.sqrt(cap_s / 1000.0)
         return w_sample * 1.60 * overlap_u_i
@@ -283,7 +320,7 @@ def _non_recency_poll_weight(
     if rating is not None:
         w_qual = max(0.10, rating.grade_weight) * max(0.25, rating.herding_penalty)
     else:
-        w_qual = 0.45 if poll.is_cis else 0.78
+        w_qual = _UNRATED_CIS_QUAL if poll.is_cis else _UNRATED_NON_CIS_QUAL
 
     return w_sample * w_qual * overlap_u_i
 
@@ -297,13 +334,14 @@ def compute_poll_weights(
     *,
     exclude_cis_headline: bool = False,
     quiet_mode: bool = False,
+    anchor_poll: PollRecord | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute Stage 1 composite weights ``w_i`` and wave-overlap discounts ``u_i``."""
     n = len(polls)
     if n == 0:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
 
-    overlap_u = compute_wave_overlap_penalties(polls)
+    overlap_u = compute_wave_overlap_penalties(polls, anchor_poll=anchor_poll)
     days_to_elec = (target_election_date - as_of).days
     half_life = (
         hyperparams.half_life_quiet_days
@@ -320,7 +358,11 @@ def compute_poll_weights(
         age_days = max(0.0, float((as_of - poll.midpoint_date).days))
         w_time = math.exp(-decay_rate * age_days)
         weights[i] = w_time * _non_recency_poll_weight(
-            poll, float(overlap_u[i]), ratings_map, hyperparams
+            poll,
+            float(overlap_u[i]),
+            ratings_map,
+            hyperparams,
+            anchor_poll=anchor_poll,
         )
     return weights, overlap_u
 
@@ -448,38 +490,89 @@ def _local_trend_matrix(
 ) -> np.ndarray:
     """Evaluate leave-one-pollster-out local weighted trend at each poll midpoint."""
     n_p, k = adj_y.shape
-    dt = np.abs(mid_ord[:, None] - mid_ord[None, :])
-    k_mat = np.exp(-0.5 * (dt / max(4.0, bandwidth_days)) ** 2) * weights[None, :]
-    if row_pol_indices is not None:
-        same_pol = (row_pol_indices[:, None] == row_pol_indices[None, :]) & (
-            row_pol_indices[:, None] >= 0
-        )
-        k_loo = np.where(same_pol, 0.0, k_mat)
-    else:
-        k_loo = k_mat
-
     trend = np.full((n_p, k), np.nan, dtype=np.float64)
-    for col in range(k):
-        m = obs_mask[:, col]
-        if not np.any(m):
-            continue
-        kw = k_loo[:, m]
-        ys = adj_y[m, col]
-        den = kw.sum(axis=1)
-        num = kw @ ys
-        valid = den > 1e-12
-        trend[valid, col] = num[valid] / den[valid]
-        # Global LOO fallback when local Gaussian kernel weight vanishes
-        missing = ~valid
-        if np.any(missing) and row_pol_indices is not None:
-            for row_i in np.flatnonzero(missing):
-                col_mask = m & (row_pol_indices != row_pol_indices[row_i])
-                if not np.any(col_mask):
-                    col_mask = m
-                ws_g = weights[col_mask]
-                w_sum_g = float(ws_g.sum())
-                if w_sum_g > 1e-12:
-                    trend[row_i, col] = float(np.sum(ws_g * adj_y[col_mask, col]) / w_sum_g)
+    if n_p == 0 or k == 0:
+        return trend
+
+    # Cap source columns to top-weight polls so extreme N never allocates gigabytes
+    if n_p > _MAX_ACTIVE_ESTIMATION_POLLS:
+        top_idx = np.argpartition(weights, -_MAX_ACTIVE_ESTIMATION_POLLS)[
+            -_MAX_ACTIVE_ESTIMATION_POLLS :
+        ]
+        src_idx = np.sort(top_idx)
+    else:
+        src_idx = np.arange(n_p, dtype=np.intp)
+
+    src_mid = mid_ord[src_idx]
+    src_w = weights[src_idx]
+    src_pol = row_pol_indices[src_idx] if row_pol_indices is not None else None
+    src_obs = obs_mask[src_idx]
+    src_y = adj_y[src_idx]
+    inv_bw = 1.0 / max(4.0, bandwidth_days)
+    obs_cols = [np.flatnonzero(src_obs[:, col]) for col in range(k)]
+
+    for r_start in range(0, n_p, _LOCAL_TREND_ROW_CHUNK):
+        r_end = min(n_p, r_start + _LOCAL_TREND_ROW_CHUNK)
+        dt = np.abs(mid_ord[r_start:r_end, None] - src_mid[None, :])
+        k_block = np.exp(-0.5 * (dt * inv_bw) ** 2) * src_w[None, :]
+        if row_pol_indices is not None and src_pol is not None:
+            r_pol = row_pol_indices[r_start:r_end, None]
+            same_pol = (r_pol == src_pol[None, :]) & (r_pol >= 0)
+            k_loo = np.where(same_pol, 0.0, k_block)
+        else:
+            k_loo = k_block
+
+        for col in range(k):
+            m_idx = obs_cols[col]
+            if m_idx.size == 0:
+                continue
+            kw = k_loo[:, m_idx]
+            ys = src_y[m_idx, col]
+            den = kw.sum(axis=1)
+            num = kw @ ys
+            valid = den > 1e-12
+            if np.any(valid):
+                block_slice = trend[r_start:r_end, col]
+                block_slice[valid] = num[valid] / den[valid]
+
+    # Vectorized O(N) global LOO fallback when local Gaussian kernel weight vanishes
+    if row_pol_indices is not None and src_pol is not None:
+        max_pol = max(int(np.max(row_pol_indices)), int(np.max(src_pol))) if src_pol.size else -1
+        n_pols = max(0, max_pol + 1)
+        for col in range(k):
+            m_idx = obs_cols[col]
+            if m_idx.size == 0:
+                continue
+            missing = np.isnan(trend[:, col])
+            if not np.any(missing):
+                continue
+            ws_m = src_w[m_idx]
+            wy_m = ws_m * src_y[m_idx, col]
+            tot_w = float(ws_m.sum())
+            tot_wy = float(wy_m.sum())
+            if tot_w <= 1e-12:
+                continue
+            global_mean = tot_wy / tot_w
+            pol_m = src_pol[m_idx]
+            valid_pm = pol_m >= 0
+            if n_pols > 0 and np.any(valid_pm):
+                pm_pos = pol_m[valid_pm]
+                pol_w = np.bincount(pm_pos, weights=ws_m[valid_pm], minlength=n_pols)
+                pol_wy = np.bincount(pm_pos, weights=wy_m[valid_pm], minlength=n_pols)
+            else:
+                pol_w = np.zeros(0, dtype=np.float64)
+                pol_wy = np.zeros(0, dtype=np.float64)
+
+            miss_rows = np.flatnonzero(missing)
+            miss_pols = row_pol_indices[miss_rows]
+            for row_i, pol_i in zip(miss_rows, miss_pols, strict=True):
+                pi_int = int(pol_i)
+                if 0 <= pi_int < pol_w.size:
+                    loo_w = tot_w - float(pol_w[pi_int])
+                    if loo_w > 1e-12:
+                        trend[int(row_i), col] = (tot_wy - float(pol_wy[pi_int])) / loo_w
+                        continue
+                trend[int(row_i), col] = global_mean
     return trend
 
 
@@ -496,6 +589,7 @@ def estimate_house_effects(
     bandwidth_days: float = 12.0,
     n_iters: int = 10,
     center_house_effects: bool = True,
+    anchor_poll: PollRecord | None = None,
 ) -> tuple[dict[str, dict[str, float]], tuple[str, ...]]:
     """Iteratively estimate house effects ``delta_{h,p}``.
 
@@ -508,7 +602,7 @@ def estimate_house_effects(
     non_anchor_indices = [
         i
         for i, p in enumerate(polls)
-        if p.pollster != BASELINE_ANCHOR_POLLSTER and weights[i] > 0.0
+        if not is_baseline_anchor_poll(p, anchor_poll) and weights[i] > 0.0
     ]
     pollsters_present = sorted({polls[i].pollster for i in non_anchor_indices})
     if not pollsters_present or n_p == 0:
@@ -569,7 +663,13 @@ def estimate_house_effects(
         ref_mean0 = delta_mat[ref_indices].mean(axis=0, keepdims=True)
         delta_mat -= ref_mean0 - target_ref_mean
 
-    row_pol_indices = np.array([pol_idx.get(p.pollster, -1) for p in polls], dtype=np.int32)
+    row_pol_indices = np.array(
+        [
+            -1 if is_baseline_anchor_poll(p, anchor_poll) else pol_idx.get(p.pollster, -1)
+            for p in polls
+        ],
+        dtype=np.int32,
+    )
     mid_ord = np.array([p.midpoint_date.toordinal() for p in polls], dtype=np.float64)
     tau_eff = (
         max(0.05, hyperparams.eb_house_tau * 0.03)
@@ -583,7 +683,7 @@ def estimate_house_effects(
         adj_y[valid_rows] -= delta_mat[row_pol_indices[valid_rows]]
         ref_w = weights.copy()
         for i, p in enumerate(polls):
-            if p.pollster != BASELINE_ANCHOR_POLLSTER and p.pollster not in ref_set:
+            if not is_baseline_anchor_poll(p, anchor_poll) and p.pollster not in ref_set:
                 ref_w[i] *= 0.25
         if ref_w.sum() <= 1e-12:
             ref_w = weights.copy()
@@ -655,6 +755,17 @@ def _infer_tracked_parties(
     return tuple(ordered)
 
 
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Return weighted median of 1D ``values`` with strictly positive total weight."""
+    order = np.argsort(values, kind="mergesort")
+    s_vals = values[order]
+    s_w = weights[order]
+    cum = np.cumsum(s_w)
+    half = 0.5 * float(cum[-1])
+    idx = min(int(np.searchsorted(cum, half, side="left")), int(s_vals.size) - 1)
+    return float(s_vals[idx])
+
+
 def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-effect estimator
     polls: Sequence[PollRecord],
     as_of: date,
@@ -668,12 +779,14 @@ def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-e
     reference_pollsters: Sequence[str] | None = None,
     blank_share: float = DEFAULT_NATIONAL_BLANK_SHARE,
     trend_days: int = 100,
+    anchor_poll: PollRecord | None = None,
 ) -> Stage1Result:
     """Run Stage 1A Kernel poll aggregation up to ``as_of``."""
     is_tracker = election_id == CURRENT_TRACKER_CYCLE_ID
     t_elec = target_election_date or resolve_target_election_date(election_id, as_of=as_of)
+    combined_polls = _merge_anchor_poll(polls, anchor_poll)
     active_polls = filter_polls_as_of(
-        polls, as_of, exclude_cis_headline=exclude_cis_headline
+        combined_polls, as_of, exclude_cis_headline=exclude_cis_headline
     )
     if not active_polls:
         raise ValueError(f"No polls available <= {as_of} (exclude_cis={exclude_cis_headline})")
@@ -690,16 +803,32 @@ def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-e
         hyperparams=hyperparams,
         exclude_cis_headline=exclude_cis_headline,
         quiet_mode=is_tracker,
+        anchor_poll=anchor_poll,
     )
 
     y_mat, obs_mask = extract_poll_party_matrix(active_polls, parties, as_of)
-    # Trim zero-weight tail for speed in estimation while preserving recent campaign signal
+    # Trim zero-weight tail and cap active polls to top-weight rows (always keeping anchors)
     keep_idx = np.flatnonzero(weights > 1e-6 * float(weights.max()))
+    if keep_idx.size > _MAX_ACTIVE_ESTIMATION_POLLS:
+        anchor_pos = [
+            int(idx)
+            for idx in keep_idx
+            if is_baseline_anchor_poll(active_polls[int(idx)], anchor_poll)
+        ]
+        top_local = np.argpartition(weights[keep_idx], -_MAX_ACTIVE_ESTIMATION_POLLS)[
+            -_MAX_ACTIVE_ESTIMATION_POLLS :
+        ]
+        kept_set = {int(keep_idx[int(pos)]) for pos in top_local}
+        kept_set.update(anchor_pos)
+        keep_idx = np.array(sorted(kept_set), dtype=np.intp)
     est_polls = [active_polls[i] for i in keep_idx]
     est_w = weights[keep_idx]
     est_u = overlap_u[keep_idx]
     est_y = y_mat[keep_idx]
     est_obs = obs_mask[keep_idx]
+    est_is_anchor = np.array(
+        [is_baseline_anchor_poll(p, anchor_poll) for p in est_polls], dtype=bool
+    )
 
     house_effects, ref_set = estimate_house_effects(
         est_polls,
@@ -711,12 +840,13 @@ def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-e
         hyperparams=hyperparams,
         reference_pollsters=reference_pollsters,
         center_house_effects=not is_tracker,
+        anchor_poll=anchor_poll,
     )
 
     # Subtract estimated house effects to form de-biased observations
     adj_y = est_y.copy()
     for i, poll in enumerate(est_polls):
-        he = house_effects.get(poll.pollster, {})
+        he = {} if est_is_anchor[i] else house_effects.get(poll.pollster, {})
         for col, party in enumerate(parties):
             if est_obs[i, col]:
                 adj_y[i, col] = max(0.0, min(1.0, adj_y[i, col] - he.get(party, 0.0)))
@@ -731,8 +861,22 @@ def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-e
         m = est_obs[:, col] & ~np.isnan(adj_y[:, col])
         if not np.any(m):
             continue
-        ws = est_w[m]
+        ws_raw = est_w[m]
         ys = adj_y[m, col]
+        anc_m = est_is_anchor[m]
+        if float(ws_raw.sum()) <= 1e-12:
+            continue
+        if ys.size >= 2 and (ys.size >= 3 or bool(np.any(anc_m))):
+            ref_mu = _weighted_median(ys, ws_raw)
+            abs_dev = np.abs(ys - ref_mu)
+            rob_mult = np.where(
+                (~anc_m) & (abs_dev > _KERNEL_OUTLIER_THRESHOLD),
+                (_KERNEL_OUTLIER_THRESHOLD / np.maximum(abs_dev, _KERNEL_OUTLIER_THRESHOLD)) ** 2,
+                1.0,
+            )
+            ws = ws_raw * rob_mult
+        else:
+            ws = ws_raw
         w_sum = float(ws.sum())
         if w_sum <= 1e-12:
             continue
@@ -806,7 +950,11 @@ def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-e
         sd_shares["OTROS"] = float(math.sqrt(cov_shares[otros_idx, otros_idx]))
 
     # Build daily trend ribbon for UI / diagnostics over final trend_days up to as_of
-    raw_trend_start = as_of - timedelta(days=trend_days)
+    raw_trend_start = (
+        date.min
+        if (as_of - date.min).days <= max(0, int(trend_days))
+        else as_of - timedelta(days=max(0, int(trend_days)))
+    )
     trend_start = (
         max(raw_trend_start, ELECTION_DATE_2026)
         if is_tracker and as_of >= ELECTION_DATE_2026
@@ -831,19 +979,25 @@ def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-e
     trend_parties: dict[str, dict[str, list[float]]] = {
         p: {"mean": [], "p10": [], "p90": []} for p in ribbon_parties
     }
+    # Re-multiply sample * quality * herding * overlap without global recency once outside loop
+    base_q = np.array(
+        [
+            _non_recency_poll_weight(
+                p,
+                float(est_u[i]),
+                ratings_map,
+                hyperparams,
+                anchor_poll=anchor_poll,
+            )
+            for i, p in enumerate(est_polls)
+        ],
+        dtype=np.float64,
+    )
     for di, g_ord in enumerate(grid_ords):
         dt = g_ord - est_ords
         # Strictly causal up to each plotted date for faithful historical campaign trace
         causal = est_ords <= g_ord
         k_t = np.where(causal, np.exp(-0.5 * (np.abs(dt) / 9.0) ** 2), 0.0)
-        # Re-multiply sample * quality * herding * overlap without global recency
-        base_q = np.array(
-            [
-                _non_recency_poll_weight(p, float(est_u[i]), ratings_map, hyperparams)
-                for i, p in enumerate(est_polls)
-            ],
-            dtype=np.float64,
-        )
         w_t = k_t * base_q
         for p in ribbon_parties:
             col = parties.index(p)
@@ -888,7 +1042,7 @@ def aggregate_kernel(  # noqa: C901 — weighted national kernel trend + house-e
     scatter_polls: list[dict[str, Any]] = []
     real_polls_count = 0
     for i, poll in enumerate(est_polls):
-        if poll.pollster == BASELINE_ANCHOR_POLLSTER:
+        if est_is_anchor[i]:
             continue
         real_polls_count += 1
         diag_row = {

@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date
@@ -152,14 +153,110 @@ def _extract_historical_bloc_pcts(
     return errs, abs_errs
 
 
+_MAX_OVERLAP_FIELDWORK_DAYS: Final[int] = 60
+_MAX_CUMULATIVE_FIELDWORK_DAYS: Final[int] = 120
+
+
+def _is_programmatic_anchor(
+    poll: PollRecord | RegionalPollRecord,
+    anchor_poll: PollRecord | None = None,
+) -> bool:
+    if anchor_poll is not None and poll is anchor_poll:
+        return True
+    return bool(getattr(poll, "_is_programmatic_baseline_anchor", False))
+
+
+def _score_overlap_bucket(
+    polls: Sequence[PollRecord | RegionalPollRecord],
+    target_idxs: Sequence[int],
+    source_idxs: Sequence[int],
+    max_lookback: int,
+    penalties: np.ndarray,
+) -> None:
+    """Compute bounded-window overlap discounts using interval-keyed deduplication."""
+    if not target_idxs or not source_idxs:
+        return
+
+    span_counts: dict[tuple[int, int], int] = defaultdict(int)
+    media_span_counts: dict[str, dict[tuple[int, int], int]] = defaultdict(
+        lambda: defaultdict(int)
+    )
+    for j in source_idxs:
+        pj = polls[j]
+        key = (pj.fieldwork_start.toordinal(), pj.fieldwork_end.toordinal())
+        span_counts[key] += 1
+        mj = (pj.media or "").strip().lower()
+        media_span_counts[mj][key] += 1
+
+    uniq_spans = [
+        (s, e, max(1, e - s + 1), cnt) for (s, e), cnt in sorted(span_counts.items())
+    ]
+    uniq_starts = [item[0] for item in uniq_spans]
+
+    media_sorted: dict[str, tuple[list[tuple[int, int, int, int]], list[int]]] = {}
+    for media_k, sc_map in media_span_counts.items():
+        m_items = [(s, e, max(1, e - s + 1), cnt) for (s, e), cnt in sorted(sc_map.items())]
+        media_sorted[media_k] = (m_items, [item[0] for item in m_items])
+
+    base_cache: dict[tuple[int, int], float] = {}
+    full_cache: dict[tuple[int, int, str], float] = {}
+
+    for i in target_idxs:
+        pi = polls[i]
+        si = pi.fieldwork_start.toordinal()
+        ei = pi.fieldwork_end.toordinal()
+        mi = (pi.media or "").strip().lower()
+        cache_key = (si, ei, mi)
+        cached_denom = full_cache.get(cache_key)
+        if cached_denom is not None:
+            penalties[i] = 1.0 / max(1.0, cached_denom)
+            continue
+
+        li = max(1, ei - si + 1)
+        span_key = (si, ei)
+        base_denom = base_cache.get(span_key)
+        if base_denom is None:
+            lo = bisect_left(uniq_starts, si - max_lookback)
+            hi = bisect_right(uniq_starts, ei)
+            acc = 0.0
+            for sj, ej, lj, cnt in uniq_spans[lo:hi]:
+                ov = min(ei, ej) - max(si, sj) + 1
+                if ov > 0:
+                    acc += cnt * (ov / float(max(li, lj)))
+            base_denom = acc
+            base_cache[span_key] = base_denom
+
+        denom = base_denom
+        m_entry = media_sorted.get(mi)
+        if m_entry is not None:
+            m_items, m_starts = m_entry
+            m_lo = bisect_left(m_starts, si - max_lookback)
+            m_hi = bisect_right(m_starts, ei)
+            for sj, ej, lj, cnt in m_items[m_lo:m_hi]:
+                ov = min(ei, ej) - max(si, sj) + 1
+                if ov <= 0:
+                    continue
+                if (si >= sj and ei <= ej) or (sj >= si and ej <= ei) or (ei == ej):
+                    denom += cnt * (ov / float(min(li, lj)) - ov / float(max(li, lj)))
+
+        full_cache[cache_key] = denom
+        penalties[i] = 1.0 / max(1.0, denom)
+
+
 def compute_wave_overlap_penalties(
     polls: Sequence[PollRecord | RegionalPollRecord],
+    *,
+    anchor_poll: PollRecord | None = None,
 ) -> np.ndarray:
     """Compute within-pollster fieldwork overlap discount ``u_i = 1 / sum_j overlap(i, j)``.
 
     Nested flash/cumulative windows sharing ``(pollster, media)`` (either contained
     inside the other or ending on the same ``fieldwork_end``) use ``ov / min(len_i, len_j)``
     while non-nested rolling tracker windows use ``ov / max(len_i, len_j)``.
+
+    Abnormally wide fieldwork windows (> 60 days) cannot penalize normal polls (<= 60 days),
+    and extreme windows (> 120 days) are isolated from legitimate cumulative trackers so
+    wide-span rows cannot censor a polling house's weight or cause quadratic blowup.
     """
     n = len(polls)
     if n == 0:
@@ -167,35 +264,46 @@ def compute_wave_overlap_penalties(
 
     by_pollster: dict[str, list[int]] = defaultdict(list)
     for idx, p in enumerate(polls):
+        if _is_programmatic_anchor(p, anchor_poll):
+            continue
         by_pollster[p.pollster].append(idx)
 
     penalties = np.ones(n, dtype=np.float64)
     for idxs in by_pollster.values():
         if len(idxs) <= 1:
             continue
-        for i in idxs:
-            pi = polls[i]
-            si, ei = pi.fieldwork_start, pi.fieldwork_end
-            li = max(1, (ei - si).days + 1)
-            mi = (pi.media or "").strip().lower()
-            denom = 0.0
-            for j in idxs:
-                if i == j:
-                    denom += 1.0
-                    continue
-                pj = polls[j]
-                sj, ej = pj.fieldwork_start, pj.fieldwork_end
-                ov = (min(ei, ej) - max(si, sj)).days + 1
-                if ov <= 0:
-                    continue
-                lj = max(1, (ej - sj).days + 1)
-                mj = (pj.media or "").strip().lower()
-                is_nested_same_media = mi == mj and (
-                    (si >= sj and ei <= ej) or (sj >= si and ej <= ei) or (ei == ej)
-                )
-                base_len = min(li, lj) if is_nested_same_media else max(li, lj)
-                denom += ov / float(base_len)
-            penalties[i] = 1.0 / max(1.0, denom)
+        normal_idxs: list[int] = []
+        cumul_idxs: list[int] = []
+        wide_idxs: list[int] = []
+        for idx in idxs:
+            span = max(1, (polls[idx].fieldwork_end - polls[idx].fieldwork_start).days + 1)
+            if span <= _MAX_OVERLAP_FIELDWORK_DAYS:
+                normal_idxs.append(idx)
+            elif span <= _MAX_CUMULATIVE_FIELDWORK_DAYS:
+                cumul_idxs.append(idx)
+            else:
+                wide_idxs.append(idx)
+
+        if len(normal_idxs) > 1:
+            _score_overlap_bucket(
+                polls,
+                normal_idxs,
+                normal_idxs,
+                _MAX_OVERLAP_FIELDWORK_DAYS,
+                penalties,
+            )
+        if cumul_idxs:
+            _score_overlap_bucket(
+                polls,
+                cumul_idxs,
+                [*normal_idxs, *cumul_idxs],
+                _MAX_CUMULATIVE_FIELDWORK_DAYS,
+                penalties,
+            )
+        if len(wide_idxs) > 1:
+            inv_wide = 1.0 / float(len(wide_idxs))
+            for idx in wide_idxs:
+                penalties[idx] = inv_wide
     return penalties
 
 
@@ -225,8 +333,7 @@ def _estimate_contemporaneous_consensus_2026(
     if not ref_polls:
         return [], {}, {}
 
-    ov_vals = compute_wave_overlap_penalties(ref_polls)
-    ov_by_idx = [float(ov_vals[i]) for i in range(len(ref_polls))]
+    ov_w = compute_wave_overlap_penalties(ref_polls)
 
     unique_dates = sorted({p.midpoint_date for p in polls})
     traj: dict[str, np.ndarray] = {p: np.full(len(unique_dates), np.nan) for p in parties}
@@ -237,9 +344,8 @@ def _estimate_contemporaneous_consensus_2026(
     }
 
     mid_days = np.array([p.midpoint_date.toordinal() for p in ref_polls], dtype=np.float64)
-    ov_w = np.asarray(ov_by_idx, dtype=np.float64)
     n_w = np.array(
-        [math.sqrt(min(p.sample_size or 1000, 4000) / 1000.0) for p in ref_polls],
+        [math.sqrt(max(100, min(p.sample_size or 1000, 4000)) / 1000.0) for p in ref_polls],
         dtype=np.float64,
     )
 
@@ -251,11 +357,24 @@ def _estimate_contemporaneous_consensus_2026(
             fv_sum += p.party_shares["COMPROMIS_FV"]
     fa_split = fa_sum / (fa_sum + fv_sum) if (fa_sum + fv_sum) > 0 else 0.83
 
-    ref_pol_arr = [p.pollster for p in ref_polls]
+    order = np.argsort(mid_days, kind="mergesort")
+    sorted_mid = mid_days[order]
+    sorted_base_w = (ov_w * n_w)[order]
+    pol_to_idx = {pol: idx for idx, pol in enumerate(ref_pollster_names)}
+    n_h = len(ref_pollster_names)
+    sorted_pol_ids = np.array(
+        [pol_to_idx[ref_polls[int(i)].pollster] for i in order], dtype=np.intp
+    )
+    sorted_polls = [ref_polls[int(i)] for i in order]
+    n_sorted = len(sorted_polls)
+
+    # Gaussian cutoff where max_weight (<= 2.0) * exp(-0.5 * (dt / 12.0)^2) < 1e-6
+    window_days = 66.0
+
     for party in parties:
-        y_vals = np.full(len(ref_polls), np.nan, dtype=np.float64)
-        w_mult = np.ones(len(ref_polls), dtype=np.float64)
-        for pi, p in enumerate(ref_polls):
+        y_vals = np.full(n_sorted, np.nan, dtype=np.float64)
+        w_mult = np.ones(n_sorted, dtype=np.float64)
+        for pi, p in enumerate(sorted_polls):
             if party in p.party_shares:
                 y_vals[pi] = p.party_shares[party] * 100.0
             elif party == "FA" and "FA_FV" in p.party_shares:
@@ -264,27 +383,43 @@ def _estimate_contemporaneous_consensus_2026(
         obs = ~np.isnan(y_vals)
         if not np.any(obs):
             continue
+        m_days = sorted_mid[obs]
+        bw = (sorted_base_w * w_mult)[obs]
+        yv = y_vals[obs]
+        p_ids = sorted_pol_ids[obs]
         for di, d in enumerate(unique_dates):
             d_ord = float(d.toordinal())
-            dt = np.abs(mid_days - d_ord)
-            base_k = np.exp(-0.5 * (dt / 12.0) ** 2) * ov_w * n_w * w_mult
-            valid = obs & (base_k >= 1e-6)
+            lo = int(np.searchsorted(m_days, d_ord - window_days, side="left"))
+            hi = int(np.searchsorted(m_days, d_ord + window_days, side="right"))
+            if lo >= hi:
+                continue
+            sub_dt = np.abs(m_days[lo:hi] - d_ord)
+            sub_k = np.exp(-0.5 * (sub_dt / 12.0) ** 2) * bw[lo:hi]
+            valid = sub_k >= 1e-6
             if not np.any(valid):
                 continue
-            tot_num = float(np.sum(base_k[valid] * y_vals[valid]))
-            tot_den = float(np.sum(base_k[valid]))
-            if tot_den > 0.0:
-                traj[party][di] = tot_num / tot_den
-            for pol in ref_pollster_names:
-                loo_mask = valid & np.array([rp != pol for rp in ref_pol_arr], dtype=bool)
-                if np.any(loo_mask):
-                    l_den = float(np.sum(base_k[loo_mask]))
-                    if l_den > 0.0:
-                        loo_traj[pol][party][di] = (
-                            float(np.sum(base_k[loo_mask] * y_vals[loo_mask])) / l_den
-                        )
-                elif tot_den > 0.0:
-                    loo_traj[pol][party][di] = tot_num / tot_den
+            vk = sub_k[valid]
+            vy = yv[lo:hi][valid]
+            vp = p_ids[lo:hi][valid]
+            vky = vk * vy
+            tot_den = float(vk.sum())
+            tot_num = float(vky.sum())
+            if tot_den <= 0.0:
+                continue
+            global_val = tot_num / tot_den
+            traj[party][di] = global_val
+
+            pol_cnt = np.bincount(vp, minlength=n_h)
+            pol_den = np.bincount(vp, weights=vk, minlength=n_h)
+            pol_num = np.bincount(vp, weights=vky, minlength=n_h)
+            tot_cnt = int(vp.size)
+            loo_den = tot_den - pol_den
+            loo_num = tot_num - pol_num
+            for h_idx, pol in enumerate(ref_pollster_names):
+                if int(pol_cnt[h_idx]) < tot_cnt and float(loo_den[h_idx]) > 1e-12:
+                    loo_traj[pol][party][di] = float(loo_num[h_idx] / loo_den[h_idx])
+                else:
+                    loo_traj[pol][party][di] = global_val
     return unique_dates, traj, loo_traj
 
 
@@ -295,7 +430,15 @@ def _nearest_consensus_value(
 ) -> float | None:
     if vals is None or not dates_grid:
         return None
-    idx = min(range(len(dates_grid)), key=lambda i: abs((dates_grid[i] - target_date).days))
+    pos = bisect_left(dates_grid, target_date)
+    if pos <= 0:
+        idx = 0
+    elif pos >= len(dates_grid):
+        idx = len(dates_grid) - 1
+    else:
+        d_lo = abs((dates_grid[pos - 1] - target_date).days)
+        d_hi = abs((dates_grid[pos] - target_date).days)
+        idx = pos - 1 if d_lo <= d_hi else pos
     val = float(vals[idx])
     return None if math.isnan(val) else val
 
@@ -587,6 +730,8 @@ def compute_pollster_ratings(  # noqa: C901 — multi-cycle pollster accuracy/bi
 
         indep_waves: list[PollRecord] = []
         for p in plist_26:
+            if p.sample_size is not None and p.sample_size < 100:
+                continue
             if not indep_waves or (p.fieldwork_end - indep_waves[-1].fieldwork_end).days >= 4:
                 indep_waves.append(p)
 
@@ -605,7 +750,7 @@ def compute_pollster_ratings(  # noqa: C901 — multi-cycle pollster accuracy/bi
                         continue
                     devs.append(pv - cv)
                     prob = max(0.02, min(0.98, cv / 100.0))
-                    n_eff = float(min(p.sample_size or 1000, 4000))
+                    n_eff = float(max(100, min(p.sample_size or 1000, 4000)))
                     srs_vars.append((prob * (1.0 - prob) / n_eff) * 10000.0)
                 if len(devs) >= 4:
                     mean_d = sum(devs) / len(devs)
@@ -703,6 +848,19 @@ def compute_pollster_ratings(  # noqa: C901 — multi-cycle pollster accuracy/bi
     return records
 
 
+_CSV_FORMULA_PREFIXES: Final[tuple[str, ...]] = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _neutralize_csv_cell(value: object) -> object:
+    """Prefix string CSV cells starting with spreadsheet formula triggers with a single quote."""
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if value[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in _CSV_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
 def save_pollster_ratings(
     records: Sequence[PollsterRatingRecord],
     output_path: Path | None = None,
@@ -717,7 +875,8 @@ def save_pollster_ratings(
     writer = csv.DictWriter(buf, fieldnames=POLLSTER_RATINGS_COLUMNS)
     writer.writeheader()
     for r in records:
-        writer.writerow(r.to_dict())
+        row = {k: _neutralize_csv_cell(v) for k, v in r.to_dict().items()}
+        writer.writerow(row)
     atomic_write_bytes_if_changed(target, buf.getvalue().encode("utf-8"))
     return target
 
