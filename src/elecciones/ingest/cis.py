@@ -11,10 +11,12 @@ Produces:
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import re
 import urllib.parse
+import zipfile
 from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
@@ -28,6 +30,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from elecciones.config import (
     atomic_write_bytes,
+    atomic_write_text_if_changed,
     get_elections_dir,
     get_metadata_dir,
     get_polls_dir,
@@ -57,6 +60,10 @@ CIS_AVANCE_INDEX_URL: Final[str] = "https://www.cis.es/es/avance-de-resultados"
 CIS_FALLBACK_XLSX_URL: Final[str] = (
     "https://www.cis.es/documents/d/cis/3584_multi_a-xlsx"
 )
+_XLSX_MAX_MEMBERS: Final[int] = 256
+_XLSX_MAX_UNCOMPRESSED_BYTES: Final[int] = 150 * 1024 * 1024
+_XLSX_MAX_COMPRESSION_RATIO: Final[float] = 100.0
+_XLSX_RATIO_MIN_BYTES: Final[int] = 1_048_576
 
 
 def _norm_cis_label(raw: Any) -> str:
@@ -75,6 +82,86 @@ def _cis_float(val: Any) -> float:
         return 0.0
     fval = float(s.replace(",", "."))
     return fval if math.isfinite(fval) else 0.0
+
+
+def _is_safe_cis_download_url(candidate: str) -> bool:
+    """Verify scraped CIS download URL uses HTTPS on default/443 port at www.cis.es."""
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and port in (None, 443)
+        and not parsed.username
+        and not parsed.password
+        and (parsed.hostname or "").lower() == "www.cis.es"
+    )
+
+
+def validate_xlsx_archive(
+    xlsx_path: Path,
+    *,
+    max_members: int = _XLSX_MAX_MEMBERS,
+    max_uncompressed_bytes: int = _XLSX_MAX_UNCOMPRESSED_BYTES,
+    max_compression_ratio: float = _XLSX_MAX_COMPRESSION_RATIO,
+) -> None:
+    """Pre-flight ZIP-bomb, symlink, and traversal validation before ``openpyxl.load_workbook``."""
+    try:
+        zf_ctx = zipfile.ZipFile(xlsx_path, "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise SchemaValidationError(f"Invalid XLSX/ZIP archive {xlsx_path}: {exc}") from exc
+    with zf_ctx as zf:
+        infos = zf.infolist()
+        if len(infos) > max_members:
+            raise SchemaValidationError(
+                f"XLSX archive has too many members ({len(infos)} > {max_members}): {xlsx_path}"
+            )
+        total_uncompressed = 0
+        total_compressed = 0
+        for info in infos:
+            name = info.filename
+            member_path = Path(name)
+            if (
+                name.startswith(("/", "\\"))
+                or member_path.is_absolute()
+                or ".." in member_path.parts
+            ):
+                raise SchemaValidationError(f"Unsafe XLSX archive member path: {name!r}")
+            if info.file_size < 0 or info.compress_size < 0:
+                raise SchemaValidationError(f"Invalid negative size in XLSX member: {name!r}")
+            if info.file_size > 0 and info.compress_size == 0:
+                raise SchemaValidationError(
+                    f"Malformed zero-compressed non-empty XLSX member: {name!r}"
+                )
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise SchemaValidationError(f"Refusing symlink member in XLSX archive: {name!r}")
+            total_uncompressed += info.file_size
+            total_compressed += info.compress_size
+            if total_uncompressed > max_uncompressed_bytes:
+                raise SchemaValidationError(
+                    f"XLSX uncompressed size exceeds limit "
+                    f"({total_uncompressed} > {max_uncompressed_bytes}): {xlsx_path}"
+                )
+            if (
+                info.file_size > _XLSX_RATIO_MIN_BYTES
+                and info.compress_size > 0
+                and (info.file_size / info.compress_size) > max_compression_ratio
+            ):
+                raise SchemaValidationError(
+                    f"XLSX member compression ratio exceeds {max_compression_ratio:.0f}:1 "
+                    f"({info.file_size}/{info.compress_size}) in {name!r}"
+                )
+        if (
+            total_uncompressed > _XLSX_RATIO_MIN_BYTES
+            and total_compressed > 0
+            and (total_uncompressed / total_compressed) > max_compression_ratio
+        ):
+            raise SchemaValidationError(
+                f"XLSX total compression ratio exceeds {max_compression_ratio:.0f}:1 "
+                f"({total_uncompressed}/{total_compressed}): {xlsx_path}"
+            )
 
 
 def ensure_cis_3584_xlsx(
@@ -103,13 +190,7 @@ def ensure_cis_3584_xlsx(
                 href = str(a_tag["href"]).strip()
                 if "3584" in href and ("multi" in href.lower() or "xlsx" in href.lower()):
                     candidate = urllib.parse.urljoin(CIS_AVANCE_INDEX_URL, href)
-                    parsed = urllib.parse.urlparse(candidate)
-                    if (
-                        parsed.scheme == "https"
-                        and not parsed.username
-                        and not parsed.password
-                        and (parsed.hostname or "").lower() == "www.cis.es"
-                    ):
+                    if _is_safe_cis_download_url(candidate):
                         download_url = candidate
                         break
         except (httpx.HTTPError, ValueError):
@@ -688,12 +769,7 @@ def build_cis_3584_and_transfers(
     transfers: dict[str, Any] | None = None
 
     if (offline or not refresh_static) and cis_csv.is_file() and tr_path.is_file():
-        loaded_rows = load_cis_3584_provincial(cis_csv)
-        loaded_transfers = load_coalition_transfers(tr_path)
-        if offline:
-            return loaded_rows, loaded_transfers
-        rows_out = loaded_rows
-        transfers = loaded_transfers
+        return load_cis_3584_provincial(cis_csv), load_coalition_transfers(tr_path)
 
     if rows_out is None or transfers is None:
         try:
@@ -702,6 +778,7 @@ def build_cis_3584_and_transfers(
             if offline and cis_csv.is_file() and tr_path.is_file():
                 return load_cis_3584_provincial(cis_csv), load_coalition_transfers(tr_path)
             raise
+        validate_xlsx_archive(xlsx_path)
         wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
         try:
             pond_weights = parse_cis_3584_weights(wb)
@@ -746,26 +823,11 @@ def build_cis_3584_and_transfers(
         transfers["cis_ipf_national_target_achieved"] = {
             k: round(v, 6) for k, v in achieved_nat.items() if v > 0.0
         }
-    else:
-        consensus = (
-            compute_non_cis_national_consensus(national_2026_polls, parties)
-            if national_2026_polls
-            else {}
-        )
-        debias_map, achieved_nat = debias_cis_provincial_ipf(
-            rows_out, consts, parties, consensus
-        )
-        for cpro in ALL_CPROS:
-            rows_out[cpro]["debias_shares"] = dict(debias_map[cpro])
-        transfers["cis_ipf_national_target_achieved"] = {
-            k: round(v, 6) for k, v in achieved_nat.items() if v > 0.0
-        }
 
     party_ids = list(parties.party_ids())
 
     if write_files:
         cis_csv = polls_root / "cis_3584_provincial.csv"
-        cis_csv.parent.mkdir(parents=True, exist_ok=True)
         fieldnames = [
             "cpro",
             "constituency",
@@ -777,30 +839,30 @@ def build_cis_3584_and_transfers(
             *[f"raw_{p}" for p in party_ids],
             *[f"debias_{p}" for p in party_ids],
         ]
-        with cis_csv.open("w", encoding="utf-8", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=fieldnames)
-            w.writeheader()
-            for cpro in ALL_CPROS:
-                entry = rows_out[cpro]
-                row_dict: dict[str, Any] = {
-                    "cpro": cpro,
-                    "constituency": entry["constituency"],
-                    "codauto": entry["codauto"],
-                    "n_designed": entry["n_designed"],
-                    "n_realized": entry["n_realized"],
-                    "pond_weight": f"{entry['pond_weight']:.6f}",
-                    "weighted_n": f"{entry['weighted_n']:.4f}",
-                }
-                for p in party_ids:
-                    row_dict[f"raw_{p}"] = f"{entry['raw_shares'][p]:.8f}"
-                    row_dict[f"debias_{p}"] = f"{entry['debias_shares'][p]:.8f}"
-                w.writerow(row_dict)
+        buf = io.StringIO(newline="")
+        w = csv.DictWriter(buf, fieldnames=fieldnames)
+        w.writeheader()
+        for cpro in ALL_CPROS:
+            entry = rows_out[cpro]
+            row_dict: dict[str, Any] = {
+                "cpro": cpro,
+                "constituency": entry["constituency"],
+                "codauto": entry["codauto"],
+                "n_designed": entry["n_designed"],
+                "n_realized": entry["n_realized"],
+                "pond_weight": f"{entry['pond_weight']:.6f}",
+                "weighted_n": f"{entry['weighted_n']:.4f}",
+            }
+            for p in party_ids:
+                row_dict[f"raw_{p}"] = f"{entry['raw_shares'][p]:.8f}"
+                row_dict[f"debias_{p}"] = f"{entry['debias_shares'][p]:.8f}"
+            w.writerow(row_dict)
+        atomic_write_text_if_changed(cis_csv, buf.getvalue())
 
         tr_path = meta_root / "coalition_transfers.json"
-        tr_path.parent.mkdir(parents=True, exist_ok=True)
-        tr_path.write_text(
+        atomic_write_text_if_changed(
+            tr_path,
             json.dumps(transfers, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
 
     return rows_out, transfers
@@ -816,18 +878,32 @@ def load_cis_3584_provincial(
     out: dict[str, dict[str, Any]] = {}
     with target.open("r", encoding="utf-8", newline="") as fh:
         for row in csv.DictReader(fh):
+            if "cpro" not in row:
+                raise SchemaValidationError(f"Missing 'cpro' column in {target}")
             cpro = str(row["cpro"]).zfill(2)
             raw_s: dict[str, float] = {}
             deb_s: dict[str, float] = {}
             for k, v in row.items():
+                if k is None:
+                    continue
                 if k.startswith("raw_"):
-                    val = float(v)
-                    if not (0.0 <= val <= 1.0):
+                    try:
+                        val = float(v)
+                    except (TypeError, ValueError) as exc:
+                        raise SchemaValidationError(
+                            f"Invalid CIS {k} value {v!r} in cpro={cpro}"
+                        ) from exc
+                    if not (math.isfinite(val) and 0.0 <= val <= 1.0):
                         raise SchemaValidationError(f"Invalid CIS {k} value {v!r} in cpro={cpro}")
                     raw_s[k[4:]] = val
                 elif k.startswith("debias_"):
-                    val = float(v)
-                    if not (0.0 <= val <= 1.0):
+                    try:
+                        val = float(v)
+                    except (TypeError, ValueError) as exc:
+                        raise SchemaValidationError(
+                            f"Invalid CIS {k} value {v!r} in cpro={cpro}"
+                        ) from exc
+                    if not (math.isfinite(val) and 0.0 <= val <= 1.0):
                         raise SchemaValidationError(f"Invalid CIS {k} value {v!r} in cpro={cpro}")
                     deb_s[k[7:]] = val
             raw_tot = sum(raw_s.values())
@@ -836,14 +912,36 @@ def load_cis_3584_provincial(
                 raise SchemaValidationError(f"CIS raw_shares sum != 1 in cpro={cpro}: {raw_tot}")
             if not (abs(deb_tot - 1.0) <= 1e-6):
                 raise SchemaValidationError(f"CIS debias_shares sum != 1 in cpro={cpro}: {deb_tot}")
+            try:
+                n_designed = int(row["n_designed"])
+                n_realized = int(row["n_realized"])
+                pond_weight = float(row["pond_weight"])
+                weighted_n = float(row["weighted_n"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SchemaValidationError(
+                    f"Invalid CIS numeric metadata in cpro={cpro}: {exc}"
+                ) from exc
+            if n_designed < 0 or n_realized < 0:
+                raise SchemaValidationError(
+                    f"Negative CIS sample count in cpro={cpro}: "
+                    f"designed={n_designed}, realized={n_realized}"
+                )
+            if not math.isfinite(pond_weight) or pond_weight < 0.0:
+                raise SchemaValidationError(
+                    f"Invalid CIS pond_weight {pond_weight!r} in cpro={cpro}"
+                )
+            if not math.isfinite(weighted_n) or weighted_n < 0.0:
+                raise SchemaValidationError(
+                    f"Invalid CIS weighted_n {weighted_n!r} in cpro={cpro}"
+                )
             out[cpro] = {
                 "cpro": cpro,
                 "constituency": row["constituency"],
                 "codauto": str(row["codauto"]).zfill(2),
-                "n_designed": int(row["n_designed"]),
-                "n_realized": int(row["n_realized"]),
-                "pond_weight": float(row["pond_weight"]),
-                "weighted_n": float(row["weighted_n"]),
+                "n_designed": n_designed,
+                "n_realized": n_realized,
+                "pond_weight": pond_weight,
+                "weighted_n": weighted_n,
                 "raw_shares": raw_s,
                 "debias_shares": deb_s,
             }
@@ -852,9 +950,22 @@ def load_cis_3584_provincial(
     return out
 
 
+def _reject_cis_nonfinite_json(token: str) -> Any:
+    raise SchemaValidationError(f"Non-finite JSON constant in coalition transfers: {token!r}")
+
+
 def load_coalition_transfers(json_path: Path | None = None) -> dict[str, Any]:
     """Load ``data/metadata/coalition_transfers.json``."""
     target = json_path or (get_metadata_dir() / "coalition_transfers.json")
     if not target.is_file():
         raise FileNotFoundError(f"Missing coalition transfers JSON: {target}")
-    return dict(json.loads(target.read_text(encoding="utf-8")))
+    try:
+        parsed = json.loads(
+            target.read_text(encoding="utf-8"),
+            parse_constant=_reject_cis_nonfinite_json,
+        )
+    except json.JSONDecodeError as exc:
+        raise SchemaValidationError(f"Invalid coalition transfers JSON {target}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise SchemaValidationError(f"Expected JSON object in {target}")
+    return dict(parsed)

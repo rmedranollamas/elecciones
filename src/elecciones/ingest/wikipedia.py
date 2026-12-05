@@ -12,6 +12,7 @@ import csv
 import json
 import re
 import urllib.parse
+import warnings
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
@@ -36,9 +37,13 @@ from elecciones.ingest.party_registry import (
     normalize_header_party as _normalize_header_party,
 )
 from elecciones.schemas import (
+    _URL_PATTERN_RE,
+    MAX_POLL_LABEL_LEN,
     PollRecord,
     RegionalPollRecord,
     SchemaValidationError,
+    sanitize_poll_text,
+    validate_poll_label,
 )
 
 # MediaWiki pages mapped to cache filenames
@@ -57,10 +62,10 @@ WIKI_POLL_PAGES: Final[dict[str, tuple[str, bool]]] = {
         "Nationwide_opinion_polling_for_the_2026_Spanish_general_election_(2023–2024)",
         False,
     ),
-    "2026-11": ("Opinion_polling_for_the_2026_Spanish_general_election", True),
+    "2026-11": ("Opinion_polling_for_the_2026_Spanish_general_election", False),
     "2026-11-sub": (
         "Sub-national_opinion_polling_for_the_2026_Spanish_general_election",
-        True,
+        False,
     ),
     "next": ("Opinion_polling_for_the_next_Spanish_general_election", True),
     "next-sub": ("Sub-national_opinion_polling_for_the_next_Spanish_general_election", True),
@@ -216,6 +221,7 @@ def ensure_wiki_html(
     *,
     offline: bool = False,
     refresh_live: bool = True,
+    refresh_static: bool = False,
     raw_cache_dir: Path | None = None,
 ) -> Path:
     """Return local path to cached MediaWiki HTML, fetching if missing or live refresh."""
@@ -225,7 +231,7 @@ def ensure_wiki_html(
     target = cache_dir / f"{cache_key}.html"
 
     should_reuse = target.is_file() and target.stat().st_size > 0 and (
-        offline or not (is_live and refresh_live)
+        offline or not ((is_live and refresh_live) or refresh_static)
     )
     if should_reuse:
         return target
@@ -377,11 +383,11 @@ def strip_wiki_footnotes(text: str) -> str:
 
 def split_pollster_and_media(raw_cell: str) -> tuple[str, str]:
     """Split Wikipedia ``Firm/Commissioner`` label into clean ``(firm, media)``."""
-    cleaned = strip_wiki_footnotes(raw_cell)
+    cleaned = sanitize_poll_text(strip_wiki_footnotes(raw_cell))
     if "/" in cleaned:
         firm, media = cleaned.split("/", 1)
-        return firm.strip(), media.strip()
-    return cleaned.strip(), ""
+        return sanitize_poll_text(firm), sanitize_poll_text(media)
+    return cleaned, ""
 
 
 _CIS_OFFICIAL_STUDY_DESCRIPTORS: tuple[str, ...] = (
@@ -438,12 +444,50 @@ def normalize_pollster_key(raw_name: str) -> str:
             return canon
     if norm == "jm":
         return "JM&A"
-    return firm or raw_name.strip()
+    return firm or sanitize_poll_text(raw_name)
+
+
+def _validate_scraped_poll_labels(raw_cell: str) -> tuple[str, str] | None:
+    """Sanitize and strictly validate scraped Wikipedia ``(pollster, media)`` labels.
+
+    Rejects URLs (checked before ``/`` splitting), reserved ``__`` prefixes,
+    leading CSV formula triggers (``=``, ``+``, ``-``, ``@``, ``\\t``, ``\\r``),
+    and labels exceeding ``MAX_POLL_LABEL_LEN`` (64 chars).
+    """
+    sanitized = sanitize_poll_text(strip_wiki_footnotes(raw_cell))
+    if not sanitized or _URL_PATTERN_RE.search(sanitized):
+        return None
+    pollster = normalize_pollster_key(sanitized)
+    _, media = split_pollster_and_media(sanitized)
+    try:
+        clean_pollster = validate_poll_label(
+            pollster,
+            "pollster",
+            allow_empty=False,
+            reject_reserved_prefix=True,
+            reject_formula_prefix=True,
+            max_len=MAX_POLL_LABEL_LEN,
+        )
+        clean_media = validate_poll_label(
+            media,
+            "media",
+            allow_empty=True,
+            reject_reserved_prefix=False,
+            reject_formula_prefix=True,
+            max_len=MAX_POLL_LABEL_LEN,
+        )
+    except SchemaValidationError:
+        return None
+    return clean_pollster, clean_media
 
 
 # ---------------------------------------------------------------------------
 # 2D Grid HTML Table Parser & Chronological Date Resolver
 # ---------------------------------------------------------------------------
+
+
+_WIKI_TABLE_MAX_COLS: Final[int] = 120
+_WIKI_TABLE_MAX_ROWS: Final[int] = 5_000
 
 
 def _extract_header_text(cell: Tag) -> str:
@@ -484,21 +528,26 @@ def _expand_wikitable_grid(
     ``owns_cell=True`` indicates this HTML ``<tr>`` originally declared the
     ``<th>``/``<td>`` (rather than inheriting it via a previous row's ``rowspan``).
     """
-    trs = table.find_all("tr")
+    trs = table.find_all("tr")[:_WIKI_TABLE_MAX_ROWS]
     if not trs:
         return [], []
 
-    # First pass: locate all HTML cells on a bounded (r, c) grid
+    # First pass: locate all HTML cells on a strictly bounded (r, c) grid
     occupied: dict[tuple[int, int], tuple[str, int, int, Tag, bool]] = {}
     max_col = 0
     n_rows = len(trs)
     for r_idx, tr in enumerate(trs):
         col = 0
         for cell in tr.find_all(["th", "td"], recursive=False):
-            while (r_idx, col) in occupied and col < 120:
+            while (r_idx, col) in occupied and col < _WIKI_TABLE_MAX_COLS:
                 col += 1
+            if col >= _WIKI_TABLE_MAX_COLS:
+                break
             rs = min(n_rows - r_idx, _parse_span_attr(cell.get("rowspan"), max_span=64))
-            cs = _parse_span_attr(cell.get("colspan"), max_span=40)
+            cs = min(
+                _WIKI_TABLE_MAX_COLS - col,
+                _parse_span_attr(cell.get("colspan"), max_span=40),
+            )
             hdr_txt = _extract_header_text(cell) if cell.name == "th" else _clean_cell_text(cell)
             for dr in range(rs):
                 for dc in range(cs):
@@ -777,6 +826,13 @@ _MINOR_NATIONAL_UNOBSERVED: Final[frozenset[str]] = frozenset(
 )
 
 
+_MAJOR_NATIONAL_PARTIES: Final[frozenset[str]] = frozenset(
+    {"PP", "PSOE", "VOX", "FA", "PODEMOS", "SALF"}
+)
+_MAX_SCRAPED_FIELDWORK_SPAN_DAYS: Final[int] = 60
+_MAX_POLLS_PER_PAGE: Final[int] = 2_500
+
+
 def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table parser
     html_path: Path,
     *,
@@ -837,7 +893,7 @@ def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table par
 
             cs0, rs0, raw_pollster, owns0 = by_col[0]
             _ = cs0
-            clean_p0 = strip_wiki_footnotes(raw_pollster)
+            clean_p0 = sanitize_poll_text(strip_wiki_footnotes(raw_pollster))
             if not clean_p0:
                 continue
             m_year_banner = re.match(r"^(20[12]\d)$", clean_p0)
@@ -902,9 +958,13 @@ def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table par
 
             if not (low_date <= d_end <= high_date):
                 continue
+            if (d_end - d_start).days > _MAX_SCRAPED_FIELDWORK_SPAN_DAYS:
+                continue
 
-            pollster = normalize_pollster_key(clean_p0)
-            _, media = split_pollster_and_media(clean_p0)
+            validated_labels = _validate_scraped_poll_labels(clean_p0)
+            if validated_labels is None:
+                continue
+            pollster, media = validated_labels
             sample_n = _parse_sample_size(raw_n)
             turnout = _parse_turnout(raw_turnout)
             is_cis = pollster == "CIS"
@@ -930,8 +990,9 @@ def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table par
                     if set(span_cols) == {"FA", "COMPROMIS_FV"}:
                         pct, has_dec = _parse_party_pct(txt, require_decimal=True)
                         if pct is not None:
-                            shares["FA_FV"] = pct / 100.0
                             has_decimal_in_row = has_decimal_in_row or has_dec
+                            if pct > 0.0:
+                                shares["FA_FV"] = pct / 100.0
                     continue
 
                 party_id = _normalize_header_party(col_headers.get(c, ""))
@@ -939,15 +1000,19 @@ def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table par
                     continue
                 pct, has_dec = _parse_party_pct(txt, require_decimal=False)
                 if pct is not None:
-                    if pct == 0.0 and party_id in _MINOR_NATIONAL_UNOBSERVED:
+                    if pct == 0.0 and (
+                        party_id in _MINOR_NATIONAL_UNOBSERVED
+                        or party_id in _MAJOR_NATIONAL_PARTIES
+                    ):
                         has_decimal_in_row = has_decimal_in_row or has_dec
                         continue
                     shares[party_id] = shares.get(party_id, 0.0) + (pct / 100.0)
                     has_decimal_in_row = has_decimal_in_row or has_dec
 
-            if not shares or not has_decimal_in_row:
+            if len(shares) < 2 or not has_decimal_in_row:
                 continue
-            if sum(shares.values()) > 1.05:
+            total_share = sum(shares.values())
+            if total_share < 0.40 or total_share > 1.05:
                 continue
 
             raw_rows_collected.append(
@@ -997,6 +1062,8 @@ def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table par
         )
 
     deduped.sort(key=lambda r: (r.fieldwork_end, r.fieldwork_start, r.pollster))
+    if len(deduped) > _MAX_POLLS_PER_PAGE:
+        deduped = deduped[-_MAX_POLLS_PER_PAGE:]
     return deduped
 
 
@@ -1057,7 +1124,7 @@ def parse_regional_wiki_html(  # noqa: C901 — subnational Wikipedia poll table
             if 0 not in by_col:
                 continue
             _, _, raw_p0, _ = by_col[0]
-            clean_p0 = strip_wiki_footnotes(raw_p0)
+            clean_p0 = sanitize_poll_text(strip_wiki_footnotes(raw_p0))
             if not clean_p0:
                 continue
             m_yr = re.match(r"^(20[12]\d)$", clean_p0)
@@ -1096,6 +1163,13 @@ def parse_regional_wiki_html(  # noqa: C901 — subnational Wikipedia poll table
 
             if d_end < min_date or (max_date is not None and d_end > max_date):
                 continue
+            if (d_end - d_start).days > _MAX_SCRAPED_FIELDWORK_SPAN_DAYS:
+                continue
+
+            validated_labels = _validate_scraped_poll_labels(clean_p0)
+            if validated_labels is None:
+                continue
+            pollster, media = validated_labels
 
             # Require strict decimal percentage in at least one party cell so seat-only rows fail
             shares: dict[str, float] = {}
@@ -1111,22 +1185,24 @@ def parse_regional_wiki_html(  # noqa: C901 — subnational Wikipedia poll table
                     if set(span_cols) == {"FA", "COMPROMIS_FV"}:
                         pct, is_dec = _parse_party_pct(txt, require_decimal=True)
                         if pct is not None:
-                            shares["FA_FV"] = pct / 100.0
                             has_decimal = has_decimal or is_dec
+                            if pct > 0.0:
+                                shares["FA_FV"] = pct / 100.0
                     continue
                 pid = _normalize_header_party(col_headers.get(c, ""), context="subnational")
                 if pid is None:
                     continue
                 pct, is_dec = _parse_party_pct(txt, require_decimal=True)
                 if pct is not None and is_dec:
+                    if pct == 0.0 and pid in _MAJOR_NATIONAL_PARTIES:
+                        has_decimal = True
+                        continue
                     shares[pid] = shares.get(pid, 0.0) + (pct / 100.0)
                     has_decimal = True
 
             if len(shares) < 2 or not has_decimal or sum(shares.values()) > 1.05:
                 continue
 
-            pollster = normalize_pollster_key(clean_p0)
-            _, media = split_pollster_and_media(clean_p0)
             sample_n = _parse_sample_size(raw_n)
             sig = (scope_type, scope_code, pollster, d_start, d_end, media)
             if sig in seen:
@@ -1148,6 +1224,8 @@ def parse_regional_wiki_html(  # noqa: C901 — subnational Wikipedia poll table
             )
 
     records.sort(key=lambda r: (r.scope_type, r.scope_code, r.fieldwork_end, r.pollster))
+    if len(records) > _MAX_POLLS_PER_PAGE:
+        records = records[-_MAX_POLLS_PER_PAGE:]
     return records
 
 
@@ -1284,11 +1362,32 @@ def _write_regional_polls_csv(records: list[RegionalPollRecord], out_path: Path)
     w = csv.DictWriter(buf, fieldnames=fieldnames)
     w.writeheader()
     for rec in records:
-        row = rec.to_csv_row(party_cols)
-        row["media"] = rec.media
-        row["is_cis"] = "true" if rec.is_cis else "false"
-        w.writerow(row)
+        w.writerow(rec.to_csv_row(party_cols))
     atomic_write_bytes_if_changed(out_path, buf.getvalue().encode("utf-8"))
+
+
+def _should_refuse_poll_overwrite(
+    existing_count: int, new_count: int, out_path: Path
+) -> bool:
+    """Return True and warn if overwriting ``out_path`` would wipe or precipitously drop rows."""
+    if existing_count >= 1 and new_count == 0:
+        warnings.warn(
+            f"Refusing to overwrite {out_path} ({existing_count} existing rows -> 0 parsed rows); "
+            "keeping existing snapshot. Pass force_overwrite=True to override.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return True
+    if existing_count >= 10 and new_count < (existing_count * 0.5):
+        warnings.warn(
+            f"Refusing to overwrite {out_path} ({existing_count} existing rows -> {new_count} "
+            "parsed rows, >50% drop); keeping existing snapshot. "
+            "Pass force_overwrite=True to override.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return True
+    return False
 
 
 def _dedupe_polls(records: list[PollRecord]) -> list[PollRecord]:
@@ -1315,14 +1414,14 @@ def build_national_2015_2023_polls(
     raw_cache_dir: Path | None = None,
     polls_dir: Path | None = None,
     write_file: bool = True,
+    force_overwrite: bool = False,
 ) -> list[PollRecord]:
     """Build ``data/polls/national_2015_2023.csv`` across selected general elections."""
     out_path = (polls_dir or get_polls_dir()) / "national_2015_2023.csv"
-    preserved_older: list[PollRecord] = []
-    if since > 2015 and out_path.is_file():
-        preserved_older = [
-            r for r in load_national_polls(out_path) if int(r.election_id[:4]) < since
-        ]
+    existing_all: list[PollRecord] = load_national_polls(out_path) if out_path.is_file() else []
+    preserved_older: list[PollRecord] = (
+        [r for r in existing_all if int(r.election_id[:4]) < since] if since > 2015 else []
+    )
     try:
         all_records: list[PollRecord] = list(preserved_older)
         if since <= 2015:
@@ -1358,12 +1457,18 @@ def build_national_2015_2023_polls(
                 parse_national_wiki_html(p23, page_key="2023-07", target_election_id="2023-07")
             )
     except FileNotFoundError:
-        if offline and out_path.is_file():
-            return [r for r in load_national_polls(out_path) if int(r.election_id[:4]) >= since]
+        if offline and existing_all:
+            return [r for r in existing_all if int(r.election_id[:4]) >= since]
         raise
 
     deduped = _dedupe_polls(all_records)
     if write_file:
+        if (
+            not force_overwrite
+            and existing_all
+            and _should_refuse_poll_overwrite(len(existing_all), len(deduped), out_path)
+        ):
+            return [r for r in existing_all if int(r.election_id[:4]) >= since]
         _write_national_polls_csv(deduped, out_path)
     return [r for r in deduped if int(r.election_id[:4]) >= since]
 
@@ -1372,28 +1477,35 @@ def build_national_2026_polls(
     *,
     offline: bool = False,
     refresh_live: bool = True,
+    refresh_static: bool = False,
     raw_cache_dir: Path | None = None,
     polls_dir: Path | None = None,
     write_file: bool = True,
+    force_overwrite: bool = False,
 ) -> list[PollRecord]:
-    """Build ``data/polls/national_2026.csv`` from live Wikipedia 2026 tables."""
+    """Build ``data/polls/national_2026.csv`` (frozen snapshot unless ``refresh_static=True``)."""
     out_path = (polls_dir or get_polls_dir()) / "national_2026.csv"
+    existing: list[PollRecord] = load_national_polls(out_path) if out_path.is_file() else []
+    if not refresh_static and out_path.is_file():
+        return existing
     try:
         p26_early = ensure_wiki_html(
             "2026-11-early",
             offline=offline,
             refresh_live=refresh_live,
+            refresh_static=refresh_static,
             raw_cache_dir=raw_cache_dir,
         )
         p26 = ensure_wiki_html(
             "2026-11",
             offline=offline,
             refresh_live=refresh_live,
+            refresh_static=refresh_static,
             raw_cache_dir=raw_cache_dir,
         )
     except FileNotFoundError:
         if offline and out_path.is_file():
-            return load_national_polls(out_path)
+            return existing
         raise
     early_records = parse_national_wiki_html(
         p26_early, page_key="2026-11-early", target_election_id="2026-11"
@@ -1401,6 +1513,12 @@ def build_national_2026_polls(
     live_records = parse_national_wiki_html(p26, page_key="2026-11", target_election_id="2026-11")
     records = _dedupe_polls(early_records + live_records)
     if write_file:
+        if (
+            not force_overwrite
+            and existing
+            and _should_refuse_poll_overwrite(len(existing), len(records), out_path)
+        ):
+            return existing
         _write_national_polls_csv(records, out_path)
     return records
 
@@ -1409,22 +1527,30 @@ def build_regional_2026_polls(
     *,
     offline: bool = False,
     refresh_live: bool = True,
+    refresh_static: bool = False,
     raw_cache_dir: Path | None = None,
     polls_dir: Path | None = None,
     write_file: bool = True,
+    force_overwrite: bool = False,
 ) -> list[RegionalPollRecord]:
-    """Build ``data/polls/regional_2026.csv`` from sub-national Wikipedia tables."""
+    """Build ``data/polls/regional_2026.csv`` (frozen snapshot unless ``refresh_static=True``)."""
     out_path = (polls_dir or get_polls_dir()) / "regional_2026.csv"
+    existing: list[RegionalPollRecord] = (
+        load_regional_polls(out_path) if out_path.is_file() else []
+    )
+    if not refresh_static and out_path.is_file():
+        return existing
     try:
         psub = ensure_wiki_html(
             "2026-11-sub",
             offline=offline,
             refresh_live=refresh_live,
+            refresh_static=refresh_static,
             raw_cache_dir=raw_cache_dir,
         )
     except FileNotFoundError:
         if offline and out_path.is_file():
-            return load_regional_polls(out_path)
+            return existing
         raise
     records = parse_regional_wiki_html(
         psub,
@@ -1432,6 +1558,12 @@ def build_regional_2026_polls(
         max_date=ELECTION_DATE_2026,
     )
     if write_file:
+        if (
+            not force_overwrite
+            and existing
+            and _should_refuse_poll_overwrite(len(existing), len(records), out_path)
+        ):
+            return existing
         _write_regional_polls_csv(records, out_path)
     return records
 
@@ -1443,9 +1575,11 @@ def build_national_tracker_polls(
     raw_cache_dir: Path | None = None,
     polls_dir: Path | None = None,
     write_file: bool = True,
+    force_overwrite: bool = False,
 ) -> list[PollRecord]:
     """Build ``data/polls/national_tracker.csv`` from ongoing post-29-N Wikipedia tables."""
     out_path = (polls_dir or get_polls_dir()) / "national_tracker.csv"
+    existing: list[PollRecord] = load_national_polls(out_path) if out_path.is_file() else []
     try:
         p_next = ensure_wiki_html(
             "next",
@@ -1454,10 +1588,8 @@ def build_national_tracker_polls(
             raw_cache_dir=raw_cache_dir,
         )
         if _is_redirected_prior_cycle(p_next, "next"):
-            if out_path.is_file():
-                existing = load_national_polls(out_path)
-                if existing:
-                    return existing
+            if existing:
+                return existing
             records: list[PollRecord] = []
         else:
             records = parse_national_wiki_html(
@@ -1465,9 +1597,15 @@ def build_national_tracker_polls(
             )
     except FileNotFoundError:
         if out_path.is_file():
-            return load_national_polls(out_path)
+            return existing
         records = []
     if write_file:
+        if (
+            not force_overwrite
+            and existing
+            and _should_refuse_poll_overwrite(len(existing), len(records), out_path)
+        ):
+            return existing
         _write_national_polls_csv(records, out_path)
     return records
 
@@ -1479,9 +1617,13 @@ def build_regional_tracker_polls(
     raw_cache_dir: Path | None = None,
     polls_dir: Path | None = None,
     write_file: bool = True,
+    force_overwrite: bool = False,
 ) -> list[RegionalPollRecord]:
     """Build ``data/polls/regional_tracker.csv`` from post-29-N sub-national Wikipedia tables."""
     out_path = (polls_dir or get_polls_dir()) / "regional_tracker.csv"
+    existing: list[RegionalPollRecord] = (
+        load_regional_polls(out_path) if out_path.is_file() else []
+    )
     try:
         p_sub = ensure_wiki_html(
             "next-sub",
@@ -1490,10 +1632,8 @@ def build_regional_tracker_polls(
             raw_cache_dir=raw_cache_dir,
         )
         if _is_redirected_prior_cycle(p_sub, "next-sub"):
-            if out_path.is_file():
-                existing = load_regional_polls(out_path)
-                if existing:
-                    return existing
+            if existing:
+                return existing
             records: list[RegionalPollRecord] = []
         else:
             records = parse_regional_wiki_html(
@@ -1503,9 +1643,15 @@ def build_regional_tracker_polls(
             )
     except FileNotFoundError:
         if out_path.is_file():
-            return load_regional_polls(out_path)
+            return existing
         records = []
     if write_file:
+        if (
+            not force_overwrite
+            and existing
+            and _should_refuse_poll_overwrite(len(existing), len(records), out_path)
+        ):
+            return existing
         _write_regional_polls_csv(records, out_path)
     return records
 
