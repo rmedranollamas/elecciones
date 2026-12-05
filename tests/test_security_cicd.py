@@ -13,6 +13,7 @@ import re
 import subprocess
 import tomllib
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from typing import Any
 
 import pytest
@@ -24,15 +25,6 @@ _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _STEP_USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)")
 _KEY_VAL_RE = re.compile(r"^(\s*)(?:-\s+)?([A-Za-z0-9_.-]+):\s*(.*)$")
 _EXTERNAL_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
-_CSP_META_RE = re.compile(
-    r'<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"\s*/?>',
-    re.IGNORECASE,
-)
-_DATA_SCRIPT_RE = re.compile(
-    r'<script\s+id="elecciones-data"\s+type="application/json">(.*?)</script>',
-    re.DOTALL,
-)
-_ALL_SCRIPTS_RE = re.compile(r"<script([^>]*)>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 _MIN_VER_RE = re.compile(r">=\s*(\d+(?:\.\d+)*)")
 
 
@@ -340,6 +332,39 @@ def validate_cycle_dispatch_input(workflow_text: str) -> list[str]:
     return violations
 
 
+class _DashboardHTMLInspector(HTMLParser):
+    """Stdlib HTML parser extracting CSP meta directives and script elements."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.csp_values: list[str] = []
+        self.scripts: list[tuple[dict[str, str], str]] = []
+        self.unclosed_script: bool = False
+        self._script_attrs: dict[str, str] = {}
+        self._script_chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag_l == "meta" and attr_map.get("http-equiv", "").lower() == "content-security-policy":
+            self.csp_values.append(attr_map.get("content", ""))
+        elif tag_l == "script":
+            self.unclosed_script = True
+            self._script_attrs = attr_map
+            self._script_chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self.unclosed_script:
+            self._script_chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self.unclosed_script:
+            self.scripts.append((self._script_attrs, "".join(self._script_chunks)))
+            self.unclosed_script = False
+            self._script_attrs = {}
+            self._script_chunks = []
+
+
 def validate_published_dashboard_html(html: str) -> dict[str, Any]:
     """Verify CSP SHA-256 hash, embedded JSON payload, and zero external URLs/Jinja leakage."""
     if "__ELECCIONES_CSP_SHA256__" in html:
@@ -351,10 +376,17 @@ def validate_published_dashboard_html(html: str) -> dict[str, Any]:
     if ext_urls:
         raise ValueError(f"External URL(s) detected in zero-CDN static dashboard: {ext_urls[:3]}")
 
-    csp_match = _CSP_META_RE.search(html)
-    if csp_match is None:
-        raise ValueError("Missing Content-Security-Policy meta tag")
-    csp_value = csp_match.group(1)
+    inspector = _DashboardHTMLInspector()
+    inspector.feed(html)
+    inspector.close()
+    if inspector.unclosed_script:
+        raise ValueError("Unclosed <script> tag found in rendered HTML")
+
+    if len(inspector.csp_values) != 1:
+        raise ValueError(
+            f"Missing Content-Security-Policy meta tag (found {len(inspector.csp_values)})"
+        )
+    csp_value = inspector.csp_values[0]
     for required_directive in (
         "default-src 'none'",
         "connect-src 'none'",
@@ -370,12 +402,17 @@ def validate_published_dashboard_html(html: str) -> dict[str, Any]:
     declared_hash = hash_match.group(1)
 
     executable_scripts: list[str] = []
-    for attrs, body in _ALL_SCRIPTS_RE.findall(html):
-        if 'type="application/json"' in attrs:
-            continue
-        if "src=" in attrs.lower():
-            raise ValueError(f"Unexpected external script src attribute: {attrs!r}")
-        executable_scripts.append(body)
+    data_scripts: list[str] = []
+    for attrs, body in inspector.scripts:
+        if "src" in attrs:
+            raise ValueError(f"Unexpected external script src attribute: {attrs['src']!r}")
+        if (
+            attrs.get("id") == "elecciones-data"
+            and attrs.get("type", "").lower() == "application/json"
+        ):
+            data_scripts.append(body)
+        else:
+            executable_scripts.append(body)
 
     if len(executable_scripts) != 1:
         raise ValueError(
@@ -391,10 +428,11 @@ def validate_published_dashboard_html(html: str) -> dict[str, Any]:
             f"CSP script-src hash mismatch: declared {declared_hash}, computed {actual_hash}"
         )
 
-    data_match = _DATA_SCRIPT_RE.search(html)
-    if data_match is None:
-        raise ValueError("Missing embedded elecciones-data JSON script element")
-    raw_json = data_match.group(1)
+    if len(data_scripts) != 1:
+        raise ValueError(
+            f"Missing embedded elecciones-data JSON script element (found {len(data_scripts)})"
+        )
+    raw_json = data_scripts[0]
     if "</script" in raw_json.lower():
         raise ValueError("Unescaped </script> sequence inside embedded JSON payload")
 
@@ -620,7 +658,8 @@ def test_dashboard_html_validator_rejects_tampered_copies() -> None:
         validate_published_dashboard_html(mutated_script)
 
     # 2. Remove CSP meta tag -> MUST fail.
-    no_csp = _CSP_META_RE.sub("", original, count=1)
+    no_csp = original.replace('http-equiv="Content-Security-Policy"', 'name="removed-csp"', 1)
+    assert no_csp != original
     with pytest.raises(ValueError, match="Missing Content-Security-Policy"):
         validate_published_dashboard_html(no_csp)
 
@@ -642,6 +681,11 @@ def test_dashboard_html_validator_rejects_tampered_copies() -> None:
     )
     with pytest.raises(json.JSONDecodeError):
         validate_published_dashboard_html(bad_json)
+
+    # 6. Inject extra inline script with whitespace-padded closing tag -> MUST fail.
+    extra_script = original.replace("</body>", "<script>void 0;</script ></body>", 1)
+    with pytest.raises(ValueError, match="Expected exactly 1 inline executable"):
+        validate_published_dashboard_html(extra_script)
 
 
 def test_python_version_and_pyproject_security_floors() -> None:
