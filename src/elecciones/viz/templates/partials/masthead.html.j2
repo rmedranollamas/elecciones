@@ -71,7 +71,7 @@
           </div>
           <div class="freshness-meta tabular">
             {% if freshness.latest_poll.sample_size %}n = {{ "{:,}".format(freshness.latest_poll.sample_size).replace(",", ".") }} · {% endif %}
-            {% if freshness.latest_poll.same_day_others %}También el {{ freshness.latest_poll.date_label }}: {{ freshness.latest_poll.same_day_others | join(", ") }} · {% endif %}
+            {% if freshness.latest_poll.same_day_others %}{% set shown_others = freshness.latest_poll.same_day_others[:3] %}{% set extra_others = (freshness.latest_poll.same_day_others_extra | default(0)) + (freshness.latest_poll.same_day_others | length - shown_others | length) %}También el {{ freshness.latest_poll.date_label }}: {{ shown_others | join(", ") }}{% if extra_others > 0 %} (+{{ extra_others }} más){% endif %} · {% endif %}
             {% if freshness.tracker_mode %}{{ freshness.n_polls_cycle or 0 }} sondeos post-29N · {{ freshness.n_polls_2026 or 0 }} sondeos 29-N de calibración{% elif freshness.n_polls_2026 %}{{ freshness.n_polls_2026 }} sondeos 29-N acumulados{% else %}Serie demoscópica 29-N actualizada{% endif %}
           </div>
           {% elif freshness.tracker_mode %}

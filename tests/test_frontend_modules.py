@@ -242,7 +242,60 @@ if (DATA.investiture && DATA.investiture.majority_histogram) {
   DATA.investiture.majority_histogram.categories[0].color = xssAttr;
 }
 
-// Attach hostile seat-dot element to hemicycle-svg to test showTip DOM attribute flow
+// Poison external-string fields (INFO-001 & SEC-016)
+DATA.pollster_scorecard = DATA.pollster_scorecard || [];
+if (DATA.pollster_scorecard.length < 2) {
+  DATA.pollster_scorecard.push(
+    {
+      pollster: "Fallback1", grade: "A", n_elections: 2, n_polls_2026: 5,
+      shrunk_mae: 1.4, herding_ratio: 0.9, delta_PP: 0.1, delta_PSOE: -0.1,
+      delta_VOX: 0.2, delta_FA: 0.0, delta_PODEMOS: 0.0,
+    },
+    {
+      pollster: "Fallback2", grade: "B", n_elections: 1, n_polls_2026: 3,
+      shrunk_mae: 1.6, herding_ratio: 1.0, delta_PP: 0.0, delta_PSOE: 0.0,
+      delta_VOX: 0.0, delta_FA: 0.0, delta_PODEMOS: 0.0,
+    },
+  );
+}
+DATA.pollster_scorecard[0].pollster = xssTag;
+DATA.pollster_scorecard[0].grade = xssAttr;
+DATA.pollster_scorecard[1].pollster = xssAttr;
+DATA.pollster_scorecard[1].grade = "A evil-injected-class";
+
+DATA.trend_series = DATA.trend_series || {
+  dates: ["2026-11-29", "2026-12-05"],
+  parties: { PP: { mean: [0.33, 0.33], p10: [0.30, 0.30], p90: [0.36, 0.36] } },
+  polls: [],
+};
+const sampleTrendDate = (DATA.trend_series.dates && DATA.trend_series.dates[0]) || "2026-11-29";
+DATA.trend_series.polls = [
+  { date: sampleTrendDate, pollster: xssTag, is_cis: false, shares: { PP: 0.33 } },
+  { date: xssAttr, pollster: xssAttr, is_cis: true, shares: { PP: 0.31 } },
+];
+
+DATA.metadata.latest_poll = {
+  pollster: xssTag,
+  media: xssAttr,
+  fieldwork_start: xssTag,
+  fieldwork_end: xssAttr,
+  effective_date: xssTag,
+  same_day_others: [xssTag, xssAttr],
+};
+
+if (DATA.backtest && DATA.backtest.per_election) {
+  const sampleElectionMetrics = Object.values(DATA.backtest.per_election)[0] || {
+    vote_mae_provincial: 1.0, vote_mae_national: 1.1,
+    seat_mae_provincial: 0.5, seat_mae_national: 1.2,
+    brier_score: 0.05, coverage_80_provincial_votes: 0.8,
+    coverage_95_provincial_votes: 0.95, coverage_80_national_seats: 0.8,
+    coverage_95_national_seats: 0.95,
+  };
+  DATA.backtest.per_election[xssTag] = sampleElectionMetrics;
+  DATA.backtest.per_election[xssAttr] = sampleElectionMetrics;
+}
+
+// Attach hostile seat-dot and poll-pt elements to test showTip DOM attribute flows
 const badDot = document.createElement("circle");
 badDot.setAttribute("data-pid", xssTag);
 badDot.setAttribute("data-tier", xssTag);
@@ -250,15 +303,32 @@ badDot.setAttribute("data-idx", xssTag);
 badDot.setAttribute("data-tot", xssTag);
 document.getElementById("hemicycle-svg")._qsa = [badDot];
 
+const badPollPt = document.createElement("circle");
+badPollPt.setAttribute("data-date", xssTag);
+badPollPt.setAttribute("data-pollster", xssAttr);
+badPollPt.setAttribute("data-pid", xssTag);
+badPollPt.setAttribute("data-val", "0.33");
+badPollPt.setAttribute("data-cis", "1");
+document.getElementById("trend-svg")._qsa = [badPollPt];
+
 invalidateSolvedCache();
 refreshInteractiveScenarioViews();
 renderDistrictSelect();
 renderScenarioCards();
 renderInvestitureMcTable();
+renderTrendToggles();
+renderTrendChart();
+renderPollsterTable();
+renderBacktest();
+renderFreshnessAge();
+renderLiveStatusBadges();
 
-// Fire mouseenter on seat-dot and cartogram tiles to exercise showTip()
+// Fire mouseenter on seat-dot, trend poll point, and cartogram tiles to exercise showTip()
 for (const fn of (badDot.listeners.mouseenter || [])) {
   fn({ clientX: 100, clientY: 100 });
+}
+for (const fn of (badPollPt.listeners.mouseenter || [])) {
+  fn({ clientX: 110, clientY: 110 });
 }
 const grid = document.getElementById("cartogram-grid");
 for (const tile of grid.children) {
@@ -266,6 +336,35 @@ for (const tile of grid.children) {
     fn({ clientX: 120, clientY: 120 });
   }
 }
+
+// Confirm newly exercised sinks actually rendered escaped content and allowlisted grades
+const trendSvgHtml = document.getElementById("trend-svg").innerHTML;
+assert.ok(
+  trendSvgHtml.includes("&lt;img src=x"),
+  "renderTrendChart did not render poisoned poll point",
+);
+const pollsterTbodyHtml = document.querySelector("#pollster-table tbody").innerHTML;
+assert.ok(
+  pollsterTbodyHtml.includes("&lt;img src=x"),
+  "renderPollsterTable did not render poisoned pollster",
+);
+assert.ok(
+  !pollsterTbodyHtml.includes("evil-injected-class"),
+  "Unallowlisted grade CSS class leaked",
+);
+assert.ok(
+  pollsterTbodyHtml.includes('class="grade-pill grade-C"'),
+  "Invalid grade did not fall back to grade-C",
+);
+assert.ok(
+  pollsterTbodyHtml.includes('class="grade-pill grade-A"'),
+  "Legitimate grade-A pill should still render cleanly",
+);
+const btElecHtml = document.querySelector("#bt-elections-table tbody").innerHTML;
+assert.ok(
+  btElecHtml.includes("&lt;img src=x"),
+  "renderBacktest did not render poisoned per_election key",
+);
 
 for (const el of document._allEls) {
   const html = String(el.innerHTML || "");
