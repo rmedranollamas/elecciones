@@ -26,6 +26,12 @@ from elecciones.config import (
 from elecciones.ingest.wikipedia import load_national_polls
 from elecciones.schemas import BacktestSummary, ForecastBundle, SchemaValidationError
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
 
 def _extract_embedded_dashboard_json(html: str) -> dict[str, Any]:
     match = re.search(
@@ -92,14 +98,16 @@ def test_cli_help_formatting_has_no_ellipsis() -> None:
     runner = CliRunner()
     root_res = runner.invoke(app, ["--help"])
     assert root_res.exit_code == 0
-    assert "…" not in root_res.output
+    root_text = _strip_ansi(root_res.output)
+    assert "…" not in root_text
     for cmd in ("allocate", "fetch", "ratings", "backtest", "forecast", "dashboard", "run-all"):
-        assert cmd in root_res.output
+        assert cmd in root_text
 
     alloc_help = runner.invoke(app, ["allocate", "--help"])
     assert alloc_help.exit_code == 0
-    assert "…" not in alloc_help.output
-    assert "--no-quotients" in alloc_help.output
+    alloc_text = _strip_ansi(alloc_help.output)
+    assert "…" not in alloc_text
+    assert "--no-quotients" in alloc_text
 
 
 def test_cli_allocate_single_multi_stdin_no_quotients_and_errors(
@@ -140,7 +148,7 @@ def test_cli_allocate_single_multi_stdin_no_quotients_and_errors(
         input=json.dumps(single_payload),
     )
     assert res_stdin_table.exit_code == 0, res_stdin_table.output
-    norm_stdin = " ".join(res_stdin_table.output.split())
+    norm_stdin = " ".join(_strip_ansi(res_stdin_table.output).split())
     assert "LOREG Art. 163 Allocation (28)" in norm_stdin
     assert "Valid votes: 102000" in norm_stdin
 
@@ -170,7 +178,7 @@ def test_cli_allocate_single_multi_stdin_no_quotients_and_errors(
 
     res_batch_table = runner.invoke(app, ["allocate", "--input", str(batch_path)])
     assert res_batch_table.exit_code == 0, res_batch_table.output
-    norm_batch = " ".join(res_batch_table.output.split())
+    norm_batch = " ".join(_strip_ansi(res_batch_table.output).split())
     assert "National Congress Seats (2 districts)" in norm_batch
     assert "Total seats allocated: 2" in norm_batch
 
@@ -453,7 +461,7 @@ def test_cli_fetch_ratings_backtest_cache_and_run_all_paths(
     )
     res_fetch = runner.invoke(app, ["fetch", "--offline", "--cycle", "2026-11"])
     assert res_fetch.exit_code == 0, res_fetch.output
-    compact_fetch = re.sub(r"\s+", "", res_fetch.output.replace("│", ""))
+    compact_fetch = re.sub(r"\s+", "", _strip_ansi(res_fetch.output).replace("│", ""))
     assert "1/1matched(0flagged,0wiki-unmatched)" in compact_fetch
 
     # fetch blackout, post-election, and invalid cycle exits
@@ -616,7 +624,7 @@ def test_cli_fetch_ratings_backtest_cache_and_run_all_paths(
         ],
     )
     assert res_recal.exit_code == 0, res_recal.output
-    norm_recal = " ".join(res_recal.output.replace("│", " ").split())
+    norm_recal = " ".join(_strip_ansi(res_recal.output).replace("│", " ").split())
     assert "1/1 matched" in norm_recal
     assert "Running out-of-sample LOOCV calibration" in norm_recal
     assert "Pipeline complete" in norm_recal

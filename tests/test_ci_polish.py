@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -421,10 +422,12 @@ def test_cli_fetch_and_run_all_surface_brujula_warnings(
     monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(iso_root))
     runner = CliRunner()
 
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
     # 1. Real `fetch --offline --cycle 2026-11` surfaces real Brújula cache miss warning
     fetch_res = runner.invoke(app, ["fetch", "--offline", "--cycle", "2026-11"])
     assert fetch_res.exit_code == 0, fetch_res.output
-    norm_fetch = " ".join(fetch_res.output.replace("│", " ").split())
+    norm_fetch = " ".join(ansi_re.sub("", fetch_res.output).replace("│", " ").split())
     assert "Missing cached Brújula 29N JS file" in norm_fetch
 
     # 2. Real `run-all --offline --cycle 2026-11` reuses cached backtest & surfaces Brújula warning
@@ -444,7 +447,7 @@ def test_cli_fetch_and_run_all_surface_brujula_warnings(
         ],
     )
     assert run_29n_res.exit_code == 0, run_29n_res.output
-    norm_29n = " ".join(run_29n_res.output.split())
+    norm_29n = " ".join(ansi_re.sub("", run_29n_res.output).split())
     assert "Missing cached Brújula 29N JS file" in norm_29n
     assert "Reusing cached LOOCV calibration" in norm_29n
     assert bt_out.stat().st_mtime_ns == bt_stat_before.st_mtime_ns
@@ -456,7 +459,7 @@ def test_cli_fetch_and_run_all_surface_brujula_warnings(
         ["run-all", "--offline", "--cycle", "next", "--n-sims", "200", "--backtest-sims", "40"],
     )
     assert run_next_res.exit_code == 0, run_next_res.output
-    norm_next = " ".join(run_next_res.output.split())
+    norm_next = " ".join(ansi_re.sub("", run_next_res.output).split())
     assert "Next tracker: 0" in norm_next
     assert "Reusing cached LOOCV calibration" in norm_next
     assert "Pipeline complete" in norm_next
