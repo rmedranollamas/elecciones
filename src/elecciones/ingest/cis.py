@@ -168,6 +168,7 @@ def ensure_cis_3584_xlsx(
     *,
     offline: bool = False,
     raw_cache_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> Path:
     """Return local cached path for CIS #3584 XLSX, fetching from cis.es if needed."""
     cache_dir = raw_cache_dir or get_raw_cache_dir()
@@ -180,7 +181,7 @@ def ensure_cis_3584_xlsx(
         )
 
     download_url: str | None = None
-    with make_http_client(timeout=60.0) as client:
+    with make_http_client(timeout=60.0, transport=transport) as client:
         try:
             idx_bytes = stream_download_bytes(
                 client, CIS_AVANCE_INDEX_URL, max_bytes=10 * 1024 * 1024
@@ -745,6 +746,7 @@ def build_cis_3584_and_transfers(
     elections_dir: Path | None = None,
     national_2026_polls: Sequence[PollRecord] | None = None,
     write_files: bool = True,
+    transport: httpx.BaseTransport | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Parse CIS #3584, run national IPF de-biasing, and write snapshots."""
     meta_root = metadata_dir or get_metadata_dir()
@@ -773,7 +775,9 @@ def build_cis_3584_and_transfers(
 
     if rows_out is None or transfers is None:
         try:
-            xlsx_path = ensure_cis_3584_xlsx(offline=offline, raw_cache_dir=raw_cache_dir)
+            xlsx_path = ensure_cis_3584_xlsx(
+                offline=offline, raw_cache_dir=raw_cache_dir, transport=transport
+            )
         except FileNotFoundError:
             if offline and cis_csv.is_file() and tr_path.is_file():
                 return load_cis_3584_provincial(cis_csv), load_coalition_transfers(tr_path)

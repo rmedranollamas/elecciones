@@ -274,8 +274,17 @@ def _sanitize_latest_poll(latest: dict[str, Any] | None) -> dict[str, Any] | Non
     return out
 
 
+def _resolve_now_madrid(now: datetime | None = None) -> datetime:
+    """Return ``now`` coerced to timezone-aware ``Europe/Madrid`` time (or current time)."""
+    if now is None:
+        return datetime.now(MADRID_TZ)
+    return now.replace(tzinfo=MADRID_TZ) if now.tzinfo is None else now.astimezone(MADRID_TZ)
+
+
 def _build_freshness_context(
     meta_dict: dict[str, Any],
+    *,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Create human-readable Spanish freshness labels for the masthead bar."""
     raw_latest = meta_dict.get("latest_poll") or None
@@ -305,7 +314,7 @@ def _build_freshness_context(
         try:
             d_elec = date.fromisoformat(str(meta_dict.get("election_date", "")))
             d_as_of = date.fromisoformat(str(meta_dict.get("as_of_date", "")))
-            today_madrid = datetime.now(MADRID_TZ).date()
+            today_madrid = _resolve_now_madrid(now).date()
             ref_date = max(d_as_of, today_madrid)
             raw_days_left = (d_elec - ref_date).days
             days_left = raw_days_left if raw_days_left >= 0 else None
@@ -429,6 +438,7 @@ def build_dashboard_payload(
     ratings_rows: list[dict[str, Any]] | None = None,
     metadata_dir: Path | None = None,
     polls_dir: Path | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete validated payload embedded in ``docs/index.html``."""
     meta_root = metadata_dir or get_metadata_dir()
@@ -467,7 +477,7 @@ def build_dashboard_payload(
     meta_dict["tracker_mode"] = bool(eff_cycle == "next")
 
     # Ensure blackout flag and phase match live window cleanly regardless of snapshot build time
-    now_madrid = datetime.now(MADRID_TZ)
+    now_madrid = _resolve_now_madrid(now)
     live_blackout = bool(is_in_blackout_window(now_madrid, cycle=eff_cycle))
     meta_dict["live_blackout_active"] = live_blackout
     if eff_cycle == "next":
@@ -514,20 +524,23 @@ def generate_dashboard(
     output_path: Path | None = None,
     metadata_dir: Path | None = None,
     polls_dir: Path | None = None,
+    now: datetime | None = None,
+    bundle: ForecastBundle | None = None,
 ) -> Path:
     """Compile zero-backend interactive HTML editorial dashboard from forecast artifacts."""
-    if forecast_path is not None:
-        resolved_forecast = forecast_path
-    else:
-        tracker_json = get_forecast_output_path("next")
-        replay_json = get_forecast_output_path("2026-11")
-        resolved_forecast = tracker_json if tracker_json.is_file() else replay_json
-    if not resolved_forecast.is_file():
-        raise FileNotFoundError(
-            f"Forecast JSON not found at {resolved_forecast}; run `elecciones forecast` first."
-        )
+    if bundle is None:
+        if forecast_path is not None:
+            resolved_forecast = forecast_path
+        else:
+            tracker_json = get_forecast_output_path("next")
+            replay_json = get_forecast_output_path("2026-11")
+            resolved_forecast = tracker_json if tracker_json.is_file() else replay_json
+        if not resolved_forecast.is_file():
+            raise FileNotFoundError(
+                f"Forecast JSON not found at {resolved_forecast}; run `elecciones forecast` first."
+            )
 
-    bundle = ForecastBundle.load_json(resolved_forecast)
+        bundle = ForecastBundle.load_json(resolved_forecast)
 
     resolved_backtest = backtest_path or (get_outputs_dir() / "backtest_summary.json")
     backtest: BacktestSummary | None = None
@@ -549,9 +562,10 @@ def generate_dashboard(
         ratings_rows=ratings_rows,
         metadata_dir=metadata_dir,
         polls_dir=polls_dir,
+        now=now,
     )
     payload_json = _safe_json_for_html_script(payload)
-    freshness = _build_freshness_context(payload["metadata"])
+    freshness = _build_freshness_context(payload["metadata"], now=now)
 
     seats_map = bundle.national["seats"]
     vs_map = bundle.national["vote_shares"]

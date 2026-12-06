@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
 
 import numpy as np
 
@@ -378,5 +379,237 @@ def test_build_ipf_national_targets_preserves_explicit_upn_pp() -> None:
     assert abs(targets["PP"] - 0.30) < 1e-9
     assert abs(targets["UPN_PP"] - 0.004) < 1e-9
     assert abs(sum(targets.values()) - 0.99) < 1e-9
+
+
+def test_canon_regional_poll_party_sumar_subnational_splits() -> None:
+    from elecciones.models.provincial import _canon_regional_poll_party
+
+    full_mask = {
+        "PP": 1,
+        "UPN_PP": 1,
+        "PSOE": 1,
+        "FA": 1,
+        "COMPROMIS_FV": 1,
+        "UPC": 1,
+        "ARA_MES": 1,
+        "ADELANTE": 1,
+    }
+    # Valencia ("10"): SUMAR -> COMPROMIS_FV unless COMPROMIS_FV already explicit
+    no_exp = {
+        "has_explicit_fa": False,
+        "has_explicit_fv": False,
+        "has_explicit_adelante": False,
+        "has_explicit_upc": False,
+    }
+    assert _canon_regional_poll_party("SUMAR", "10", full_mask, **no_exp) == {
+        "COMPROMIS_FV": 0.90
+    }
+    assert _canon_regional_poll_party(
+        "SUMAR", "10", full_mask, **{**no_exp, "has_explicit_fv": True}
+    ) == {"FA": 0.82}
+
+    # Canarias ("05"): SUMAR -> UPC unless UPC explicit; NC -> UPC
+    assert _canon_regional_poll_party("SUMAR", "05", full_mask, **no_exp) == {"UPC": 0.85}
+    assert _canon_regional_poll_party("NC", "05", full_mask, **no_exp) == {"UPC": 1.0}
+
+    # Balears ("04"): SUMAR -> ARA_MES
+    assert _canon_regional_poll_party("SUMAR", "04", full_mask, **no_exp) == {"ARA_MES": 0.85}
+
+    # Andalucía ("01"): SUMAR -> FA + ADELANTE (or FA only if ADELANTE explicit)
+    assert _canon_regional_poll_party("SUMAR", "01", full_mask, **no_exp) == {
+        "FA": 0.62,
+        "ADELANTE": 0.25,
+    }
+    assert _canon_regional_poll_party(
+        "SUMAR", "01", full_mask, **{**no_exp, "has_explicit_adelante": True}
+    ) == {"FA": 0.62}
+
+    # Cataluña ("09") and general territory ("13")
+    assert _canon_regional_poll_party("SUMAR", "09", full_mask, **no_exp) == {"FA": 0.95}
+    assert _canon_regional_poll_party("SUMAR", "13", full_mask, **no_exp) == {"FA": 0.82}
+    assert (
+        _canon_regional_poll_party(
+            "SUMAR", "13", full_mask, **{**no_exp, "has_explicit_fa": True}
+        )
+        == {}
+    )
+
+
+def test_provincial_edge_cases_normalizers_fallbacks_and_tracker_csv(tmp_path: Path) -> None:
+    import csv
+
+    import pytest
+
+    from elecciones.config import get_elections_dir, get_metadata_dir
+    from elecciones.ingest import load_congress_results
+    from elecciones.models.provincial import (
+        _exact_normalize_row,
+        build_2026_composite_prior,
+        project_tracker_provinces,
+        shrink_provinces_with_cis_and_regional_polls,
+    )
+    from elecciones.schemas import SchemaValidationError, load_constituencies_catalog
+
+    # 1. _exact_normalize_row error & zero-sum uniform fallback
+    with pytest.raises(SchemaValidationError, match="blank_share"):
+        _exact_normalize_row(np.array([0.5, 0.5]), np.array([True, True]), 1.0)
+    with pytest.raises(SchemaValidationError, match="Zero active parties"):
+        _exact_normalize_row(np.array([0.5, 0.5]), np.array([False, False]), 0.01)
+    unif = _exact_normalize_row(np.array([0.0, 0.0, 9.0]), np.array([True, True, False]), 0.02)
+    assert np.allclose(unif, np.array([0.49, 0.49, 0.0]), atol=1e-12)
+
+    # 2. split_sumar_2023_share edge cases: <=0, Navarra 31, generic recips, empty active mask
+    transfers = load_coalition_transfers()
+    assert split_sumar_2023_share("28", "13", 0.0, {"FA": 1}, transfers) == {}
+    nav_split = split_sumar_2023_share(
+        "31", "15", 0.10, {"UPN_PP": 1, "FA": 1, "PODEMOS": 1, "PSOE": 1},
+        {"sumar_2023_split": {"general_territory": {"FA": 0.6, "PODEMOS": 0.2, "PP": 0.2}}},
+    )
+    assert abs(sum(nav_split.values()) - 0.10) < 1e-12
+    assert nav_split.get("UPN_PP", 0.0) > 0.0
+    gen_recip = split_sumar_2023_share(
+        "28", "13", 0.10, {"PSOE": 1, "PP": 1},
+        {"sumar_2023_split": {"general_territory": {"FA": 0.7, "PODEMOS": 0.3}}},
+    )
+    assert gen_recip == {"PSOE": pytest.approx(0.10)}
+    assert split_sumar_2023_share("28", "13", 0.10, {"PP": 0, "PSOE": 0}, transfers) == {}
+
+    # 3. build_2026_composite_prior with empty ep24 & cis_prov + regional_2024_2026 adjustment
+    consts = load_constituencies_catalog(get_metadata_dir() / "constituencies_2026.json")
+    parties = load_parties_catalog(get_metadata_dir() / "parties_2026.json")
+    c23 = {r.cpro: r for r in load_congress_results("2023-07", elections_dir=get_elections_dir())}
+    prior, blanks, turns, censo = build_2026_composite_prior(
+        consts,
+        parties,
+        c23_by_cpro=c23,
+        ep24_by_cpro={},
+        cis_prov={},
+        transfers=transfers,
+        reg_elec_ccaa={"12": {"BNG": 0.31}},
+        reg_elec_prov={"08": {"ERC": 0.21, "JUNTS": 0.22}},
+    )
+    assert prior.shape == (52, len(parties.party_ids()))
+    assert np.allclose(prior.sum(axis=1) + blanks, 1.0, atol=1e-9)
+    assert np.all(turns > 0.3) and np.all(censo > 0)
+
+    # 4. shrink_provinces_with_cis_and_regional_polls skips, wave dedup & partisan discount
+    from typing import Any
+
+    p_ids = parties.party_ids()
+    mask = np.array(parties.mask_matrix(), dtype=bool)
+    w_t = censo / float(censo.sum())
+    bad_cis: dict[str, dict[str, Any]] = {
+        "28": {"n_realized": 0, "debias_shares": {"PP": 0.4}},
+        "99": {"n_realized": 50},
+    }
+    as_of = date(2026, 11, 20)
+    reg_polls = [
+        # CCAA poll that gets skipped because a province poll from same wave exists in codauto "02"
+        RegionalPollRecord(
+            scope_type="ccaa",
+            scope_code="02",
+            pollster="Sigma Dos",
+            fieldwork_start=date(2026, 11, 14),
+            fieldwork_end=date(2026, 11, 16),
+            sample_size=1200,
+            party_shares={"PP": 0.35, "PSOE": 0.27, "VOX": 0.16},
+        ),
+        RegionalPollRecord(
+            scope_type="province",
+            scope_code="50",
+            pollster="Sigma Dos",
+            fieldwork_start=date(2026, 11, 14),
+            fieldwork_end=date(2026, 11, 16),
+            sample_size=800,
+            party_shares={"PP": 0.36, "PSOE": 0.28, "VOX": 0.15},
+        ),
+        # Unmapped-only province poll (zero party_den) & partisan internal pollster
+        RegionalPollRecord(
+            scope_type="province",
+            scope_code="52",
+            pollster="40dB",
+            fieldwork_start=date(2026, 11, 14),
+            fieldwork_end=date(2026, 11, 16),
+            sample_size=800,
+            party_shares={"UNLISTED_PARTY": 0.04},
+        ),
+        RegionalPollRecord(
+            scope_type="province",
+            scope_code="28",
+            pollster="PP",
+            fieldwork_start=date(2026, 11, 14),
+            fieldwork_end=date(2026, 11, 16),
+            sample_size=1000,
+            party_shares={"PP": 0.45, "PSOE": 0.25},
+        ),
+        RegionalPollRecord(
+            scope_type="ccaa",
+            scope_code="17",
+            pollster="GAD3",
+            fieldwork_start=date(2026, 11, 14),
+            fieldwork_end=date(2026, 11, 16),
+            sample_size=800,
+            party_shares={"UNLISTED_PARTY": 0.04},
+        ),
+    ]
+    shrunk, cis_w, reg_w = shrink_provinces_with_cis_and_regional_polls(
+        prior,
+        mask,
+        blanks,
+        w_t,
+        p_ids,
+        consts,
+        as_of,
+        cis_prov=bad_cis,
+        regional_polls=reg_polls,
+    )
+    assert np.all(cis_w == 0.0)
+    assert reg_w[49] > 0.0  # Zaragoza ("50") updated
+    assert np.allclose(shrunk.sum(axis=1) + blanks, 1.0, atol=1e-9)
+
+    # 5. project_tracker_provinces reads regional_tracker.csv when regional_polls=None
+    polls_dir = tmp_path / "polls"
+    polls_dir.mkdir()
+    reg_tr_csv = polls_dir / "regional_tracker.csv"
+    cols = [
+        "scope_type", "scope_code", "pollster", "media", "fieldwork_start",
+        "fieldwork_end", "pub_date", "sample_size", "is_cis", "PP", "PSOE", "VOX",
+    ]
+    with reg_tr_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols)
+        w.writeheader()
+        w.writerow(
+            {
+                "scope_type": "province",
+                "scope_code": "28",
+                "pollster": "40dB",
+                "media": "El País",
+                "fieldwork_start": "2026-12-01",
+                "fieldwork_end": "2026-12-03",
+                "pub_date": "2026-12-04",
+                "sample_size": "2000",
+                "is_cis": "false",
+                "PP": "46.0",
+                "PSOE": "22.0",
+                "VOX": "15.0",
+            }
+        )
+    proj_tr = project_tracker_provinces(
+        {"PP": 0.33, "PSOE": 0.27, "VOX": 0.16, "FA": 0.06},
+        date(2026, 12, 5),
+        polls_dir=polls_dir,
+        regional_polls=None,
+    )
+    assert proj_tr.districts["28"].regional_poll_weight > 0.0
+
+    # 6. project_historical_provinces 2015-12 with regional parties omitted from stage1_mean
+    proj_15 = project_historical_provinces(
+        "2015-12",
+        {"PP": 0.29, "PSOE": 0.22, "PODEMOS": 0.14, "CS": 0.14},
+        date(2015, 12, 19),
+    )
+    assert proj_15.districts["46"].final_shares["PODEMOS"] > 0.10
+    assert proj_15.districts["08"].final_shares["ERC"] > 0.05
+
 
 

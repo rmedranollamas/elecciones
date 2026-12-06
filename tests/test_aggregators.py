@@ -385,11 +385,11 @@ def test_pollster_ratings_2026_weighting_and_signed_bias_preservation() -> None:
 
     # 1-poll newcomers must stay shrunk toward anchor below Grade-A multi-election houses
     assert by_post["40dB"].grade == "A"
-    if "Convergent Opinion" in by_post:
-        co = by_post["Convergent Opinion"]
-        assert co.grade in {"B", "C"}
-        assert co.shrunk_mae > 1.35
-        assert co.grade_weight < by_post["40dB"].grade_weight
+    assert "Convergent Opinion" in by_post
+    co = by_post["Convergent Opinion"]
+    assert co.grade in {"B", "C"}
+    assert co.shrunk_mae > 1.35
+    assert co.grade_weight < by_post["40dB"].grade_weight
 
 
 def test_tracker_next_cycle_nowcast_with_anchor_and_dec_poll() -> None:
@@ -453,5 +453,197 @@ def test_tracker_next_cycle_nowcast_with_anchor_and_dec_poll() -> None:
     assert bundle.trend_series["dates"][0] >= "2026-11-29"
     ens_blank = bundle.national["stage1_comparison"]["ensemble"]["blank_share"]
     assert abs(ens_blank - expected_blank) < 0.001
+
+
+def test_state_space_pre2024_sumar_and_fa_fv_composite_posterior_shifts() -> None:
+    tracked = ("PP", "PSOE", "VOX", "FA", "COMPROMIS_FV", "PODEMOS", "ADELANTE")
+
+    def _make_pre24(sumar_v: float, *, include_podemos: bool = False) -> list[PollRecord]:
+        shares_base = {"PP": 0.34, "PSOE": 0.28, "VOX": 0.12, "SUMAR": sumar_v}
+        if include_podemos:
+            shares_base["PODEMOS"] = 0.03
+        return [
+            PollRecord(
+                election_id="2026-11",
+                pollster=pol,
+                media="TestMedia",
+                fieldwork_start=date(2023, 10, 1 + i * 3),
+                fieldwork_end=date(2023, 10, 3 + i * 3),
+                pub_date=date(2023, 10, 4 + i * 3),
+                sample_size=1500,
+                party_shares=dict(shares_base),
+            )
+            for i, pol in enumerate(("HouseA", "HouseB", "HouseC", "HouseD"))
+        ]
+
+    ss_low = smooth_state_space(
+        _make_pre24(0.06),
+        as_of=date(2023, 10, 25),
+        tracked_parties=tracked,
+    )
+    ss_high = smooth_state_space(
+        _make_pre24(0.18),
+        as_of=date(2023, 10, 25),
+        tracked_parties=tracked,
+    )
+    sumar_bloc = ("FA", "COMPROMIS_FV", "PODEMOS", "ADELANTE")
+    bloc_low = sum(ss_low.mean_shares[p] for p in sumar_bloc)
+    bloc_high = sum(ss_high.mean_shares[p] for p in sumar_bloc)
+    assert bloc_high > bloc_low + 0.06
+    assert abs(sum(ss_high.mean_shares.values()) + ss_high.blank_share - 1.0) < 1e-9
+
+    # When pre-2024 poll explicitly separates PODEMOS, SUMAR must NOT inflate PODEMOS
+    ss_sep_pod = smooth_state_space(
+        _make_pre24(0.16, include_podemos=True),
+        as_of=date(2023, 10, 25),
+        tracked_parties=tracked,
+    )
+    assert ss_sep_pod.mean_shares["PODEMOS"] < 0.045
+    assert ss_sep_pod.mean_shares["FA"] + ss_sep_pod.mean_shares["COMPROMIS_FV"] > 0.08
+
+    # Combined FA_FV observations shift FA + COMPROMIS_FV posterior proportionally
+    def _make_fa_fv(fafv_v: float) -> list[PollRecord]:
+        return [
+            PollRecord(
+                election_id="2026-11",
+                pollster=pol,
+                media="TestMedia",
+                fieldwork_start=date(2025, 3, 1 + i * 3),
+                fieldwork_end=date(2025, 3, 3 + i * 3),
+                pub_date=date(2025, 3, 4 + i * 3),
+                sample_size=1500,
+                party_shares={"PP": 0.33, "PSOE": 0.28, "VOX": 0.14, "FA_FV": fafv_v},
+            )
+            for i, pol in enumerate(("HouseA", "HouseB", "HouseC"))
+        ]
+
+    ss_fv_lo = smooth_state_space(
+        _make_fa_fv(0.04), as_of=date(2025, 3, 20), tracked_parties=tracked
+    )
+    ss_fv_hi = smooth_state_space(
+        _make_fa_fv(0.12), as_of=date(2025, 3, 20), tracked_parties=tracked
+    )
+    assert (ss_fv_hi.mean_shares["FA"] + ss_fv_hi.mean_shares["COMPROMIS_FV"]) > (
+        ss_fv_lo.mean_shares["FA"] + ss_fv_lo.mean_shares["COMPROMIS_FV"] + 0.04
+    )
+
+
+def test_kernel_aggregator_edge_cases_and_fallbacks() -> None:
+    import pytest
+
+    from elecciones.config import ELECTION_DATE_2026, HISTORICAL_ELECTION_DATES
+    from elecciones.models.kernel_aggregator import (
+        _local_trend_matrix,
+        filter_polls_as_of,
+        infer_fa_fv_split,
+        resolve_target_election_date,
+    )
+
+    # 1. resolve_target_election_date branches
+    today_res = resolve_target_election_date("next", as_of=None)
+    assert today_res >= date(2026, 1, 1)
+    assert resolve_target_election_date("2026-11") == ELECTION_DATE_2026
+    assert resolve_target_election_date("2023-07") == HISTORICAL_ELECTION_DATES["2023-07"]
+    with pytest.raises(ValueError, match="Unknown election_id"):
+        resolve_target_election_date("1999-01")
+
+    # 2. filter_polls_as_of excludes benchmark rows and unpublished future pub_date
+    p_bench = _make_poll("2023 general election", date(2026, 11, 1), date(2026, 11, 2), {"PP": 0.3})
+    p_unpub = PollRecord(
+        election_id="2026-11",
+        pollster="40dB",
+        media="Test",
+        fieldwork_start=date(2026, 11, 1),
+        fieldwork_end=date(2026, 11, 2),
+        pub_date=date(2026, 11, 20),
+        sample_size=1000,
+        party_shares={"PP": 0.31},
+    )
+    p_ok = _make_poll("40dB", date(2026, 11, 1), date(2026, 11, 2), {"PP": 0.31})
+    filtered = filter_polls_as_of([p_bench, p_unpub, p_ok], date(2026, 11, 10))
+    assert filtered == [p_ok]
+
+    # 3. extract_poll_party_matrix with post-2023 SUMAR + explicit COMPROMIS_FV -> FA only
+    p_sumar_explicit_fv = _make_poll(
+        "40dB",
+        date(2026, 11, 1),
+        date(2026, 11, 3),
+        {"PP": 0.31, "SUMAR": 0.06, "COMPROMIS_FV": 0.015},
+    )
+    y_fv, m_fv = extract_poll_party_matrix(
+        [p_sumar_explicit_fv], ("PP", "FA", "COMPROMIS_FV"), date(2026, 11, 5)
+    )
+    assert bool(m_fv[0, 1]) and bool(m_fv[0, 2])
+    assert y_fv[0, 1] == pytest.approx(0.06)
+    assert y_fv[0, 2] == pytest.approx(0.015)
+
+    # infer_fa_fv_split ignores CIS and falls back to 0.825 when no non-CIS poll has both
+    cis_both = _make_poll(
+        "CIS",
+        date(2026, 11, 1),
+        date(2026, 11, 2),
+        {"FA": 0.05, "COMPROMIS_FV": 0.02},
+        is_cis=True,
+    )
+    assert infer_fa_fv_split([cis_both], date(2026, 11, 5)) == pytest.approx(0.825)
+
+    # 4. _local_trend_matrix global LOO fallback when polls are separated by >200 days
+    # and when a pollster has zero out-of-house polls
+    mid_ord = np.array(
+        [
+            date(2025, 1, 1).toordinal(),
+            date(2026, 11, 1).toordinal(),
+            date(2026, 11, 2).toordinal(),
+        ],
+        dtype=np.float64,
+    )
+    w_vec = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+    y_mat = np.array([[0.30, 0.25], [0.35, 0.28], [0.37, 0.29]], dtype=np.float64)
+    obs = np.array([[True, True], [True, False], [True, False]], dtype=bool)
+    pol_idx = np.array([0, 1, 1], dtype=np.int32)
+    trend = _local_trend_matrix(mid_ord, w_vec, y_mat, obs, 12.0, pol_idx)
+    # Row 0 (pol 0) has Gaussian kernel weight ~0 to 2026 rows -> global LOO (0.36)
+    assert trend[0, 0] == pytest.approx(0.36)
+    # Col 1 is only observed by pol 0 -> zero LOO weight -> global_mean (0.25)
+    assert trend[0, 1] == pytest.approx(0.25)
+
+    # 5. estimate_house_effects empty & zero-weight & short tracker mode
+    he_empty, ref_empty = estimate_house_effects(
+        [], np.zeros(0), np.zeros((0, 2)), np.zeros((0, 2), dtype=bool), ("PP", "PSOE")
+    )
+    assert he_empty == {} and ref_empty == ()
+
+    he_short, ref_short = estimate_house_effects(
+        [p_ok],
+        np.array([1.0]),
+        np.array([[0.31, 0.28]]),
+        np.array([[True, False]]),
+        ("PP", "PSOE"),
+        center_house_effects=False,
+    )
+    assert he_short == {"40dB": {"PP": 0.0, "PSOE": 0.0}}
+    assert ref_short == ("40dB",)
+
+    # 6. aggregate_kernel empty polls, short <=30d window, unobserved party & OTROS
+    with pytest.raises(ValueError, match="No polls available"):
+        aggregate_kernel([], date(2026, 11, 20))
+
+    res_short = aggregate_kernel(
+        [p_ok],
+        date(2026, 11, 10),
+        tracked_parties=("PP", "PSOE", "OTROS"),
+        trend_days=10,
+    )
+    assert len(res_short.trend_series["dates"]) == 11
+    assert res_short.mean_shares["PSOE"] == 0.0
+    assert abs(sum(res_short.mean_shares.values()) + res_short.blank_share - 1.0) < 1e-9
+
+    # date.min guard on trend_start when trend_days exceeds as_of ordinal
+    p_early = _make_poll("40dB", date(1, 1, 1), date(1, 1, 2), {"PP": 0.32, "PSOE": 0.28})
+    res_early = aggregate_kernel(
+        [p_early], date(1, 1, 5), tracked_parties=("PP", "PSOE"), trend_days=100
+    )
+    assert res_early.trend_series["dates"][0] == "0001-01-01"
+
 
 

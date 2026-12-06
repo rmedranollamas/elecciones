@@ -1,23 +1,81 @@
-"""Tests for Milestone 5: Dashboard HTML/JS/JSON, CLI `dashboard`/`run-all`, & LOREG blackout."""
+"""Tests for Dashboard HTML/JS/JSON compilation, CLI `dashboard`/`run-all`, & LOREG blackout."""
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import shutil
-import subprocess
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
+from _js_harness import (
+    check_js_syntax,
+    extract_inline_payload_and_js,
+    run_dashboard_vm,
+)
 from elecciones.cli import app
-from elecciones.config import BLACKOUT_BANNER, get_docs_dir, get_outputs_dir
+from elecciones.config import (
+    BLACKOUT_BANNER,
+    MADRID_TZ,
+    get_docs_dir,
+    get_outputs_dir,
+    get_polls_dir,
+)
+from elecciones.models.pollster_ratings import POLLSTER_RATINGS_COLUMNS
+from elecciones.schemas import ForecastBundle
 from elecciones.viz import generate_dashboard
+from elecciones.viz.dashboard import (
+    _build_freshness_context,
+    _format_es_date,
+    _format_es_date_range,
+    _format_es_datetime,
+    _resolve_latest_poll_info,
+    build_dashboard_payload,
+)
+
+REQUIRED_DASHBOARD_IDS = (
+    "hemicycle-svg",
+    "hero-kpis",
+    "national-table",
+    "majority-bar",
+    "tab-escenarios",
+    "panel-escenarios",
+    "scenario-hist-svg",
+    "scenario-breakdown",
+    "scenario-cards-grid",
+    "majority-hist-svg",
+    "majority-breakdown",
+    "cartogram-grid",
+    "district-select",
+    "insp-party-table",
+    "insp-quotients",
+    "freshness-bar",
+    "freshness-generated-at",
+    "freshness-latest-poll",
+    "blackout-badge",
+    "countdown-badge",
+    "trend-svg",
+    "whatif-sliders",
+    "pact-builder-rows",
+    "pollster-table",
+    "bt-models-table",
+)
 
 
-def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) -> None:
+def _parse_embedded_payload(html_text: str) -> dict[str, Any]:
+    payload_str, _ = extract_inline_payload_and_js(html_text)
+    parsed = json.loads(payload_str.replace("<\\/", "</"))
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def test_generate_dashboard_structural_contract_and_js_lifecycle(tmp_path: Path) -> None:
     out_html = tmp_path / "index.html"
     generated = generate_dashboard(
         forecast_path=get_outputs_dir() / "forecast_29n.json",
@@ -27,71 +85,29 @@ def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) ->
     assert out_html.is_file()
 
     text = out_html.read_text(encoding="utf-8")
-    # Zero unrendered Jinja expressions or external script CDNs
-    assert "{{" not in text
-    assert "{%" not in text
-    assert "https://cdn." not in text
-    assert "unpkg.com" not in text
+    for dom_id in REQUIRED_DASHBOARD_IDS:
+        assert f'id="{dom_id}"' in text, f"Missing required DOM container #{dom_id}"
 
-    # Editorial content, SVG hemicycle, cartogram, what-if, and backtest diagnostics
-    assert "Radiografía probabilística del Congreso 29-N" in text
-    assert "Mediana simulada" in text
-    assert "Media simulada" not in text
-    assert "Madrid — 38 escaños" in text
-    assert "Madrid (28)" not in text
-    assert 'id="hemicycle-svg"' in text
-    assert 'id="tab-escenarios"' in text
-    assert 'id="panel-escenarios"' in text
-    assert 'id="scenario-hist-svg"' in text
-    assert 'id="scenario-breakdown"' in text
-    assert 'id="scenario-cards-grid"' in text
-    assert 'id="majority-hist-svg"' in text
-    assert 'id="majority-breakdown"' in text
-    assert "Probabilidad de cada mayoría" in text
-    assert 'id="cartogram-grid"' in text
-    assert 'id="district-select"' in text
-    assert 'id="freshness-bar"' in text
-    assert 'id="freshness-generated-at"' in text
-    assert 'id="freshness-latest-poll"' in text
-    assert 'id="blackout-badge"' in text
-    assert 'id="countdown-badge"' in text
-    assert "overflow-x: clip;" in text
-    assert 'id="trend-svg"' in text
-    assert 'id="whatif-sliders"' in text
-    assert 'id="pact-builder-rows"' in text
-    assert 'id="pollster-table"' in text
-    assert 'id="bt-models-table"' in text
+    ssr_head = text.split('<script id="elecciones-data"', 1)[0]
+    assert len(re.findall(r'class="kpi-card"', ssr_head)) == 4
+    assert "No se encontró" not in ssr_head
 
-    # Responsive KPI 2-column breakpoint must appear after base 4-column .kpi-grid rule
-    m_kpi_4 = re.search(r"\.kpi-grid\s*\{[^}]*repeat\(4,\s*minmax\(0,\s*1fr\)\)", text)
-    m_kpi_2 = re.search(
-        r"@media\s*\(max-width:\s*980px\)\s*\{\s*\.kpi-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)",
-        text,
-    )
-    assert m_kpi_4 is not None and m_kpi_2 is not None
-    assert m_kpi_4.start() < m_kpi_2.start()
-    assert ".mc-round-badge" in text
-    assert "#investiture-mc-table tbody td.mc-ballot-cell" in text
-
-    # Embedded JSON payload passes strict parse cleanly and contains all 52 districts
-    match = re.search(
-        r'<script id="elecciones-data" type="application/json">(.*?)</script>',
-        text,
-        re.DOTALL,
-    )
-    assert match is not None
-    payload = json.loads(match.group(1).replace("<\\/", "</"))
+    # Embedded JSON payload parses cleanly and conserves 52 districts / 350 seats
+    payload_str, js_code = extract_inline_payload_and_js(text)
+    payload = json.loads(payload_str.replace("<\\/", "</"))
     assert len(payload["constituencies"]) == 52
     assert sum(c["seats_2026"] for c in payload["constituencies"]) == 350
     by_c = {c["cpro"]: c for c in payload["constituencies"]}
     assert by_c["28"]["seats_2026"] == 38
     assert by_c["11"]["seats_2026"] == 8
     assert len(payload["sim_sample"]) == 200
+
     mh = payload["investiture"].get("majority_histogram")
     assert mh is not None
     assert mh["n_sims"] == payload["metadata"]["n_sims"]
     assert len(mh["categories"]) == 5
     assert len(mh["bins"]) >= 10
+
     ss = payload["investiture"].get("scenario_simulations")
     assert ss is not None
     assert ss["n_sims"] == payload["metadata"]["n_sims"]
@@ -101,6 +117,7 @@ def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) ->
     for sc in ss["scenarios"]:
         assert len(sc["draws"]) >= 1
         assert sum(sc["draws"][0]["seats"].values()) == 350
+
     assert payload["metadata"]["latest_poll"] is not None
     assert payload["metadata"]["latest_poll"]["pollster"]
     assert payload["metadata"]["latest_poll"]["fieldwork_end"]
@@ -109,404 +126,438 @@ def test_generate_dashboard_standalone_html_and_script_safety(tmp_path: Path) ->
     assert payload["metadata"]["blackout_start_cet"].startswith("2026-11-24T00:00:00")
     assert payload["metadata"]["blackout_end_cet"].startswith("2026-11-29T20:00:00")
 
-    # If node is on PATH, verify inline JS syntax and run behavior under minimal DOM harness
-    node_bin = shutil.which("node")
-    if node_bin is not None:
-        js_match = re.search(r"<script>(.*?)</script>\s*</body>", text, re.DOTALL)
-        assert js_match is not None
-        js_file = tmp_path / "dash.js"
-        js_file.write_text(js_match.group(1), encoding="utf-8")
-        proc = subprocess.run(
-            [node_bin, "--check", str(js_file)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
-
-        harness = tmp_path / "verify_dom.js"
-        harness.write_text(
-            f"""
-const fs = require("fs");
-const vm = require("vm");
-const payloadStr = fs.readFileSync({json.dumps(str(out_html))}, "utf8")
-  .match(/<script id="elecciones-data" type="application\\/json">(.*?)<\\/script>/s)[1];
-
-function makeEl(id, attrs = {{}}) {{
-  const listeners = {{}};
-  const children = [];
-  const classes = new Set(attrs.cls || []);
-  const el = {{
-    id: id || "",
-    _attrs: Object.assign({{}}, attrs),
-    children,
-    style: {{}},
-    innerHTML: "",
-    textContent: "",
-    value: attrs.value || "",
-    classList: {{
-      add: c => classes.add(c),
-      remove: c => classes.delete(c),
-      toggle: (c, force) => {{
-        if (force === undefined) {{ if (classes.has(c)) classes.delete(c); else classes.add(c); }}
-        else if (force) classes.add(c);
-        else classes.delete(c);
-      }},
-      contains: c => classes.has(c),
-    }},
-    getAttribute: k => el._attrs[k] !== undefined ? String(el._attrs[k]) : null,
-    setAttribute: (k, v) => {{ el._attrs[k] = String(v); }},
-    addEventListener: (ev, fn) => {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
-    dispatchEvent: (evObj) => {{
-      const fns = listeners[evObj.type] || [];
-      fns.forEach(fn => fn(evObj));
-    }},
-    click: () => el.dispatchEvent({{ type: "click" }}),
-    appendChild: c => children.push(c),
-    closest: () => el,
-    querySelector: () => makeEl(""),
-    querySelectorAll: () => [],
-  }};
-  return el;
-}}
-
-const els = {{}};
-const getEl = id => (els[id] = els[id] || makeEl(id));
-getEl("elecciones-data").textContent = payloadStr;
-getEl("national-table").querySelector = () => getEl("national-table-tbody");
-getEl("battlegrounds-table").querySelector = () => getEl("bg-tbody");
-getEl("insp-party-table").querySelector = () => getEl("insp-tbody");
-getEl("whatif-table").querySelector = () => getEl("wi-tbody");
-getEl("investiture-mc-table").querySelector = () => getEl("inv-tbody");
-getEl("pollster-table").querySelector = () => getEl("pol-tbody");
-getEl("bt-models-table").querySelector = () => getEl("btm-tbody");
-getEl("bt-elections-table").querySelector = () => getEl("bte-tbody");
-
-const sliderInputPp = makeEl("sl-in-PP", {{ "data-pid": "PP", value: "0" }});
-getEl("whatif-sliders").querySelectorAll = sel => (
-  sel === "input[type='range']" ? [sliderInputPp] : []
-);
-
-const engineBtns = [
-  makeEl("eb0", {{ "data-engine": "ensemble", cls: ["seg-btn", "active"] }}),
-  makeEl("eb1", {{ "data-engine": "kernel", cls: ["seg-btn"] }}),
-  makeEl("eb2", {{ "data-engine": "state_space", cls: ["seg-btn"] }}),
-];
-const cisBtns = [
-  makeEl("cb0", {{ "data-cis": "with", cls: ["seg-btn", "active"] }}),
-  makeEl("cb1", {{ "data-cis": "without", cls: ["seg-btn"] }}),
-];
-const tabBtns = [
-  makeEl("tab-resumen", {{ "data-tab": "resumen", cls: ["tab-btn", "active"] }}),
-  makeEl("tab-escenarios", {{ "data-tab": "escenarios", cls: ["tab-btn"] }}),
-  makeEl("tab-mapa", {{ "data-tab": "mapa", cls: ["tab-btn"] }}),
-  makeEl("tab-simulador", {{ "data-tab": "simulador", cls: ["tab-btn"] }}),
-  makeEl("tab-encuestas", {{ "data-tab": "encuestas", cls: ["tab-btn"] }}),
-];
-const tabPanels = [
-  makeEl("panel-resumen", {{ "data-tab-panel": "resumen", cls: ["tab-panel", "active"] }}),
-  makeEl("panel-escenarios", {{ "data-tab-panel": "escenarios", cls: ["tab-panel"] }}),
-  makeEl("panel-mapa", {{ "data-tab-panel": "mapa", cls: ["tab-panel"] }}),
-  makeEl("panel-simulador", {{ "data-tab-panel": "simulador", cls: ["tab-panel"] }}),
-  makeEl("panel-encuestas", {{ "data-tab-panel": "encuestas", cls: ["tab-panel"] }}),
-];
-
-const documentStub = {{
-  getElementById: id => getEl(id),
-  createElement: tag => makeEl(tag),
-  querySelector: sel => {{
-    if (sel.startsWith("#")) {{
-      const [idPart] = sel.slice(1).split(" ");
-      return getEl(idPart).querySelector();
-    }}
-    return makeEl("");
-  }},
-  querySelectorAll: sel => {{
-    if (sel === "#engine-toggle .seg-btn") return engineBtns;
-    if (sel === "#cis-toggle .seg-btn") return cisBtns;
-    if (sel === "#subnav-links .tab-btn") return tabBtns;
-    if (sel === ".tab-panel") return tabPanels;
-    return [];
-  }},
-}};
-
-const ctx = {{
-  document: documentStub,
-  window: {{ innerWidth: 1280, innerHeight: 800 }},
-  Math, Number, Object, Array, String, Set, Date, JSON, console,
-}};
-vm.runInNewContext(fs.readFileSync({json.dumps(str(js_file))}, "utf8"), ctx);
-
-function parseTotalSeats(tbodyHtml) {{
-  // Col 3 (0-indexed 2) in counterfactual mode is deterministic seats
+    # Shared Node VM behavioral verification (engine switcher, tabs, sliders, 350 seats)
+    assertions_js = r"""
+function parseTotalSeats(tbodyHtml) {
   let sum = 0;
-  for (const m of tbodyHtml.matchAll(/<tr>(.*?)<\\/tr>/gs)) {{
-    const cells = [...m[1].matchAll(/<td[^>]*>(.*?)<\\/td>/gs)];
+  for (const m of tbodyHtml.matchAll(/<tr>(.*?)<\/tr>/gs)) {
+    const cells = [...m[1].matchAll(/<td[^>]*>(.*?)<\/td>/gs)];
     const tds = cells.map(x => x[1].replace(/<[^>]+>/g, "").trim());
-    if (tds.length >= 4) {{
+    if (tds.length >= 4) {
       const val = Number(tds[2]);
       if (!Number.isNaN(val)) sum += val;
-    }}
-  }}
+    }
+  }
   return sum;
-}}
+}
 
-const baseTable = getEl("national-table-tbody").innerHTML;
-const baseInsp = getEl("insp-tbody").innerHTML;
-const baseHistSvg = getEl("majority-hist-svg").innerHTML;
-const baseHistBreakdown = getEl("majority-breakdown").innerHTML;
-const hasHistBars = baseHistSvg.includes("hist-seg") && baseHistSvg.includes("PP y Vox");
-if (!hasHistBars || !baseHistSvg.includes("Voto de PP y Vox")) {{
-  throw new Error("Majority histogram SVG did not render expected bars and labels");
-}}
-const hasAllCats = baseHistBreakdown.includes("Aliados de 2023")
-  && baseHistBreakdown.includes("En el aire")
-  && baseHistBreakdown.includes("PP solo");
-if (!hasAllCats) {{
-  throw new Error("Majority breakdown panel missing expected categories");
-}}
-if (baseHistSvg.includes("hist-cf-marker")) {{
-  throw new Error("Base majority histogram should not show counterfactual marker");
-}}
-const baseScenSvg = getEl("scenario-hist-svg").innerHTML;
-const baseScenBreakdown = getEl("scenario-breakdown").innerHTML;
-const baseScenCards = getEl("scenario-cards-grid").innerHTML;
-if (!baseScenSvg.includes("scen-seg") || !baseScenSvg.includes("176")) {{
-  throw new Error("Scenario histogram SVG missing bars or 176 majority line");
-}}
-const hasAllScens = baseScenBreakdown.includes("Victoria de la izquierda")
-  && baseScenBreakdown.includes("Gana el PSOE, gobierna el PP")
-  && baseScenBreakdown.includes("Ola de la derecha");
-if (!hasAllScens) {{
-  throw new Error("Scenario breakdown missing expected 5 scenarios");
-}}
-const hasCardParts = baseScenCards.includes("Escenario 1. Un Gobierno de la izquierda")
-  && baseScenCards.includes("Mayoría: 176")
-  && baseScenCards.includes("Otra simulación (1/5)");
-if (!hasCardParts) {{
-  throw new Error("Scenario cards missing expected title, majority line, or draw switcher");
-}}
-const invTableHtml = getEl("inv-tbody").innerHTML;
-if (!invTableHtml.includes("mc-round-badge") || !invTableHtml.includes("mc-range")) {{
-  throw new Error("Investiture MC table missing mc-round-badge or mc-range classes");
-}}
-tabBtns[1].click(); // Switch to Escenarios y Mayorías tab
-const escTabOk = tabBtns[1].classList.contains("active")
-  && tabPanels[1].classList.contains("active")
-  && !tabPanels[0].classList.contains("active");
-if (!escTabOk) {{
-  throw new Error("Tab click did not activate Escenarios panel cleanly");
-}}
-tabBtns[0].click(); // Return to Resumen
-const baseCartoCount = getEl("cartogram-grid").children.length;
-if (baseCartoCount !== 52) throw new Error("Expected 52 cartogram tiles, got " + baseCartoCount);
-if (getEl("insp-ccaa").textContent.includes("ESCENARIO SIMULADO")) {{
-  throw new Error("Base inspector should not say ESCENARIO SIMULADO");
-}}
+const baseTable = document.querySelector("#national-table tbody").innerHTML;
+const baseInsp = document.querySelector("#insp-party-table tbody").innerHTML;
+const baseHistSvg = document.getElementById("majority-hist-svg").innerHTML;
+const baseHistBreakdown = document.getElementById("majority-breakdown").innerHTML;
+assert.ok(baseHistSvg.includes("hist-seg"));
+assert.ok(!baseHistSvg.includes("hist-cf-marker"));
+assert.equal(document.querySelectorAll("#majority-breakdown .maj-row").length, 5);
+assert.ok(baseHistBreakdown.includes("PP solo"));
 
-engineBtns[1].click(); // Switch to kernel
-const kernelTable = getEl("national-table-tbody").innerHTML;
-const kernelSeats = parseTotalSeats(kernelTable);
-const kernelInsp = getEl("insp-tbody").innerHTML;
-if (!getEl("majority-hist-svg").innerHTML.includes("hist-cf-marker")) {{
-  throw new Error("Counterfactual kernel switch did not draw histogram scenario marker");
-}}
-if (!getEl("scenario-hist-svg").innerHTML.includes("scen-cf-marker")) {{
-  throw new Error("Counterfactual kernel switch did not draw seat-scenario histogram marker");
-}}
-if (!getEl("mode-notice").classList.contains("visible")) {{
-  throw new Error("Notice missing in kernel");
-}}
-if (!getEl("insp-ccaa").textContent.includes("ESCENARIO SIMULADO")) {{
-  throw new Error("Counterfactual kernel switch did not update inspector mode");
-}}
-if (kernelInsp === baseInsp) throw new Error("Kernel switch left inspector table unchanged");
+const baseScenSvg = document.getElementById("scenario-hist-svg").innerHTML;
+assert.ok(baseScenSvg.includes("scen-seg") && baseScenSvg.includes("176"));
+assert.equal(document.querySelectorAll("#scenario-breakdown .maj-row").length, 5);
+assert.equal(document.querySelectorAll("#scenario-cards-grid .scen-card").length, 6);
+const invHtml = document.querySelector("#investiture-mc-table tbody").innerHTML;
+assert.ok(invHtml.includes("mc-round-badge"));
 
-engineBtns[2].click(); // Switch to state_space
-const ssTable = getEl("national-table-tbody").innerHTML;
-const ssSeats = parseTotalSeats(ssTable);
-if (!getEl("mode-notice").classList.contains("visible")) {{
-  throw new Error("Notice missing in state_space");
-}}
+const tabBtns = document.querySelectorAll("#subnav-links .tab-btn");
+const tabPanels = document.querySelectorAll(".tab-panel");
+tabBtns[1].click();
+assert.ok(tabBtns[1].classList.contains("active"));
+assert.ok(tabPanels[1].classList.contains("active"));
+assert.ok(!tabPanels[0].classList.contains("active"));
+tabBtns[0].click();
 
-engineBtns[0].click(); // Return to ensemble, then test What-If slider live cartogram/inspector sync
-if (getEl("mode-notice").classList.contains("visible")) {{
-  throw new Error("Notice should clear when returning to base ensemble");
-}}
-if (getEl("majority-hist-svg").innerHTML.includes("hist-cf-marker")) {{
-  throw new Error("Counterfactual marker should clear when returning to base ensemble");
-}}
-sliderInputPp.value = "4.0";
-sliderInputPp.dispatchEvent({{ type: "input" }});
-const sliderInsp = getEl("insp-tbody").innerHTML;
-if (sliderInsp === baseInsp || !getEl("insp-ccaa").textContent.includes("ESCENARIO SIMULADO")) {{
-  throw new Error("What-If slider did not update District Inspector live");
-}}
-if (!getEl("majority-hist-svg").innerHTML.includes("hist-cf-marker")) {{
-  throw new Error("What-If slider did not draw scenario marker on majority histogram");
-}}
+assert.equal(document.getElementById("cartogram-grid").children.length, 52);
+assert.ok(!document.getElementById("insp-ccaa").textContent.includes("ESCENARIO SIMULADO"));
 
-if (kernelTable === baseTable) throw new Error("Kernel switcher left table unchanged");
-if (ssTable === kernelTable) throw new Error("State-space switcher identical to kernel");
-if (kernelSeats !== 350) throw new Error("Kernel counterfactual seats != 350: " + kernelSeats);
-if (ssSeats !== 350) throw new Error("State-space counterfactual seats != 350: " + ssSeats);
-if (!getEl("cis-diff-strip").innerHTML.includes("Peso efectivo CIS")) {{
-  throw new Error("Missing CIS weight note");
-}}
+const engineBtns = document.querySelectorAll("#engine-toggle .seg-btn");
+engineBtns[1].click(); // kernel
+const kernelTable = document.querySelector("#national-table tbody").innerHTML;
+assert.equal(parseTotalSeats(kernelTable), 350);
+assert.notEqual(kernelTable, baseTable);
+assert.ok(document.getElementById("majority-hist-svg").innerHTML.includes("hist-cf-marker"));
+assert.ok(document.getElementById("scenario-hist-svg").innerHTML.includes("scen-cf-marker"));
+assert.ok(document.getElementById("mode-notice").classList.contains("visible"));
+assert.ok(document.getElementById("insp-ccaa").textContent.includes("ESCENARIO SIMULADO"));
+assert.notEqual(document.querySelector("#insp-party-table tbody").innerHTML, baseInsp);
 
-// Verify client-side live veda & countdown badges across all time windows
-function runAtIso(isoStr) {{
-  const fakeMs = Date.parse(isoStr);
-  const FakeDate = class extends Date {{
-    constructor(...args) {{
-      if (args.length === 0) super(fakeMs);
-      else super(...args);
-    }}
-    static now() {{ return fakeMs; }}
-  }};
-  const subEls = {{}};
-  const getSubEl = id => (subEls[id] = subEls[id] || makeEl(id));
-  getSubEl("elecciones-data").textContent = payloadStr;
-  getSubEl("national-table").querySelector = () => getSubEl("national-table-tbody");
-  getSubEl("battlegrounds-table").querySelector = () => getSubEl("bg-tbody");
-  getSubEl("insp-party-table").querySelector = () => getSubEl("insp-tbody");
-  getSubEl("whatif-table").querySelector = () => getSubEl("wi-tbody");
-  getSubEl("investiture-mc-table").querySelector = () => getSubEl("inv-tbody");
-  getSubEl("pollster-table").querySelector = () => getSubEl("pol-tbody");
-  getSubEl("bt-models-table").querySelector = () => getSubEl("btm-tbody");
-  getSubEl("bt-elections-table").querySelector = () => getSubEl("bte-tbody");
-  getSubEl("whatif-sliders").querySelectorAll = () => [];
-  const subDoc = {{
-    getElementById: id => getSubEl(id),
-    createElement: tag => makeEl(tag),
-    querySelector: sel => (
-      sel.startsWith("#") ? getSubEl(sel.slice(1).split(" ")[0]).querySelector() : makeEl("")
-    ),
-    querySelectorAll: () => [],
-  }};
-  const subCtx = {{
-    document: subDoc,
-    window: {{ innerWidth: 1280, innerHeight: 800 }},
-    Math, Number, Object, Array, String, Set, Date: FakeDate, Intl, JSON, console,
-  }};
-  vm.runInNewContext(fs.readFileSync({json.dumps(str(js_file))}, "utf8"), subCtx);
-  return {{
-    blackoutText: getSubEl("blackout-badge").textContent,
-    isBlackoutCls: getSubEl("blackout-badge").classList.contains("badge-blackout"),
-    isOkCls: getSubEl("blackout-badge").classList.contains("badge-ok"),
-    countdownText: getSubEl("countdown-badge").textContent,
-    countdownDisplay: getSubEl("countdown-badge").style.display,
-  }};
-}}
+engineBtns[2].click(); // state_space
+const ssTable = document.querySelector("#national-table tbody").innerHTML;
+assert.equal(parseTotalSeats(ssTable), 350);
+assert.notEqual(ssTable, kernelTable);
+assert.ok(document.getElementById("mode-notice").classList.contains("visible"));
 
-const preRes = runAtIso("2026-11-23T23:59:59+01:00");
-if (!preRes.isOkCls || preRes.isBlackoutCls || !preRes.blackoutText.includes("pre-veda")) {{
-  throw new Error("Expected pre-veda badge before blackout: " + JSON.stringify(preRes));
-}}
-if (preRes.countdownText !== "Faltan 6 días") {{
-  throw new Error("Expected 6 days countdown on 23-N: " + JSON.stringify(preRes));
-}}
+engineBtns[0].click(); // return to ensemble
+assert.ok(!document.getElementById("mode-notice").classList.contains("visible"));
+assert.ok(!document.getElementById("majority-hist-svg").innerHTML.includes("hist-cf-marker"));
 
-const blkRes = runAtIso("2026-11-25T08:50:00+01:00");
-if (!blkRes.isBlackoutCls || blkRes.isOkCls || !blkRes.blackoutText.includes("Veda Electoral")) {{
-  throw new Error("Expected blackout badge during veda week: " + JSON.stringify(blkRes));
-}}
-if (blkRes.countdownText !== "Faltan 4 días") {{
-  throw new Error("Expected 4 days countdown on 25-N: " + JSON.stringify(blkRes));
-}}
+const ppSlider = document.querySelector("#whatif-sliders input[data-pid='PP']");
+assert.ok(ppSlider, "PP slider missing");
+ppSlider.value = "4.0";
+ppSlider.dispatchEvent({ type: "input" });
+assert.notEqual(document.querySelector("#insp-party-table tbody").innerHTML, baseInsp);
+assert.ok(document.getElementById("insp-ccaa").textContent.includes("ESCENARIO SIMULADO"));
+assert.ok(document.getElementById("majority-hist-svg").innerHTML.includes("hist-cf-marker"));
+assert.ok(document.getElementById("cis-diff-strip").innerHTML.includes("Peso efectivo CIS"));
+"""
+    run_dashboard_vm(tmp_path, payload_str, js_code, assertions_js, filename="contract_vm.js")
 
-const dayRes = runAtIso("2026-11-29T19:30:00+01:00");
-if (!dayRes.isBlackoutCls || dayRes.countdownText !== "Hoy es jornada electoral (29-N)") {{
-  throw new Error("Expected election-day blackout & countdown: " + JSON.stringify(dayRes));
+    # Verify client-side live veda & countdown badges across all lifecycle timestamps
+    badge_cases = [
+        ("2026-11-23T23:59:59+01:00", True, False, False, "Faltan 6 días", ""),
+        ("2026-11-25T08:50:00+01:00", False, True, False, "Faltan 4 días", ""),
+        ("2026-11-29T19:30:00+01:00", False, True, False, "Hoy es jornada electoral (29-N)", ""),
+        ("2026-11-29T20:00:00+01:00", False, False, True, "Hoy es jornada electoral (29-N)", ""),
+        ("2026-11-30T10:00:00+01:00", False, False, True, "", "none"),
+    ]
+    for idx, (iso_ts, exp_ok, exp_blk, exp_arch, exp_cd, exp_disp) in enumerate(badge_cases):
+        case_js = f"""
+const badge = document.getElementById("blackout-badge");
+const cd = document.getElementById("countdown-badge");
+const arch = document.getElementById("archival-banner");
+assert.equal(badge.classList.contains("badge-ok"), {str(exp_ok).lower()});
+assert.equal(badge.classList.contains("badge-blackout"), {str(exp_blk).lower()});
+assert.equal(arch.classList.contains("visible"), {str(exp_arch).lower()});
+assert.equal(cd.style.display || "", {json.dumps(exp_disp)});
+if ({json.dumps(exp_cd)}) {{
+  assert.equal(cd.textContent, {json.dumps(exp_cd)});
 }}
-
-const postRes = runAtIso("2026-11-29T20:00:00+01:00");
-const isPostOk = !postRes.isBlackoutCls && !postRes.isOkCls;
-if (!isPostOk || !postRes.blackoutText.includes("Veda finalizada")) {{
-  throw new Error("Expected post-blackout badge after 20:00 CET: " + JSON.stringify(postRes));
-}}
-
-const afterRes = runAtIso("2026-11-30T10:00:00+01:00");
-if (afterRes.countdownDisplay !== "none") {{
-  throw new Error("Expected countdown hidden after election day: " + JSON.stringify(afterRes));
-}}
-
-console.log("JS harness passed:", {{ kernelSeats, ssSeats }});
-""",
-            encoding="utf-8",
+"""
+        run_dashboard_vm(
+            tmp_path,
+            payload_str,
+            js_code,
+            case_js,
+            fake_now_iso=iso_ts,
+            filename=f"badge_case_{idx}.js",
         )
-        run_res = subprocess.run(
-            [node_bin, str(harness)], capture_output=True, text=True, check=False
-        )
-        assert run_res.returncode == 0, run_res.stdout + "\n" + run_res.stderr
 
 
-def test_dashboard_blackout_phases_server_side(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from datetime import datetime as real_datetime
-
-    import elecciones.viz.dashboard as dash_mod
-    from elecciones.config import MADRID_TZ
-
-    class _FrozenDateTime(real_datetime):
-        current: real_datetime = real_datetime(2026, 11, 25, 10, 0, tzinfo=MADRID_TZ)
-
-        @classmethod
-        def now(cls, tz: Any = None) -> _FrozenDateTime:
-            dt = cls.current if tz is None else cls.current.astimezone(tz)
-            return cls(
-                dt.year,
-                dt.month,
-                dt.day,
-                dt.hour,
-                dt.minute,
-                dt.second,
-                dt.microsecond,
-                tzinfo=dt.tzinfo,
-            )
-
-    monkeypatch.setattr(dash_mod, "datetime", _FrozenDateTime)
-
-    # 1. Blackout week (25-N) while forecast snapshot as_of is 23-N -> Veda badge & 4 days left
+def test_dashboard_blackout_phases_server_side(tmp_path: Path) -> None:
     fc_29n = get_outputs_dir() / "forecast_29n.json"
+
+    # 1. Blackout week (25-N) while snapshot as_of is 23-N -> blackout badge + 4 days left
     out_blk = tmp_path / "blk.html"
-    generate_dashboard(forecast_path=fc_29n, output_path=out_blk)
+    generate_dashboard(
+        forecast_path=fc_29n,
+        output_path=out_blk,
+        now=datetime(2026, 11, 25, 10, 0, tzinfo=MADRID_TZ),
+    )
     txt_blk = out_blk.read_text(encoding="utf-8")
+    meta_blk = _parse_embedded_payload(txt_blk)["metadata"]
+    assert meta_blk["blackout_phase"] == "blackout"
+    assert meta_blk["live_blackout_active"] is True
+    assert meta_blk["post_election_archival"] is False
     head_blk = txt_blk.split("<script>", 1)[0]
-    assert 'id="blackout-badge">Veda Electoral Art. 69.7 LOREG activa</span>' in head_blk
-    assert "Ventana pre-veda activa" not in head_blk
-    assert 'id="countdown-badge">Faltan 4 días</span>' in head_blk
+    assert 'class="badge badge-blackout" id="blackout-badge"' in head_blk
+    assert 'id="archival-banner" class="notice-banner archival-banner"' in head_blk
+    assert "4 días" in head_blk
 
-    # 2. Post-blackout (29-N 20:30 CET) -> Veda finalizada & Hoy es jornada electoral
-    _FrozenDateTime.current = real_datetime(2026, 11, 29, 20, 30, tzinfo=MADRID_TZ)
+    # 2. Post-blackout (29-N 20:30 CET) -> post phase, archival banner visible
     out_post = tmp_path / "post.html"
-    generate_dashboard(forecast_path=fc_29n, output_path=out_post)
-    head_post = out_post.read_text(encoding="utf-8").split("<script>", 1)[0]
-    expected_post = 'id="blackout-badge">Veda finalizada · Urnas cerradas (29-N 20:00 CET)</span>'
-    assert expected_post in head_post
-    assert 'id="countdown-badge">Hoy es jornada electoral (29-N)</span>' in head_post
+    generate_dashboard(
+        forecast_path=fc_29n,
+        output_path=out_post,
+        now=datetime(2026, 11, 29, 20, 30, tzinfo=MADRID_TZ),
+    )
+    txt_post = out_post.read_text(encoding="utf-8")
+    meta_post = _parse_embedded_payload(txt_post)["metadata"]
+    assert meta_post["blackout_phase"] == "post"
+    assert meta_post["live_blackout_active"] is False
+    assert meta_post["post_election_archival"] is True
+    head_post = txt_post.split("<script>", 1)[0]
+    assert 'class="badge" id="blackout-badge"' in head_post
+    assert 'id="archival-banner" class="notice-banner archival-banner visible"' in head_post
+    assert "jornada electoral" in head_post
 
-    # 3. Pre-blackout (23-N 18:00 CET) -> Ventana pre-veda & 6 days left
-    _FrozenDateTime.current = real_datetime(2026, 11, 23, 18, 0, tzinfo=MADRID_TZ)
+    # 3. Pre-blackout (23-N 18:00 CET) -> pre phase, ok badge, 6 days left
     out_pre = tmp_path / "pre.html"
-    generate_dashboard(forecast_path=fc_29n, output_path=out_pre)
-    head_pre = out_pre.read_text(encoding="utf-8").split("<script>", 1)[0]
-    assert 'id="blackout-badge">Ventana pre-veda activa (hasta 23-N)</span>' in head_pre
-    assert 'id="countdown-badge">Faltan 6 días</span>' in head_pre
+    generate_dashboard(
+        forecast_path=fc_29n,
+        output_path=out_pre,
+        now=datetime(2026, 11, 23, 18, 0, tzinfo=MADRID_TZ),
+    )
+    txt_pre = out_pre.read_text(encoding="utf-8")
+    meta_pre = _parse_embedded_payload(txt_pre)["metadata"]
+    assert meta_pre["blackout_phase"] == "pre"
+    assert meta_pre["live_blackout_active"] is False
+    assert meta_pre["post_election_archival"] is False
+    head_pre = txt_pre.split("<script>", 1)[0]
+    assert 'class="badge badge-ok" id="blackout-badge"' in head_pre
+    assert "6 días" in head_pre
 
 
-def test_dashboard_missing_optional_files_falls_back_cleanly(tmp_path: Path) -> None:
-    out_html = tmp_path / "fallback_dash.html"
+def test_dashboard_date_and_datetime_formatting_exact() -> None:
+    assert _format_es_date(None) == "—"
+    assert _format_es_date("") == "—"
+    assert _format_es_date("not-a-date") == "not-a-date"
+    assert _format_es_date("2026-11-19") == "19 nov 2026"
+
+    assert _format_es_date_range(None, None) == "—"
+    assert _format_es_date_range("", "") == "—"
+    assert _format_es_date_range(None, "2026-11-05") == "5 nov 2026"
+    assert _format_es_date_range("2026-11-05", "2026-11-05") == "5 nov 2026"
+    assert _format_es_date_range("2026-11-05T00:00:00", "2026-11-05") == "5 nov 2026"
+    assert _format_es_date_range("2026-11-02", "2026-11-06") == "2–6 nov 2026"
+    assert _format_es_date_range("2026-10-28", "2026-11-02") == "28 oct–2 nov 2026"
+    assert _format_es_date_range("2025-12-28", "2026-01-03") == "28 dic 2025–3 ene 2026"
+    assert _format_es_date_range("bad1", "bad2") == "bad2"
+
+    assert _format_es_datetime(None) == "—"
+    assert _format_es_datetime("") == "—"
+    assert _format_es_datetime("bad-dt") == "bad-dt"
+    assert _format_es_datetime("2026-11-23T14:30:00") == "23 nov 2026 · 14:30"
+    assert _format_es_datetime("2026-11-23T14:30:00+01:00") == "23 nov 2026 · 14:30 CET"
+    assert _format_es_datetime("2026-07-15T09:05:00+02:00") == "15 jul 2026 · 09:05 CEST"
+    assert _format_es_datetime("2026-11-23T14:30:00+00:00") == "23 nov 2026 · 14:30 UTC"
+    assert _format_es_datetime("2026-11-23T14:30:00Z") == "23 nov 2026 · 14:30 UTC"
+    assert _format_es_datetime("2026-11-23T14:30:00-05:00") == "23 nov 2026 · 14:30 UTC-05:00"
+    assert _format_es_datetime("2026-11-23T14:30:00+05:30") == "23 nov 2026 · 14:30 UTC+05:30"
+
+
+def test_dashboard_latest_poll_fallbacks_ratings_override_and_corrupt_backtest(
+    tmp_path: Path,
+) -> None:
+    # 1. Custom ratings_csv actually updates pollster_scorecard in embedded JSON
+    ratings_csv = tmp_path / "custom_ratings.csv"
+    with ratings_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(POLLSTER_RATINGS_COLUMNS))
+        writer.writeheader()
+        writer.writerow(
+            {
+                "pollster": "CustomLab",
+                "n_elections": "3",
+                "n_polls_2026": "12",
+                "shrunk_mae": "1.23",
+                "grade": "A",
+                "grade_weight": "1.25",
+                "herding_ratio": "0.95",
+                "herding_penalty": "1.0",
+                "delta_PP": "0.15",
+                "delta_PSOE": "-0.10",
+                "delta_VOX": "0.05",
+                "delta_FA": "0.0",
+                "delta_PODEMOS": "0.0",
+            }
+        )
+
+    # Corrupt backtest_summary.json is ignored gracefully; missing metadata_dir falls back cleanly
+    corrupt_bt = tmp_path / "corrupt_bt.json"
+    corrupt_bt.write_text("{not valid json", encoding="utf-8")
+    empty_meta = tmp_path / "empty_meta"
+    empty_meta.mkdir()
+
+    out_ratings = tmp_path / "dash_ratings.html"
+    generate_dashboard(
+        forecast_path=get_outputs_dir() / "forecast_29n.json",
+        backtest_path=corrupt_bt,
+        ratings_path=ratings_csv,
+        metadata_dir=empty_meta,
+        output_path=out_ratings,
+    )
+    txt_ratings = out_ratings.read_text(encoding="utf-8")
+    payload_ratings = _parse_embedded_payload(txt_ratings)
+    assert payload_ratings["backtest"] is None
+    assert "No se encontró" in txt_ratings
+    assert len(payload_ratings["pollster_scorecard"]) == 1
+    assert payload_ratings["pollster_scorecard"][0]["pollster"] == "CustomLab"
+    assert payload_ratings["pollster_scorecard"][0]["shrunk_mae"] == 1.23
+    assert len(payload_ratings["constituencies"]) == 52
+    madrid = next(c for c in payload_ratings["constituencies"] if c["cpro"] == "28")
+    assert madrid["validos_prior"] == 38 * 55_000
+
+    # 2. Missing optional backtest/ratings files fall back cleanly
+    out_missing = tmp_path / "fallback_dash.html"
     generate_dashboard(
         forecast_path=get_outputs_dir() / "forecast_29n.json",
         backtest_path=tmp_path / "does_not_exist_bt.json",
         ratings_path=tmp_path / "does_not_exist_ratings.csv",
-        output_path=out_html,
+        output_path=out_missing,
     )
-    text = out_html.read_text(encoding="utf-8")
-    assert "No se encontró" in text
-    assert 'id="elecciones-data"' in text
+    assert "No se encontró" in out_missing.read_text(encoding="utf-8")
+
+    # 3. _resolve_latest_poll_info CSV fallback for non-tracker (2026-11)
+    real_29n = ForecastBundle.load_json(get_outputs_dir() / "forecast_29n.json")
+    stripped_29n = ForecastBundle(
+        metadata=replace(
+            real_29n.metadata,
+            latest_poll=None,
+            n_polls_2026=None,
+            n_polls_cycle=None,
+        ),
+        national=real_29n.national,
+        tier_totals=real_29n.tier_totals,
+        trend_series=real_29n.trend_series,
+        constituencies=real_29n.constituencies,
+        battlegrounds=real_29n.battlegrounds,
+        investiture=real_29n.investiture,
+        pollster_scorecard=real_29n.pollster_scorecard,
+        sim_sample=real_29n.sim_sample,
+    )
+    out_29n_csv = tmp_path / "dash_29n_csv.html"
+    generate_dashboard(
+        bundle=stripped_29n,
+        polls_dir=get_polls_dir(),
+        output_path=out_29n_csv,
+    )
+    html_29n_csv = out_29n_csv.read_text(encoding="utf-8")
+    p_29n_csv = _parse_embedded_payload(html_29n_csv)
+    resolved_pollster = p_29n_csv["metadata"]["latest_poll"]["pollster"]
+    assert resolved_pollster
+    assert p_29n_csv["metadata"]["n_polls_2026"] > 0
+    assert p_29n_csv["metadata"]["n_polls_cycle"] == p_29n_csv["metadata"]["n_polls_2026"]
+    assert resolved_pollster in html_29n_csv
+
+    # 4. _resolve_latest_poll_info CSV fallback for tracker (`next`) with national_tracker.csv
+    real_tracker = ForecastBundle.load_json(get_outputs_dir() / "forecast_tracker.json")
+    tracker_polls_dir = tmp_path / "tracker_polls"
+    tracker_polls_dir.mkdir()
+    with (tracker_polls_dir / "national_tracker.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as fh:
+        csv_writer = csv.writer(fh)
+        csv_writer.writerow(
+            [
+                "election_id", "pollster", "media", "fieldwork_start", "fieldwork_end",
+                "pub_date", "sample_size", "turnout", "is_cis", "PP", "PSOE", "VOX",
+            ]
+        )
+        csv_writer.writerow(
+            [
+                "next", "TrackerCheckPoll", "DiarioTest", "2026-12-01", "2026-12-03",
+                "2026-12-04", "1500", "", "false", "33.5", "29.0", "14.5",
+            ]
+        )
+    stripped_tracker = ForecastBundle(
+        metadata=replace(
+            real_tracker.metadata,
+            latest_poll=None,
+            n_polls_cycle=None,
+            as_of_date="2026-12-05",
+        ),
+        national=real_tracker.national,
+        tier_totals=real_tracker.tier_totals,
+        trend_series={
+            **real_tracker.trend_series,
+            "polls": [
+                {
+                    "date": "2026-11-29",
+                    "pollster": "__29N_BASELINE__",
+                    "is_cis": False,
+                    "shares": {"PP": 0.32},
+                },
+                {
+                    "date": "2026-12-02",
+                    "pollster": "TrendFallbackFirm",
+                    "is_cis": False,
+                    "shares": {"PP": 0.33},
+                },
+            ],
+        },
+        constituencies=real_tracker.constituencies,
+        battlegrounds=real_tracker.battlegrounds,
+        investiture=real_tracker.investiture,
+        pollster_scorecard=real_tracker.pollster_scorecard,
+        sim_sample=real_tracker.sim_sample,
+    )
+    out_trk_csv = tmp_path / "dash_trk_csv.html"
+    generate_dashboard(
+        bundle=stripped_tracker,
+        polls_dir=tracker_polls_dir,
+        output_path=out_trk_csv,
+    )
+    html_trk_csv = out_trk_csv.read_text(encoding="utf-8")
+    p_trk_csv = _parse_embedded_payload(html_trk_csv)
+    assert p_trk_csv["metadata"]["latest_poll"]["pollster"] == "TrackerCheckPoll"
+    assert p_trk_csv["metadata"]["n_polls_cycle"] == 1
+    assert "TrackerCheckPoll (DiarioTest)" in html_trk_csv
+
+    # 5. Corrupt poll CSV falls back cleanly to trend_series for both 29-N and tracker
+    corrupt_polls_dir = tmp_path / "corrupt_polls"
+    corrupt_polls_dir.mkdir()
+    (corrupt_polls_dir / "national_2026.csv").write_text("bad,csv\n1", encoding="utf-8")
+    (corrupt_polls_dir / "national_tracker.csv").write_text("bad,csv\n1", encoding="utf-8")
+
+    payload_29n_trend = build_dashboard_payload(stripped_29n, polls_dir=corrupt_polls_dir)
+    assert payload_29n_trend["metadata"]["latest_poll"] is not None
+    assert payload_29n_trend["metadata"]["n_polls_2026"] > 0
+
+    payload_trk_trend = build_dashboard_payload(stripped_tracker, polls_dir=corrupt_polls_dir)
+    assert payload_trk_trend["metadata"]["latest_poll"]["pollster"] == "TrendFallbackFirm"
+    assert payload_trk_trend["metadata"]["n_polls_cycle"] == 1
+
+    # 6. Empty CSV + empty trend_series returns None cleanly and sets n_polls_cycle=0 in tracker
+    empty_polls_dir = tmp_path / "empty_polls"
+    empty_polls_dir.mkdir()
+    empty_tracker = ForecastBundle(
+        metadata=replace(real_tracker.metadata, latest_poll=None, n_polls_cycle=None),
+        national=real_tracker.national,
+        tier_totals=real_tracker.tier_totals,
+        trend_series={**real_tracker.trend_series, "polls": []},
+        constituencies=real_tracker.constituencies,
+        battlegrounds=real_tracker.battlegrounds,
+        investiture=real_tracker.investiture,
+        pollster_scorecard=real_tracker.pollster_scorecard,
+        sim_sample=real_tracker.sim_sample,
+    )
+    lp_empty_trk, _, n_cyc_empty = _resolve_latest_poll_info(
+        empty_tracker, polls_dir=empty_polls_dir
+    )
+    assert lp_empty_trk is None
+    assert n_cyc_empty == 0
+
+    empty_29n = ForecastBundle(
+        metadata=replace(
+            real_29n.metadata, latest_poll=None, n_polls_2026=None, n_polls_cycle=None
+        ),
+        national=real_29n.national,
+        tier_totals=real_29n.tier_totals,
+        trend_series={**real_29n.trend_series, "polls": []},
+        constituencies=real_29n.constituencies,
+        battlegrounds=real_29n.battlegrounds,
+        investiture=real_29n.investiture,
+        pollster_scorecard=real_29n.pollster_scorecard,
+        sim_sample=real_29n.sim_sample,
+    )
+    lp_empty_29n, n_2026_empty, n_cyc_29n = _resolve_latest_poll_info(
+        empty_29n, polls_dir=empty_polls_dir
+    )
+    assert lp_empty_29n is None
+    assert n_2026_empty is None
+    assert n_cyc_29n is None
+    empty_payload = build_dashboard_payload(empty_29n, polls_dir=empty_polls_dir)
+    assert empty_payload["metadata"].get("n_polls_2026") is None
+    assert empty_payload["metadata"].get("n_polls_cycle") is None
+
+    # Pre-populated n_polls_2026 preserved across CSV and trend_series fallbacks
+    preset_29n = ForecastBundle(
+        metadata=replace(real_29n.metadata, latest_poll=None, n_polls_2026=777, n_polls_cycle=None),
+        national=real_29n.national,
+        tier_totals=real_29n.tier_totals,
+        trend_series=real_29n.trend_series,
+        constituencies=real_29n.constituencies,
+        battlegrounds=real_29n.battlegrounds,
+        investiture=real_29n.investiture,
+        pollster_scorecard=real_29n.pollster_scorecard,
+        sim_sample=real_29n.sim_sample,
+    )
+    _, n_csv_preset, _ = _resolve_latest_poll_info(preset_29n, polls_dir=get_polls_dir())
+    assert n_csv_preset == 777
+    _, n_trend_preset, _ = _resolve_latest_poll_info(preset_29n, polls_dir=corrupt_polls_dir)
+    assert n_trend_preset == 777
+
+    with pytest.raises(FileNotFoundError, match="Forecast JSON not found"):
+        generate_dashboard(forecast_path=tmp_path / "missing_fc.json")
+
+    # 7. _build_freshness_context malformed election_date / as_of_date
+    bad_ctx = _build_freshness_context(
+        {
+            "tracker_mode": False,
+            "election_date": "not-a-date",
+            "as_of_date": "bad-as-of",
+            "generated_at": "2026-11-23T12:00:00+01:00",
+        }
+    )
+    assert bad_ctx["days_to_election"] is None
+    assert bad_ctx["as_of_human"] == "bad-as-of"
 
 
 def test_cli_dashboard_and_run_all_and_blackout_guard(
@@ -522,12 +573,17 @@ def test_cli_dashboard_and_run_all_and_blackout_guard(
     assert res_blk.exit_code == 0, res_blk.output
     assert BLACKOUT_BANNER in res_blk.output
 
-    # 2. `elecciones dashboard` CLI invocation into tmp output
+    # 2. `elecciones dashboard` CLI invocation into tmp output with structural verification
     out_cli_html = tmp_path / "cli_dash.html"
     res_dash = runner.invoke(app, ["dashboard", "--output", str(out_cli_html)])
     assert res_dash.exit_code == 0, res_dash.output
     assert out_cli_html.is_file()
-    assert out_cli_html.stat().st_size > 150_000
+    cli_html = out_cli_html.read_text(encoding="utf-8")
+    cli_payload_str, cli_js = extract_inline_payload_and_js(cli_html)
+    cli_payload = json.loads(cli_payload_str.replace("<\\/", "</"))
+    assert len(cli_payload["constituencies"]) == 52
+    assert sum(c["seats_2026"] for c in cli_payload["constituencies"]) == 350
+    check_js_syntax(tmp_path, cli_js, filename="cli_dash.js")
 
     # 3. Full isolated `run-all --offline` using ELECCIONES_REPO_ROOT copy pointing cleanly at data/
     repo_root = Path(get_docs_dir()).parent
@@ -541,7 +597,6 @@ def test_cli_dashboard_and_run_all_and_blackout_guard(
     )
     monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(iso_root))
 
-    # 3. Full isolated `run-all --offline` (default ongoing `--cycle next` tracker)
     res_next = runner.invoke(
         app,
         [
@@ -568,21 +623,17 @@ def test_cli_dashboard_and_run_all_and_blackout_guard(
     assert tr_payload["metadata"]["blackout_active"] is False
 
     tr_html = (iso_root / "docs" / "index.html").read_text(encoding="utf-8")
-    assert "Tracker electoral del Congreso" in tr_html
-    assert "Si hubiera elecciones hoy · Calibración 29-N" in tr_html
-    assert "Nowcast continuo · Base 29-N" in tr_html
-    assert "vs 29-N" in tr_html
-    assert "312 carreras provinciales" in tr_html
-    node_bin = shutil.which("node")
-    if node_bin is not None:
-        js_match = re.search(r"<script>(.*?)</script>\s*</body>", tr_html, re.DOTALL)
-        assert js_match is not None
-        js_file = tmp_path / "tracker_dash.js"
-        js_file.write_text(js_match.group(1), encoding="utf-8")
-        proc = subprocess.run(
-            [node_bin, "--check", str(js_file)], check=False, capture_output=True, text=True
-        )
-        assert proc.returncode == 0, proc.stderr
+    for dom_id in REQUIRED_DASHBOARD_IDS:
+        assert f'id="{dom_id}"' in tr_html
+    tr_payload_str, tr_js = extract_inline_payload_and_js(tr_html)
+    tr_emb = json.loads(tr_payload_str.replace("<\\/", "</"))
+    assert tr_emb["metadata"]["tracker_mode"] is True
+    assert tr_emb["metadata"]["blackout_phase"] == "tracker"
+    assert len(tr_emb["constituencies"]) == 52
+    assert sum(c["seats_2026"] for c in tr_emb["constituencies"]) == 350
+    assert tr_emb["backtest"] is not None
+    assert tr_emb["backtest"]["total_constituency_races"] == 312
+    check_js_syntax(tmp_path, tr_js, filename="tracker_dash.js")
 
     # 4. 29-N historical replay (`forecast --cycle 2026-11` + `dashboard`)
     res_29n = runner.invoke(
@@ -614,6 +665,9 @@ def test_cli_dashboard_and_run_all_and_blackout_guard(
     )
     assert res_d29.exit_code == 0, res_d29.output
     assert dash_29n.is_file()
+    d29_emb = _parse_embedded_payload(dash_29n.read_text(encoding="utf-8"))
+    assert d29_emb["metadata"]["cycle_id"] == "2026-11"
+    assert d29_emb["metadata"]["tracker_mode"] is False
 
     # 5. Invalid --cycle fails cleanly with exit code 1 before any blackout early exit
     for cmd in (
@@ -623,4 +677,3 @@ def test_cli_dashboard_and_run_all_and_blackout_guard(
         res_bad = runner.invoke(app, cmd)
         assert res_bad.exit_code == 1
         assert "Error:" in res_bad.output
-

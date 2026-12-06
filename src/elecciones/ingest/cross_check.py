@@ -88,6 +88,7 @@ def ensure_brujula_js(
     offline: bool = False,
     refresh_live: bool = True,
     raw_cache_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> Path:
     """Return local cached path for Brújula 29N data JS, fetching live when enabled."""
     cache_dir = raw_cache_dir or get_raw_cache_dir()
@@ -104,7 +105,7 @@ def ensure_brujula_js(
         )
 
     try:
-        with make_http_client(timeout=30.0) as client:
+        with make_http_client(timeout=30.0, transport=transport) as client:
             html_bytes = stream_download_bytes(client, BRUJULA_POLLS_URL, max_bytes=5 * 1024 * 1024)
             m = _BRUJULA_JS_NAME_RE.search(html_bytes.decode("utf-8", errors="replace"))
             if not m:

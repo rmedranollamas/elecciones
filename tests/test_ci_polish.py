@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -388,43 +389,24 @@ def test_cli_fetch_and_run_all_surface_brujula_warnings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runner = CliRunner()
-    fake_fetch_summary: dict[str, Any] = {
-        "constituencies": 52,
-        "parties": 27,
-        "elections": {"congress_2026-11": 52},
-        "polls_2015_2023": 1971,
-        "polls_2026": 664,
-        "polls_2026_effective": 664,
-        "polls_tracker": 0,
-        "polls_tracker_effective": 0,
-        "regional_polls_2026": 120,
-        "regional_polls_tracker": 0,
-        "cis_3584_districts": 52,
-        "brujula_reconciliation": {"warning": "Simulated Brujula cache miss"},
-        "rtve_2026_warning": "Simulated RTVE 503 outage",
-    }
-    from types import SimpleNamespace
+    import shutil
 
-    monkeypatch.setattr("elecciones.ingest.fetch_all", lambda **_kw: fake_fetch_summary)
-    fetch_res = runner.invoke(app, ["fetch", "--offline"])
-    assert fetch_res.exit_code == 0, fetch_res.output
-    norm_fetch = " ".join(fetch_res.output.replace("│", " ").split())
-    assert "Simulated Brujula cache miss" in norm_fetch
-    assert "Simulated RTVE 503 outage" in norm_fetch
+    from elecciones.config import get_data_dir, get_repo_root
+    from elecciones.schemas import ForecastBundle
 
-    # Set up isolated repo root with matching cached backtest summary so run-all skips LOOCV.
-    polls_dir = tmp_path / "data" / "polls"
-    elections_dir = tmp_path / "data" / "elections"
-    metadata_dir = tmp_path / "data" / "metadata"
-    outputs_dir = tmp_path / "data" / "outputs"
-    for d in (polls_dir, elections_dir, metadata_dir, outputs_dir):
-        d.mkdir(parents=True, exist_ok=True)
-    (polls_dir / "national_2015_2023.csv").write_text("h\n", encoding="utf-8")
-    (polls_dir / "national_2026.csv").write_text("h\n", encoding="utf-8")
-    (metadata_dir / "constituencies_2026.json").write_text("{}\n", encoding="utf-8")
-    (elections_dir / "congress_2023_07.csv").write_text("cpro\n", encoding="utf-8")
+    iso_root = tmp_path / "repo"
+    iso_root.mkdir()
+    (iso_root / "pyproject.toml").symlink_to(get_repo_root() / "pyproject.toml")
+    shutil.copytree(
+        get_data_dir(),
+        iso_root / "data",
+        ignore=shutil.ignore_patterns("raw_cache"),
+    )
 
+    polls_dir = iso_root / "data" / "polls"
+    elections_dir = iso_root / "data" / "elections"
+    metadata_dir = iso_root / "data" / "metadata"
+    outputs_dir = iso_root / "data" / "outputs"
     sha = compute_backtest_inputs_sha256(
         polls_dir=polls_dir,
         elections_dir=elections_dir,
@@ -435,56 +417,66 @@ def test_cli_fetch_and_run_all_surface_brujula_warnings(
     )
     bt_out = outputs_dir / "backtest_summary.json"
     _make_sample_backtest_summary(inputs_sha256=sha, n_sims_per_race=250).save_json(bt_out)
+    bt_stat_before = bt_out.stat()
 
-    monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(tmp_path))
-    monkeypatch.setattr(
-        "elecciones.models.pollster_ratings.compute_pollster_ratings",
-        lambda **_kw: [],
-    )
-    monkeypatch.setattr(
-        "elecciones.models.pollster_ratings.save_pollster_ratings",
-        lambda *_a, **_kw: outputs_dir / "pollster_ratings.csv",
-    )
+    monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(iso_root))
+    runner = CliRunner()
 
-    def _fail_if_backtest(**_kw: Any) -> Any:
-        raise AssertionError("run_backtest should not execute when cache hash matches")
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
-    fake_bundle = SimpleNamespace(
-        national={
-            "seats": {
-                "PP": {"median": 133, "p10": 110, "p90": 155},
-                "PSOE": {"median": 115, "p10": 90, "p90": 140},
-            }
-        },
-        investiture=SimpleNamespace(deadlock_prob=0.01, first_ballot={}),
-        metadata=SimpleNamespace(
-            simulation_runtime_ms=10.0,
-            as_of_date=date(2026, 12, 3),
-            cycle_id="next",
-            n_polls_cycle=0,
-        ),
-    )
+    # 1. Real `fetch --offline --cycle 2026-11` surfaces real Brújula cache miss warning
+    fetch_res = runner.invoke(app, ["fetch", "--offline", "--cycle", "2026-11"])
+    assert fetch_res.exit_code == 0, fetch_res.output
+    norm_fetch = " ".join(ansi_re.sub("", fetch_res.output).replace("│", " ").split())
+    assert "Missing cached Brújula 29N JS file" in norm_fetch
 
-    monkeypatch.setattr("elecciones.backtest.runner.run_backtest", _fail_if_backtest)
-    monkeypatch.setattr(
-        "elecciones.models.simulator.run_forecast_simulation",
-        lambda **_kw: fake_bundle,
-    )
-    monkeypatch.setattr(
-        "elecciones.viz.dashboard.generate_dashboard",
-        lambda **_kw: tmp_path / "docs" / "index.html",
-    )
-
-    run_all_res = runner.invoke(
+    # 2. Real `run-all --offline --cycle 2026-11` reuses cached backtest & surfaces Brújula warning
+    run_29n_res = runner.invoke(
         app,
-        ["run-all", "--offline", "--cycle", "next", "--backtest-sims", "40"],
+        [
+            "run-all",
+            "--offline",
+            "--cycle",
+            "2026-11",
+            "--now",
+            "2026-11-23T12:00:00+01:00",
+            "--n-sims",
+            "200",
+            "--backtest-sims",
+            "40",
+        ],
     )
-    assert run_all_res.exit_code == 0, run_all_res.output
-    norm_out = " ".join(run_all_res.output.split())
-    assert "Next tracker: 0" in norm_out
-    assert "Simulated Brujula cache miss" in norm_out
-    assert "Simulated RTVE 503 outage" in norm_out
-    assert "Reusing cached LOOCV calibration" in norm_out
+    assert run_29n_res.exit_code == 0, run_29n_res.output
+    norm_29n = " ".join(ansi_re.sub("", run_29n_res.output).split())
+    assert "Missing cached Brújula 29N JS file" in norm_29n
+    assert "Reusing cached LOOCV calibration" in norm_29n
+    assert bt_out.stat().st_mtime_ns == bt_stat_before.st_mtime_ns
+    assert bt_out.stat().st_ino == bt_stat_before.st_ino
+
+    # 3. Real `run-all --offline --cycle next` reuses cached backtest & writes valid tracker outputs
+    run_next_res = runner.invoke(
+        app,
+        ["run-all", "--offline", "--cycle", "next", "--n-sims", "200", "--backtest-sims", "40"],
+    )
+    assert run_next_res.exit_code == 0, run_next_res.output
+    norm_next = " ".join(ansi_re.sub("", run_next_res.output).split())
+    assert "Next tracker: 0" in norm_next
+    assert "Reusing cached LOOCV calibration" in norm_next
+    assert "Pipeline complete" in norm_next
+    assert bt_out.stat().st_mtime_ns == bt_stat_before.st_mtime_ns
+    assert bt_out.stat().st_ino == bt_stat_before.st_ino
+
+    tracker_bundle = ForecastBundle.load_json(outputs_dir / "forecast_tracker.json")
+    assert tracker_bundle.metadata.cycle_id == "next"
+    assert tracker_bundle.metadata.tracker_mode is True
+    assert len(tracker_bundle.constituencies) == 52
+    assert sum(c.seats_2026 for c in tracker_bundle.constituencies) == 350
+
+    html_path = iso_root / "docs" / "index.html"
+    assert html_path.is_file()
+    html_text = html_path.read_text(encoding="utf-8")
+    assert '<script id="elecciones-data" type="application/json">' in html_text
+
 
 
 def test_stream_download_bytes_retries_transient_5xx_not_404() -> None:
@@ -539,7 +531,6 @@ def test_rtve_static_mapa_slugs_bypass_index_503_and_fetch_all_fallback(
         get_elections_dir,
         get_metadata_dir,
         get_polls_dir,
-        make_http_client,
     )
     from elecciones.ingest import fetch_all
     from elecciones.ingest.elections import (
@@ -623,16 +614,13 @@ def test_rtve_static_mapa_slugs_bypass_index_503_and_fetch_all_fallback(
                 return httpx.Response(200, content=json.dumps(payload).encode())
         return httpx.Response(404, content=b"missing")
 
-    monkeypatch.setattr(
-        "elecciones.ingest.elections.make_http_client",
-        lambda **kw: make_http_client(transport=httpx.MockTransport(_rtve_cdn_only_handler), **kw),
-    )
     out = build_congress_2026_from_rtve(
         offline=False,
         refresh=True,
         raw_cache_dir=tmp_path / "raw",
         elections_dir=tmp_path / "elec",
         write_file=True,
+        transport=httpx.MockTransport(_rtve_cdn_only_handler),
     )
     assert len(out) == 52
     assert index_calls == 0
@@ -642,22 +630,41 @@ def test_rtve_static_mapa_slugs_bypass_index_503_and_fetch_all_fallback(
     shutil.copytree(get_metadata_dir(), repo_root / "data" / "metadata")
     shutil.copytree(get_elections_dir(), repo_root / "data" / "elections")
     shutil.copytree(get_polls_dir(), repo_root / "data" / "polls")
+    (repo_root / "data" / "raw_cache" / "wiki_html").mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(repo_root))
-    monkeypatch.setattr(
-        "elecciones.ingest.build_congress_2026_from_rtve",
-        lambda **_kw: (_ for _ in ()).throw(httpx.HTTPError("Simulated RTVE outage")),
-    )
-    monkeypatch.setattr("elecciones.ingest.build_national_2026_polls", lambda **_kw: [])
-    monkeypatch.setattr("elecciones.ingest.build_regional_2026_polls", lambda **_kw: [])
-    monkeypatch.setattr("elecciones.ingest.build_national_tracker_polls", lambda **_kw: [])
-    monkeypatch.setattr("elecciones.ingest.build_regional_tracker_polls", lambda **_kw: [])
-    monkeypatch.setattr("elecciones.ingest.build_cis_3584_and_transfers", lambda **_kw: ({}, {}))
-    monkeypatch.setattr(
-        "elecciones.ingest.ensure_brujula_js",
-        lambda **_kw: (_ for _ in ()).throw(FileNotFoundError("no brujula")),
-    )
+    requested_hosts: list[str] = []
 
-    summary = fetch_all(offline=False, refresh_live=True)
+    def _outage_handler(req: httpx.Request) -> httpx.Response:
+        requested_hosts.append(req.url.host or "")
+        if req.url.host == "resultados-elecciones.rtve.es":
+            return httpx.Response(503, text="RTVE outage")
+        if req.url.host == "en.wikipedia.org":
+            return httpx.Response(
+                200,
+                content=json.dumps(
+                    {
+                        "parse": {
+                            "title": "Opinion polling for the 2026 Spanish general election",
+                            "text": "<html><body></body></html>",
+                        }
+                    }
+                ).encode(),
+            )
+        if req.url.host == "brujula29n.com":
+            return httpx.Response(503, text="Brujula unavailable")
+        return httpx.Response(404, text="unexpected host")
+
+    summary = fetch_all(
+        offline=False,
+        refresh_live=True,
+        now="2026-12-06T12:00:00+01:00",
+        transport=httpx.MockTransport(_outage_handler),
+    )
+    assert "resultados-elecciones.rtve.es" in requested_hosts
     assert summary["elections"]["congress_2026-11"] == 52
-    assert "Simulated RTVE outage" in summary["rtve_2026_warning"]
+    assert "503" in summary["rtve_2026_warning"]
+    assert "warning" in summary["brujula_reconciliation"]
+    assert (repo_root / "data" / "polls" / "national_tracker.csv").is_file()
+    assert (repo_root / "data" / "polls" / "regional_tracker.csv").is_file()
+    assert (repo_root / "data" / "elections" / "congress_2026_11.csv").is_file()

@@ -191,14 +191,25 @@ def test_simulator_bundle_invariants_and_manual_overlay(tmp_path: Path) -> None:
         assert bg["holder"] != "OTROS"
         assert bg["challenger"] != "OTROS"
 
-    # Tier totals match national sums cleanly
+    # Tier totals match national sums and constituency seat_slots exactly
     seats_map = bundle.national["seats"]
     assert bundle.tier_totals["seguros"] == sum(v["seguros"] for v in seats_map.values())
     assert bundle.tier_totals["probables"] == sum(v["probables"] for v in seats_map.values())
     assert bundle.tier_totals["en_juego"] == sum(v["en_juego"] for v in seats_map.values())
-    assert 300 <= bundle.tier_totals["seguros"] + bundle.tier_totals["probables"] + (
-        bundle.tier_totals["en_juego"]
-    ) <= 450
+    assert bundle.tier_totals["remotos"] == sum(v["remotos"] for v in seats_map.values())
+    assert bundle.tier_totals["seguros"] == sum(
+        1 for c in bundle.constituencies for s in c.seat_slots if s.tier == "seguro"
+    )
+    assert bundle.tier_totals["probables"] == sum(
+        1 for c in bundle.constituencies for s in c.seat_slots if s.tier == "probable"
+    )
+    assert bundle.tier_totals["en_juego"] == sum(
+        1 for c in bundle.constituencies for s in c.seat_slots if s.tier == "en_juego"
+    )
+    assert bundle.tier_totals["remotos"] == sum(
+        1 for c in bundle.constituencies for s in c.seat_slots if s.tier == "remoto"
+    )
+    assert bundle.tier_totals["seguros"] + bundle.tier_totals["probables"] <= 350
 
     # Battlegrounds ordered non-decreasingly by vote_gap_pp
     gaps = [b["vote_gap_pp"] for b in bundle.battlegrounds]
@@ -301,15 +312,15 @@ def test_loocv_backtest_summary_and_cli_commands(tmp_path: Path) -> None:
     for m_name in ("kernel", "state_space", "ensemble"):
         assert m_name in summary.models
         m = summary.models[m_name]
-        assert 0.0 < m.vote_mae_national < 4.0
-        assert 0.0 < m.vote_mae_provincial < 4.0
-        assert 0.0 < m.seat_mae_provincial < 1.2
-        assert 0.55 <= m.coverage_80_provincial_seats <= 0.99
-        assert 0.80 <= m.coverage_95_provincial_seats <= 1.00
-        assert 0.55 <= m.coverage_80_provincial_votes <= 0.96
-        assert 0.75 <= m.coverage_95_provincial_votes <= 0.99
-        assert 0.50 <= m.coverage_80_national_votes <= 0.99
-        assert 0.75 <= m.coverage_95_national_votes <= 1.00
+        assert 0.0 < m.vote_mae_national < 2.2
+        assert 0.0 < m.vote_mae_provincial < 3.2
+        assert 0.0 < m.seat_mae_provincial < 0.7
+        assert 0.80 <= m.coverage_80_provincial_seats <= 0.99
+        assert 0.90 <= m.coverage_95_provincial_seats <= 1.00
+        assert 0.58 <= m.coverage_80_provincial_votes <= 0.92
+        assert 0.75 <= m.coverage_95_provincial_votes <= 0.96
+        assert 0.65 <= m.coverage_80_national_votes <= 0.95
+        assert 0.80 <= m.coverage_95_national_votes <= 1.00
 
     # Tier monotonicity: seguro hit_rate >= probable hit_rate >= en_juego hit_rate >= remoto
     tc = summary.tier_calibration
@@ -318,7 +329,7 @@ def test_loocv_backtest_summary_and_cli_commands(tmp_path: Path) -> None:
     loaded_bt = BacktestSummary.load_json(bt_path)
     assert loaded_bt.total_constituency_races == 312
 
-    # Also verify committed output files if generated and CLI invocations work cleanly
+    # Also verify committed output files and CLI invocations work cleanly
     runner = CliRunner()
     cli_bt = tmp_path / "cli_bt.json"
     res_bt = runner.invoke(
@@ -350,9 +361,9 @@ def test_loocv_backtest_summary_and_cli_commands(tmp_path: Path) -> None:
     assert fc_bundle.metadata.exclude_cis_headline is True
 
     committed_bt = get_outputs_dir() / "backtest_summary.json"
-    if committed_bt.is_file():
-        data = json.loads(committed_bt.read_text(encoding="utf-8"))
-        assert BacktestSummary.from_dict(data).total_constituency_races == 312
+    assert committed_bt.is_file()
+    data = json.loads(committed_bt.read_text(encoding="utf-8"))
+    assert BacktestSummary.from_dict(data).total_constituency_races == 312
 
     # Post-29N continuous tracker simulation (Day-0 baseline + synthetic Dec poll overlay)
     b_day0 = run_forecast_simulation(
@@ -609,6 +620,100 @@ def test_scenario_simulations_partition_and_medoid_draws() -> None:
             assert cnts["decide_junts"] == 0
             assert cnts["gana_psoe_gobierna_pp"] == 0
             assert cnts["no_hay_sorpresas"] == 0
+
+
+def test_investiture_histogram_narrow_spread_coarsening_and_validations() -> None:
+    from elecciones.models.investiture import (
+        _select_representative_draws,
+        compute_scenario_simulations,
+    )
+
+    party_ids = ("PP", "VOX", "PSOE")
+    # 1. Narrow spread in compute_majority_histogram triggers x_max - x_min < eff_bw * 4.0 expansion
+    seats_const = np.tile(np.array([[140, 40, 170]], dtype=np.int32), (4, 1))
+    shares_const = np.tile(np.array([[0.34, 0.16, 0.30]], dtype=np.float64), (4, 1))
+    hist_narrow = compute_majority_histogram(seats_const, shares_const, party_ids, bin_width=0.5)
+    assert hist_narrow["x_max"] - hist_narrow["x_min"] == pytest.approx(2.0)
+    assert len(hist_narrow["bins"]) == 4
+    assert sum(b["total"] for b in hist_narrow["bins"]) == 4
+
+    # 2. >80 bins triggers eff_bw = 1.0 coarsening (spread 20pp with bw=0.1 -> coarsened)
+    seats_wide = np.tile(np.array([[140, 40, 170]], dtype=np.int32), (5, 1))
+    shares_wide = np.array(
+        [
+            [0.25, 0.15, 0.30],
+            [0.30, 0.16, 0.28],
+            [0.35, 0.17, 0.26],
+            [0.40, 0.18, 0.24],
+            [0.45, 0.19, 0.22],
+        ],
+        dtype=np.float64,
+    )
+    hist_coarse = compute_majority_histogram(seats_wide, shares_wide, party_ids, bin_width=0.1)
+    assert hist_coarse["bin_width"] == 1.0
+    assert len(hist_coarse["bins"]) <= 80
+    assert sum(b["total"] for b in hist_coarse["bins"]) == 5
+
+    # 3. compute_scenario_simulations narrow-spread expansion (all draws have identical s_right=180)
+    scen_narrow = compute_scenario_simulations(
+        seats_const, shares_const, party_ids, bin_width=2, max_draws_per_scenario=2
+    )
+    assert scen_narrow["x_max"] - scen_narrow["x_min"] >= 8
+    assert sum(s["count"] for s in scen_narrow["scenarios"]) == 4
+
+    # 4. _select_representative_draws edge cases (empty, max_draws=1, n_sub <= max, flat core)
+    feats = np.tile(np.array([[100.0, 20.0]], dtype=np.float64), (6, 1))
+    ord_m = np.arange(6, dtype=np.float64)
+    assert _select_representative_draws(np.array([], dtype=np.intp), feats, ord_m, 3) == []
+    assert _select_representative_draws(np.array([0, 1, 2], dtype=np.intp), feats, ord_m, 1) == [0]
+    assert _select_representative_draws(np.array([0, 2], dtype=np.intp), feats, ord_m, 5) == [0, 2]
+    chosen_all = _select_representative_draws(
+        np.array([0, 1, 2, 3, 4, 5], dtype=np.intp), feats, ord_m, 4
+    )
+    assert len(chosen_all) == 4 and len(set(chosen_all)) == 4
+
+    # 5. compute_investiture_summary with explicit "no" list & unknown party columns
+    inv_custom = compute_investiture_summary(
+        seats_const[:2],
+        party_ids,
+        first_ballot_specs=[("unknown_only", "Missing", ("NON_EXISTENT",))],
+        second_ballot_specs=[
+            {
+                "key": "custom_sb",
+                "label": "PP vs PSOE explicit no",
+                "yes": ("PP", "VOX"),
+                "no": ("PSOE",),
+                "abstain": (),
+            }
+        ],
+    )
+    assert inv_custom.first_ballot["unknown_only"].prob == 0.0
+    assert inv_custom.second_ballot["custom_sb"].no == ("PSOE",)
+    assert inv_custom.second_ballot["custom_sb"].median_margin == 10
+    assert inv_custom.second_ballot["custom_sb"].prob == 1.0
+
+    # 6. Validation errors for shapes, empty draws, and bad parameters
+    with pytest.raises(ValueError, match="incompatible"):
+        compute_majority_histogram(
+            np.zeros((2, 2), dtype=np.int32), shares_const[:2, :2], party_ids
+        )
+    with pytest.raises(ValueError, match="must match"):
+        compute_majority_histogram(seats_const[:2], np.zeros((2, 2)), party_ids)
+    with pytest.raises(ValueError, match="at least 1 simulation"):
+        compute_majority_histogram(np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3)), party_ids)
+    with pytest.raises(ValueError, match="bin_width"):
+        compute_majority_histogram(seats_const, shares_const, party_ids, bin_width=0.0)
+    with pytest.raises(ValueError, match="bin_width"):
+        compute_scenario_simulations(seats_const, shares_const, party_ids, bin_width=0)
+    with pytest.raises(ValueError, match="max_draws_per_scenario"):
+        compute_scenario_simulations(
+            seats_const, shares_const, party_ids, max_draws_per_scenario=0
+        )
+    with pytest.raises(ValueError, match="incompatible"):
+        compute_investiture_summary(np.zeros((2, 2), dtype=np.int32), party_ids)
+    with pytest.raises(ValueError, match="at least 1 simulation"):
+        compute_investiture_summary(np.zeros((0, 3), dtype=np.int32), party_ids)
+
 
 
 

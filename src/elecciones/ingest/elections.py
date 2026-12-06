@@ -487,6 +487,7 @@ def ensure_cached_file(
     *,
     offline: bool = False,
     raw_cache_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> Path:
     """Return local path inside ``data/raw_cache/``, downloading if missing and online."""
     if (
@@ -505,10 +506,8 @@ def ensure_cached_file(
     if target.is_file() and target.stat().st_size > 0:
         return target
     if offline:
-        raise FileNotFoundError(
-            f"Missing cached file {target} in offline mode (URL: {url})."
-        )
-    with make_http_client(timeout=45.0) as client:
+        raise FileNotFoundError(f"Missing cached file {target} in offline mode (URL: {url}).")
+    with make_http_client(timeout=45.0, transport=transport) as client:
         data = stream_download_bytes(client, url, max_bytes=30 * 1024 * 1024)
     atomic_write_bytes(target, data)
     return target
@@ -519,6 +518,7 @@ def _ensure_infoelectoral_dir(
     *,
     offline: bool = False,
     raw_cache_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> Path:
     if not isinstance(election_code, str) or not _INFOELECTORAL_CODE_RE.match(election_code):
         raise ValueError(f"Invalid Infoelectoral election_code: {election_code!r}")
@@ -529,12 +529,10 @@ def _ensure_infoelectoral_dir(
     if subdir.is_dir() and list(subdir.glob("08*.DAT")) and list(subdir.glob("07*.DAT")):
         return subdir
     if offline:
-        raise FileNotFoundError(
-            f"Missing Infoelectoral cache in {subdir} in offline mode."
-        )
+        raise FileNotFoundError(f"Missing Infoelectoral cache in {subdir} in offline mode.")
     subdir.mkdir(parents=True, exist_ok=True)
     url = INFOELECTORAL_DAT_URLS[election_code]
-    with make_http_client(timeout=60.0) as client:
+    with make_http_client(timeout=60.0, transport=transport) as client:
         zip_bytes = stream_download_bytes(client, url, max_bytes=25 * 1024 * 1024)
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         infos = zf.infolist()
@@ -589,24 +587,13 @@ def parse_boe_2026_seats(xml_path: Path) -> dict[str, int]:
     return seats_map
 
 
-def parse_boe_2023_cuadro_uno(pdf_path: Path) -> dict[str, dict[str, int]]:
-    """Extract exact 23-J ``censo, votantes, validos, blancos, nulos`` via ``pdftotext``."""
-    pdftotext_bin = shutil.which("pdftotext")
-    if pdftotext_bin is None:
-        raise FileNotFoundError("Required external tool 'pdftotext' is not available on PATH.")
-    resolved_pdf = pdf_path.resolve()
-    proc = subprocess.run(  # noqa: S603 — executable resolved via shutil.which and args hardcoded
-        [pdftotext_bin, "-layout", "--", str(resolved_pdf), "-"],
-        capture_output=True,
-        text=True,
-        timeout=15.0,
-        check=True,
-    )
-    if len(proc.stdout) > 20_000_000:
-        raise SchemaValidationError(f"Unexpected oversized pdftotext stdout for {pdf_path}")
+def parse_boe_2023_cuadro_uno_text(
+    text: str, *, source: Path | str = "<text>"
+) -> dict[str, dict[str, int]]:
+    """Parse exact 23-J ``censo, votantes, validos, blancos, nulos`` from ``pdftotext`` output."""
     out: dict[str, dict[str, int]] = {}
     in_cuadro_uno = False
-    for ln in proc.stdout.splitlines():
+    for ln in text.splitlines():
         if "Votos a Candidaturas" in ln or ln.strip() == "CUADRO I":
             in_cuadro_uno = True
             continue
@@ -651,40 +638,34 @@ def parse_boe_2023_cuadro_uno(pdf_path: Path) -> dict[str, dict[str, int]]:
             }
     if len(out) != 52:
         raise SchemaValidationError(
-            f"BOE 2023 Cuadro I parsed {len(out)} provinces != 52 from {pdf_path}"
+            f"BOE 2023 Cuadro I parsed {len(out)} provinces != 52 from {source}"
         )
     return out
 
 
-def build_constituencies_catalog(
-    *,
-    offline: bool = False,
-    metadata_dir: Path | None = None,
-    raw_cache_dir: Path | None = None,
-    write_file: bool = True,
-) -> ConstituenciesCatalog:
-    """Build and validate ``data/metadata/constituencies_2026.json``."""
-    out_path = (metadata_dir or get_metadata_dir()) / "constituencies_2026.json"
-    try:
-        conv_xml = ensure_cached_file(
-            "boe_2026_convocatoria.xml",
-            BOE_URLS["boe_2026_convocatoria.xml"],
-            offline=offline,
-            raw_cache_dir=raw_cache_dir,
-        )
-        pdf_2023 = ensure_cached_file(
-            "boe_2023_07.pdf",
-            BOE_URLS["boe_2023_07.pdf"],
-            offline=offline,
-            raw_cache_dir=raw_cache_dir,
-        )
-    except FileNotFoundError:
-        if offline and out_path.is_file():
-            return load_constituencies_catalog(out_path)
-        raise
-    seats_2026_map = parse_boe_2026_seats(conv_xml)
-    cuadro_2023 = parse_boe_2023_cuadro_uno(pdf_2023)
+def parse_boe_2023_cuadro_uno(pdf_path: Path) -> dict[str, dict[str, int]]:
+    """Extract exact 23-J ``censo, votantes, validos, blancos, nulos`` via ``pdftotext``."""
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin is None:
+        raise FileNotFoundError("Required external tool 'pdftotext' is not available on PATH.")
+    resolved_pdf = pdf_path.resolve()
+    proc = subprocess.run(  # noqa: S603 — executable resolved via shutil.which and args hardcoded
+        [pdftotext_bin, "-layout", "--", str(resolved_pdf), "-"],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=True,
+    )
+    if len(proc.stdout) > 20_000_000:
+        raise SchemaValidationError(f"Unexpected oversized pdftotext stdout for {pdf_path}")
+    return parse_boe_2023_cuadro_uno_text(proc.stdout, source=pdf_path)
 
+
+def assemble_constituencies_catalog(
+    seats_2026_map: dict[str, int],
+    cuadro_2023: dict[str, dict[str, int]],
+) -> ConstituenciesCatalog:
+    """Assemble and validate 52-district ``ConstituenciesCatalog`` from parsed BOE tables."""
     constituencies: list[Constituency] = []
     for cpro, name, short_name, codauto, _s15, _s16, s19, s23, row, col in PROVINCE_SPECS:
         is_city = cpro in AUTONOMOUS_CITY_CPROS
@@ -696,9 +677,7 @@ def build_constituencies_catalog(
             senate = SenateSpec(
                 direct_seats=int(ins["direct_seats"]),
                 max_votes_per_ballot=int(ins["max_votes_per_ballot"]),
-                subdistricts=tuple(
-                    SubdistrictSenateSpec.from_dict(s) for s in ins["subdistricts"]
-                ),
+                subdistricts=tuple(SubdistrictSenateSpec.from_dict(s) for s in ins["subdistricts"]),
             )
         else:
             senate = SenateSpec(direct_seats=4, max_votes_per_ballot=3, subdistricts=())
@@ -724,7 +703,7 @@ def build_constituencies_catalog(
             )
         )
 
-    catalog = ConstituenciesCatalog(
+    return ConstituenciesCatalog(
         constituencies=tuple(constituencies),
         chamber="congress",
         election_date="2026-11-29",
@@ -732,6 +711,40 @@ def build_constituencies_catalog(
         boe_source="BOE-A-2026-20742",
         total_senate_direct_seats=208,
     )
+
+
+def build_constituencies_catalog(
+    *,
+    offline: bool = False,
+    metadata_dir: Path | None = None,
+    raw_cache_dir: Path | None = None,
+    write_file: bool = True,
+    transport: httpx.BaseTransport | None = None,
+) -> ConstituenciesCatalog:
+    """Build and validate ``data/metadata/constituencies_2026.json``."""
+    out_path = (metadata_dir or get_metadata_dir()) / "constituencies_2026.json"
+    try:
+        conv_xml = ensure_cached_file(
+            "boe_2026_convocatoria.xml",
+            BOE_URLS["boe_2026_convocatoria.xml"],
+            offline=offline,
+            raw_cache_dir=raw_cache_dir,
+            transport=transport,
+        )
+        pdf_2023 = ensure_cached_file(
+            "boe_2023_07.pdf",
+            BOE_URLS["boe_2023_07.pdf"],
+            offline=offline,
+            raw_cache_dir=raw_cache_dir,
+            transport=transport,
+        )
+    except FileNotFoundError:
+        if offline and out_path.is_file():
+            return load_constituencies_catalog(out_path)
+        raise
+    seats_2026_map = parse_boe_2026_seats(conv_xml)
+    cuadro_2023 = parse_boe_2023_cuadro_uno(pdf_2023)
+    catalog = assemble_constituencies_catalog(seats_2026_map, cuadro_2023)
     if write_file:
         out_path = (metadata_dir or get_metadata_dir()) / "constituencies_2026.json"
         catalog.save_json(out_path)
@@ -844,9 +857,7 @@ def parse_boe_2026_candidacy_mask(
 
 # Canonical 2026 party definitions:
 # (id, name, short_name, color, national_group, bloc, aliases)
-CANONICAL_PARTY_SPECS: Final[
-    tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...]
-] = (
+CANONICAL_PARTY_SPECS: Final[tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...]] = (
     (
         "PP",
         "Partido Popular",
@@ -1059,6 +1070,7 @@ def build_parties_catalog(
     metadata_dir: Path | None = None,
     raw_cache_dir: Path | None = None,
     write_file: bool = True,
+    transport: httpx.BaseTransport | None = None,
 ) -> PartiesCatalog:
     """Build and validate ``data/metadata/parties_2026.json`` from 3 Nov 2026 BOE."""
     out_path = (metadata_dir or get_metadata_dir()) / "parties_2026.json"
@@ -1068,12 +1080,14 @@ def build_parties_catalog(
             BOE_URLS["boe_2026_candidaturas.xml"],
             offline=offline,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
         corr_xml = ensure_cached_file(
             "boe_2026_cand_corr.xml",
             BOE_URLS["boe_2026_cand_corr.xml"],
             offline=offline,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
     except FileNotFoundError:
         if offline and out_path.is_file():
@@ -1121,6 +1135,7 @@ def build_congress_from_dat(
     raw_cache_dir: Path | None = None,
     elections_dir: Path | None = None,
     write_file: bool = True,
+    transport: httpx.BaseTransport | None = None,
 ) -> list[ConstituencyElectionResult]:
     """Build and verify a 52-district historical Congress CSV from Infoelectoral ``.DAT`` files."""
     if not isinstance(election_id, str) or not _ELECTION_ID_RE.match(election_id):
@@ -1130,7 +1145,7 @@ def build_congress_from_dat(
     )
     try:
         dat_dir = _ensure_infoelectoral_dir(
-            election_code, offline=offline, raw_cache_dir=raw_cache_dir
+            election_code, offline=offline, raw_cache_dir=raw_cache_dir, transport=transport
         )
     except FileNotFoundError:
         if offline and snap_path.is_file():
@@ -1235,34 +1250,11 @@ def build_congress_from_dat(
     return results
 
 
-def build_congress_2023_from_boe(
-    *,
-    offline: bool = False,
-    raw_cache_dir: Path | None = None,
-    elections_dir: Path | None = None,
-    write_file: bool = True,
+def parse_boe_2023_results_xml(
+    xml_path: Path,
+    cuadro: dict[str, dict[str, int]],
 ) -> list[ConstituencyElectionResult]:
-    """Build and verify ``congress_2023_07.csv`` from official BOE XML + Cuadro I PDF."""
-    snap_path = (elections_dir or get_elections_dir()) / "congress_2023_07.csv"
-    try:
-        xml_path = ensure_cached_file(
-            "boe_2023_07.xml",
-            BOE_URLS["boe_2023_07.xml"],
-            offline=offline,
-            raw_cache_dir=raw_cache_dir,
-        )
-        pdf_path = ensure_cached_file(
-            "boe_2023_07.pdf",
-            BOE_URLS["boe_2023_07.pdf"],
-            offline=offline,
-            raw_cache_dir=raw_cache_dir,
-        )
-    except FileNotFoundError:
-        if offline and snap_path.is_file():
-            return load_congress_results("2023-07", elections_dir=elections_dir)
-        raise
-    cuadro = parse_boe_2023_cuadro_uno(pdf_path)
-
+    """Parse and LOREG-verify 52-district 23-J Congress results from BOE XML + Cuadro I."""
     root = ET.parse(xml_path).getroot()
     if root is None:
         raise SchemaValidationError(f"Empty XML document in {xml_path}")
@@ -1284,10 +1276,7 @@ def build_congress_2023_from_boe(
             party_cols.append((_map_boe_2023_party(lbl), cs == 2))
 
         for tr in tb.findall(".//tbody/tr"):
-            cells = [
-                re.sub(r"\s+", " ", "".join(c.itertext()).strip())
-                for c in tr.findall("*")
-            ]
+            cells = [re.sub(r"\s+", " ", "".join(c.itertext()).strip()) for c in tr.findall("*")]
             if not cells:
                 continue
             prov_label = cells[0].rstrip(".")
@@ -1350,6 +1339,40 @@ def build_congress_2023_from_boe(
         raise SchemaValidationError(
             f"2023-07 BOE LOREG verification found {seat_mismatches} seat discrepancies"
         )
+    return results
+
+
+def build_congress_2023_from_boe(
+    *,
+    offline: bool = False,
+    raw_cache_dir: Path | None = None,
+    elections_dir: Path | None = None,
+    write_file: bool = True,
+    transport: httpx.BaseTransport | None = None,
+) -> list[ConstituencyElectionResult]:
+    """Build and verify ``congress_2023_07.csv`` from official BOE XML + Cuadro I PDF."""
+    snap_path = (elections_dir or get_elections_dir()) / "congress_2023_07.csv"
+    try:
+        xml_path = ensure_cached_file(
+            "boe_2023_07.xml",
+            BOE_URLS["boe_2023_07.xml"],
+            offline=offline,
+            raw_cache_dir=raw_cache_dir,
+            transport=transport,
+        )
+        pdf_path = ensure_cached_file(
+            "boe_2023_07.pdf",
+            BOE_URLS["boe_2023_07.pdf"],
+            offline=offline,
+            raw_cache_dir=raw_cache_dir,
+            transport=transport,
+        )
+    except FileNotFoundError:
+        if offline and snap_path.is_file():
+            return load_congress_results("2023-07", elections_dir=elections_dir)
+        raise
+    cuadro = parse_boe_2023_cuadro_uno(pdf_path)
+    results = parse_boe_2023_results_xml(xml_path, cuadro)
 
     if write_file:
         _write_congress_csv(
@@ -1365,10 +1388,7 @@ def _write_congress_csv(results: Sequence[ConstituencyElectionResult], out_path:
         for p, v in r.party_votes.items():
             party_totals[p] += v
     party_order = [
-        p
-        for p, _ in sorted(
-            party_totals.items(), key=lambda kv: (kv[0] == "OTROS", -kv[1], kv[0])
-        )
+        p for p, _ in sorted(party_totals.items(), key=lambda kv: (kv[0] == "OTROS", -kv[1], kv[0]))
     ]
     fieldnames = [
         "election_id",
@@ -1405,6 +1425,7 @@ def build_europarl_2024(  # noqa: C901 — multi-source EUROPARL parser pipeline
     raw_cache_dir: Path | None = None,
     elections_dir: Path | None = None,
     write_file: bool = True,
+    transport: httpx.BaseTransport | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``data/elections/europarl_2024_06.csv`` from BOE XML + errata verification."""
     snap_path = (elections_dir or get_elections_dir()) / "europarl_2024_06.csv"
@@ -1414,6 +1435,7 @@ def build_europarl_2024(  # noqa: C901 — multi-source EUROPARL parser pipeline
             BOE_URLS["boe_2024_ep.xml"],
             offline=offline,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
         # Also ensure errata file is fetched/cached and audited against provincial sums
         err_xml = ensure_cached_file(
@@ -1421,6 +1443,7 @@ def build_europarl_2024(  # noqa: C901 — multi-source EUROPARL parser pipeline
             BOE_URLS["boe_2024_ep_errata.xml"],
             offline=offline,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
     except FileNotFoundError:
         if offline and snap_path.is_file():
@@ -1764,9 +1787,7 @@ def _parse_wikitext_regional_constituencies(
         lines = [
             ln.strip()
             for ln in raw_r.splitlines()
-            if ln.strip()
-            and not ln.strip().startswith("{|")
-            and not ln.strip().startswith("|}")
+            if ln.strip() and not ln.strip().startswith("{|") and not ln.strip().startswith("|}")
         ]
         if not lines:
             continue
@@ -1906,6 +1927,7 @@ def build_regional_2024_2026(
     raw_cache_dir: Path | None = None,
     elections_dir: Path | None = None,
     write_file: bool = True,
+    transport: httpx.BaseTransport | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``data/elections/regional_2024_2026.csv`` for all 7 2024–2026 CCAA cycles."""
     cache_dir = raw_cache_dir or get_raw_cache_dir()
@@ -1927,7 +1949,7 @@ def build_regional_2024_2026(
             "https://en.wikipedia.org/w/api.php?action=query&prop=revisions"
             f"&titles={titles_q}&rvslots=main&rvprop=content&formatversion=2&format=json"
         )
-        with make_http_client(timeout=45.0) as client:
+        with make_http_client(timeout=45.0, transport=transport) as client:
             raw_bytes = stream_download_bytes(client, url, max_bytes=20 * 1024 * 1024)
         atomic_write_bytes(cache_file, raw_bytes)
 
@@ -2102,11 +2124,13 @@ def _extract_rtve_zonas(mapa_json: Any) -> list[dict[str, Any]]:
 
 def _fetch_rtve_2026_bundle(
     cache_dir: Path,
+    *,
+    transport: httpx.BaseTransport | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Download RTVE 2026-11 Congress mapa + 52-district participacion JSONs safely."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     all_cpros_set = set(ALL_CPROS)
-    with make_http_client(timeout=30.0) as client:
+    with make_http_client(timeout=30.0, transport=transport) as client:
         mapa_json = _loads_strict_json(
             stream_download_bytes(client, RTVE_CONGRESS_2026_MAPA_URL, max_bytes=10 * 1024 * 1024),
             "RTVE 2026-mapa.json",
@@ -2213,6 +2237,7 @@ def build_congress_2026_from_rtve(
     raw_cache_dir: Path | None = None,
     elections_dir: Path | None = None,
     write_file: bool = True,
+    transport: httpx.BaseTransport | None = None,
 ) -> list[ConstituencyElectionResult]:
     """Build and LOREG-verify ``congress_2026_11.csv`` from RTVE / Interior 29-N JSONs."""
     snap_path = (elections_dir or get_elections_dir()) / "congress_2026_11.csv"
@@ -2227,11 +2252,9 @@ def build_congress_2026_from_rtve(
             raise FileNotFoundError(
                 f"Missing RTVE 2026-11 cache ({mapa_path}, {part_bundle_path}) in offline mode."
             )
-        mapa_json, part_by_cpro = _fetch_rtve_2026_bundle(cache_dir)
+        mapa_json, part_by_cpro = _fetch_rtve_2026_bundle(cache_dir, transport=transport)
     else:
-        mapa_json = _loads_strict_json(
-            mapa_path.read_text(encoding="utf-8"), str(mapa_path)
-        )
+        mapa_json = _loads_strict_json(mapa_path.read_text(encoding="utf-8"), str(mapa_path))
         part_by_cpro_raw = _loads_strict_json(
             part_bundle_path.read_text(encoding="utf-8"), str(part_bundle_path)
         )
@@ -2324,6 +2347,7 @@ def build_all_elections(
     refresh: bool = False,
     raw_cache_dir: Path | None = None,
     elections_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> dict[str, int]:
     """Build and verify all Congress (2015–2026), EP 2024, and regional snapshots."""
     counts: dict[str, int] = {}
@@ -2339,6 +2363,7 @@ def build_all_elections(
             offline=offline,
             raw_cache_dir=raw_cache_dir,
             elections_dir=elections_dir,
+            transport=transport,
         )
         counts[f"congress_{eid}"] = len(res)
 
@@ -2346,6 +2371,7 @@ def build_all_elections(
         offline=offline,
         raw_cache_dir=raw_cache_dir,
         elections_dir=elections_dir,
+        transport=transport,
     )
     counts["congress_2023-07"] = len(res_23)
 
@@ -2354,6 +2380,7 @@ def build_all_elections(
         refresh=refresh,
         raw_cache_dir=raw_cache_dir,
         elections_dir=elections_dir,
+        transport=transport,
     )
     counts["congress_2026-11"] = len(res_26)
 
@@ -2361,6 +2388,7 @@ def build_all_elections(
         offline=offline,
         raw_cache_dir=raw_cache_dir,
         elections_dir=elections_dir,
+        transport=transport,
     )
     counts["europarl_2024-06"] = len(ep)
 
@@ -2368,6 +2396,7 @@ def build_all_elections(
         offline=offline,
         raw_cache_dir=raw_cache_dir,
         elections_dir=elections_dir,
+        transport=transport,
     )
     counts["regional_2024_2026"] = len(reg)
     return counts

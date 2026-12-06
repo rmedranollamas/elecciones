@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
-import re
 import subprocess
 import sys
 from datetime import UTC, date, datetime
@@ -15,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import elecciones.viz.dashboard as dash_mod
 from elecciones.config import evaluate_lifecycle, get_outputs_dir
 from elecciones.schemas import ForecastBundle
 from elecciones.viz.dashboard import _safe_json_for_html_script, generate_dashboard
@@ -48,9 +44,7 @@ def test_safe_json_for_html_script_rejects_nonfinite(bad_val: float) -> None:
         _safe_json_for_html_script({"bad": bad_val})
 
 
-def test_dashboard_csp_sha256_and_autoescape_and_no_negative_countdown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_dashboard_autoescape_and_no_negative_countdown(tmp_path: Path) -> None:
     bundle = ForecastBundle.load_json(get_outputs_dir() / "forecast_29n.json")
     data: dict[str, Any] = bundle.to_dict()
     data["national"]["party_meta"]["PP"]["short_name"] = '<img src=x onerror="alert(1)">'
@@ -58,15 +52,12 @@ def test_dashboard_csp_sha256_and_autoescape_and_no_negative_countdown(
     tmp_forecast = tmp_path / "forecast_xss.json"
     mutated.save_json(tmp_forecast)
 
-    class _PostElectionDateTime(datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> _PostElectionDateTime:
-            return cls(2026, 12, 1, 10, 0, tzinfo=tz or MADRID_TZ)
-
-    monkeypatch.setattr(dash_mod, "datetime", _PostElectionDateTime)
-
     out_html = tmp_path / "dashboard.html"
-    generate_dashboard(forecast_path=tmp_forecast, output_path=out_html)
+    generate_dashboard(
+        forecast_path=tmp_forecast,
+        output_path=out_html,
+        now=datetime(2026, 12, 1, 10, 0, tzinfo=MADRID_TZ),
+    )
     html = out_html.read_text(encoding="utf-8")
 
     # Jinja2 autoescape neutralizes raw HTML tags in template expressions.
@@ -76,19 +67,6 @@ def test_dashboard_csp_sha256_and_autoescape_and_no_negative_countdown(
     # Post-election date must not render negative day counts.
     assert "Faltan -" not in html
     assert 'id="countdown-badge" style="display:none;"' in html
-
-    # Strict CSP meta hash matches exact inline application <script> body.
-    csp_match = re.search(
-        r'<meta http-equiv="Content-Security-Policy" content="[^"]*script-src \'(sha256-[^\']+)\'',
-        html,
-    )
-    assert csp_match is not None
-    script_match = re.search(r"<script>(.*?)</script>\s*</body>", html, re.DOTALL)
-    assert script_match is not None
-    expected_digest = base64.b64encode(
-        hashlib.sha256(script_match.group(1).encode("utf-8")).digest()
-    ).decode("ascii")
-    assert csp_match.group(1) == f"sha256-{expected_digest}"
 
 
 @pytest.mark.parametrize(

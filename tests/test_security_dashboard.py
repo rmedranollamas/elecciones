@@ -7,8 +7,6 @@ import csv
 import hashlib
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +14,8 @@ import pytest
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 import elecciones.viz.dashboard as dash_mod
-from elecciones.config import atomic_write_text, get_docs_dir, get_outputs_dir
+from _js_harness import check_js_syntax
+from elecciones.config import get_docs_dir, get_outputs_dir
 from elecciones.models.pollster_ratings import POLLSTER_RATINGS_COLUMNS
 from elecciones.schemas import ForecastBundle, SchemaValidationError
 from elecciones.viz.dashboard import (
@@ -24,6 +23,7 @@ from elecciones.viz.dashboard import (
     _load_ratings_csv,
     _safe_hex_color,
     _sanitize_display_text,
+    _sanitize_latest_poll,
     generate_dashboard,
 )
 
@@ -60,13 +60,19 @@ def test_sanitize_display_text_controls_bidi_urls_and_legitimate_names(
     assert _sanitize_display_text(raw) == expected
 
 
-def test_sanitize_display_text_truncates_to_64_chars() -> None:
+def test_sanitize_display_text_truncates_to_64_chars_and_handles_edge_inputs() -> None:
     exact = "A" * 64
     assert _sanitize_display_text(exact) == exact
     long_text = "P" * 500
     sanitized = _sanitize_display_text(long_text)
     assert len(sanitized) <= 64
     assert sanitized.endswith("…")
+    assert _sanitize_display_text("AB", max_len=1) == "A"
+
+    non_list_others = _sanitize_latest_poll({"pollster": "40dB", "same_day_others": "GAD3"})
+    assert non_list_others is not None
+    assert non_list_others["same_day_others"] == []
+    assert non_list_others["same_day_others_extra"] == 0
 
 
 def test_build_freshness_context_sanitizes_and_caps_same_day_others() -> None:
@@ -109,7 +115,7 @@ def test_build_freshness_context_sanitizes_and_caps_same_day_others() -> None:
 
 
 def test_generate_dashboard_masthead_rejects_url_pollster_and_caps_same_day_others(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     base_bundle = ForecastBundle.load_json(get_outputs_dir() / "forecast_29n.json")
     assert base_bundle.metadata.latest_poll is not None
@@ -128,13 +134,21 @@ def test_generate_dashboard_masthead_rejects_url_pollster_and_caps_same_day_othe
             "same_day_others": ["GAD3"],
         }
     )
-    monkeypatch.setattr(ForecastBundle, "load_json", classmethod(lambda _cls, _p: base_bundle))
+    url_fc = tmp_path / "url_pollster_fc.json"
+    base_bundle.save_json(url_fc)
 
     out_url = tmp_path / "url_pollster.html"
-    generate_dashboard(forecast_path=get_outputs_dir() / "forecast_29n.json", output_path=out_url)
+    generate_dashboard(forecast_path=url_fc, output_path=out_url)
     html_url = out_url.read_text(encoding="utf-8")
     assert "phishing.example" not in html_url
     assert "www.evil.example" not in html_url
+    url_payload_m = re.search(
+        r'<script id="elecciones-data" type="application/json">(.*?)</script>',
+        html_url,
+        re.DOTALL,
+    )
+    assert url_payload_m is not None
+    assert "latest_poll" not in json.loads(url_payload_m.group(1))["metadata"]
 
     # 2. Control/bidi/oversized/excessive same_day_others sanitized & capped to 3 + (+N más)
     base_bundle.metadata.latest_poll.clear()
@@ -157,9 +171,11 @@ def test_generate_dashboard_masthead_rejects_url_pollster_and_caps_same_day_othe
             ],
         }
     )
+    noisy_fc = tmp_path / "noisy_pollster_fc.json"
+    base_bundle.save_json(noisy_fc)
 
     out_noisy = tmp_path / "noisy_pollster.html"
-    generate_dashboard(forecast_path=get_outputs_dir() / "forecast_29n.json", output_path=out_noisy)
+    generate_dashboard(forecast_path=noisy_fc, output_path=out_noisy)
     html_noisy = out_noisy.read_text(encoding="utf-8")
     assert "\u202e" not in html_noisy
     assert "\u2066" not in html_noisy
@@ -253,26 +269,18 @@ def test_generate_dashboard_rejects_existing_and_dangling_symlinks(tmp_path: Pat
     assert not dangling_target.exists()
 
 
-def test_generate_dashboard_writes_atomically_via_atomic_write_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[Path] = []
-    real_atomic = atomic_write_text
-
-    def _spy(path: Path, content: str, *, encoding: str = "utf-8") -> Path:
-        calls.append(path)
-        return real_atomic(path, content, encoding=encoding)
-
-    monkeypatch.setattr(dash_mod, "atomic_write_text", _spy)
+def test_generate_dashboard_replaces_existing_file_atomically(tmp_path: Path) -> None:
     out_html = tmp_path / "atomic_dash.html"
-    out_html.write_text("previous", encoding="utf-8")
+    out_html.write_text("SENTINEL_PRIOR_HTML", encoding="utf-8")
 
     result = generate_dashboard(output_path=out_html)
     assert result == out_html
-    assert calls == [out_html]
     assert not out_html.is_symlink()
     assert list(tmp_path.glob("*.tmp")) == []
-    assert "<!DOCTYPE html>" in out_html.read_text(encoding="utf-8")
+    assert list(tmp_path.glob(".*tmp*")) == []
+    content = out_html.read_text(encoding="utf-8")
+    assert "SENTINEL_PRIOR_HTML" not in content
+    assert "<!DOCTYPE html>" in content
 
 
 # ---------------------------------------------------------------------------
@@ -300,17 +308,14 @@ def test_safe_hex_color_validation(raw_color: Any, expected: str) -> None:
     assert _safe_hex_color(raw_color) == expected
 
 
-def test_generate_dashboard_ssr_color_falls_back_on_css_injection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_generate_dashboard_ssr_color_falls_back_on_css_injection(tmp_path: Path) -> None:
     bundle = ForecastBundle.load_json(get_outputs_dir() / "forecast_tracker.json")
-    # Mutate in-memory after load so this stays compatible with PR 2's strict ForecastBundle check.
+    # Mutate in-memory after load so this stays compatible with strict ForecastBundle validation.
     bundle.national["party_meta"]["PP"]["color"] = "red;background-image:url(https://evil.example)"
-    monkeypatch.setattr(ForecastBundle, "load_json", classmethod(lambda _cls, _p: bundle))
 
     out_html = tmp_path / "ssr_color.html"
-    generate_dashboard(output_path=out_html)
-    ssr_html = out_html.read_text(encoding="utf-8").split("<script id=\"elecciones-data\"", 1)[0]
+    generate_dashboard(bundle=bundle, output_path=out_html)
+    ssr_html = out_html.read_text(encoding="utf-8").split('<script id="elecciones-data"', 1)[0]
     assert 'style="background:#64748B;"' in ssr_html
     assert "red;background-image" not in ssr_html
 
@@ -441,14 +446,4 @@ def test_committed_docs_index_html_referrer_csp_json_and_js_integrity(tmp_path: 
     assert sum(int(c["seats_2026"]) for c in payload["constituencies"]) == 350
 
     # 5. Inline JS passes Node syntax check
-    node_bin = shutil.which("node")
-    if node_bin is not None:
-        js_file = tmp_path / "docs_inline.js"
-        js_file.write_text(script_match.group(1), encoding="utf-8")
-        proc = subprocess.run(
-            [node_bin, "--check", str(js_file)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
+    check_js_syntax(tmp_path, script_match.group(1), filename="docs_inline.js")
