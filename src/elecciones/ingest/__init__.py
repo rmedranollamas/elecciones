@@ -61,6 +61,7 @@ def fetch_all(
     metadata_dir: Path | None = None,
     elections_dir: Path | None = None,
     polls_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
     """Run full ingestion pipeline (2015–2026 + ongoing tracker) and return diagnostics."""
     target_cycle = resolve_cycle_id(cycle) if cycle is not None else None
@@ -110,16 +111,19 @@ def fetch_all(
         offline=const_offline,
         metadata_dir=metadata_dir,
         raw_cache_dir=raw_cache_dir,
+        transport=transport,
     )
     parties = build_parties_catalog(
         offline=parties_offline,
         metadata_dir=metadata_dir,
         raw_cache_dir=raw_cache_dir,
+        transport=transport,
     )
     election_counts = build_all_elections(
         offline=elec_offline,
         raw_cache_dir=raw_cache_dir,
         elections_dir=elections_dir,
+        transport=transport,
     )
     # Refresh 29-N results until mid-Dec 2026 (captures Dec 4 CERA scrutiny when live),
     # never during LOREG Art. 69.7 blackout or when scoped to cycle='next'.
@@ -137,6 +141,7 @@ def fetch_all(
                 refresh=True,
                 raw_cache_dir=raw_cache_dir,
                 elections_dir=elections_dir,
+                transport=transport,
             )
             election_counts["congress_2026-11"] = len(res_26)
         except (httpx.HTTPError, OSError, SchemaValidationError, ValueError) as exc:
@@ -151,6 +156,7 @@ def fetch_all(
         offline=hist_polls_offline,
         raw_cache_dir=raw_cache_dir,
         polls_dir=polls_dir,
+        transport=transport,
     )
     polls_2026 = build_national_2026_polls(
         offline=polls_2026_offline,
@@ -158,6 +164,7 @@ def fetch_all(
         refresh_static=refresh_static and not skip_live_2026,
         raw_cache_dir=raw_cache_dir,
         polls_dir=polls_dir,
+        transport=transport,
     )
     reg_polls = build_regional_2026_polls(
         offline=reg_2026_offline,
@@ -165,18 +172,21 @@ def fetch_all(
         refresh_static=refresh_static and not skip_live_2026,
         raw_cache_dir=raw_cache_dir,
         polls_dir=polls_dir,
+        transport=transport,
     )
     tracker_polls = build_national_tracker_polls(
         offline=skip_live_tracker,
         refresh_live=refresh_live and not skip_live_tracker,
         raw_cache_dir=raw_cache_dir,
         polls_dir=polls_dir,
+        transport=transport,
     )
     reg_tracker_polls = build_regional_tracker_polls(
         offline=skip_live_tracker,
         refresh_live=refresh_live and not skip_live_tracker,
         raw_cache_dir=raw_cache_dir,
         polls_dir=polls_dir,
+        transport=transport,
     )
 
     manual_csv = ensure_manual_polls_template(
@@ -193,6 +203,7 @@ def fetch_all(
         metadata_dir=metadata_dir,
         elections_dir=elections_dir,
         national_2026_polls=polls_2026_with_manual,
+        transport=transport,
     )
 
     manual_next_csv = ensure_manual_polls_template(polls_root / "manual_polls_next.csv")
@@ -209,6 +220,7 @@ def fetch_all(
                 offline=offline,
                 refresh_live=refresh_live,
                 raw_cache_dir=raw_cache_dir,
+                transport=transport,
             )
             brujula_polls = parse_brujula_polls(js_path)
             brujula_report = reconcile_with_brujula(polls_2026_with_manual, brujula_polls)

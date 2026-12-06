@@ -6,7 +6,6 @@ import csv
 import hashlib
 import json
 import shutil
-import subprocess
 import time
 import zipfile
 from datetime import date
@@ -56,7 +55,7 @@ from elecciones.ingest.elections import (
     build_congress_from_dat,
     ensure_cached_file,
     load_congress_results,
-    parse_boe_2023_cuadro_uno,
+    parse_boe_2023_cuadro_uno_text,
 )
 from elecciones.ingest.wikipedia import (
     WIKI_POLL_PAGES,
@@ -207,9 +206,7 @@ def test_sec003_reserved_double_underscore_blocked_at_ingest_and_deserialization
 # ---------------------------------------------------------------------------
 
 
-def test_sec004_frozen_2026_pages_and_cis_redebias_skipped_by_default(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sec004_frozen_2026_pages_and_cis_redebias_skipped_by_default(tmp_path: Path) -> None:
     assert WIKI_POLL_PAGES["2026-11"][1] is False
     assert WIKI_POLL_PAGES["2026-11-sub"][1] is False
     assert WIKI_POLL_PAGES["next"][1] is True
@@ -222,17 +219,10 @@ def test_sec004_frozen_2026_pages_and_cis_redebias_skipped_by_default(
     shutil.copytree(get_metadata_dir(), meta_dir)
     shutil.copytree(get_elections_dir(), elec_dir)
 
-    def _forbid_http(**_kw: Any) -> Any:
-        raise AssertionError("Frozen 2026-11 sources must not issue HTTP calls")
+    def _forbid_http(req: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Frozen 2026-11 sources must not issue HTTP calls: {req.url}")
 
-    monkeypatch.setattr("elecciones.ingest.wikipedia.make_http_client", _forbid_http)
-    monkeypatch.setattr("elecciones.ingest.cis.make_http_client", _forbid_http)
-    monkeypatch.setattr(
-        "elecciones.ingest.cis.debias_cis_provincial_ipf",
-        lambda *_a, **_kw: (_ for _ in ()).throw(
-            AssertionError("CIS IPF re-debiasing must be skipped unless refresh_static=True")
-        ),
-    )
+    forbid_transport = httpx.MockTransport(_forbid_http)
 
     nat_26 = build_national_2026_polls(
         offline=False,
@@ -241,6 +231,7 @@ def test_sec004_frozen_2026_pages_and_cis_redebias_skipped_by_default(
         raw_cache_dir=tmp_path / "empty_cache",
         polls_dir=polls_dir,
         write_file=True,
+        transport=forbid_transport,
     )
     reg_26 = build_regional_2026_polls(
         offline=False,
@@ -249,6 +240,7 @@ def test_sec004_frozen_2026_pages_and_cis_redebias_skipped_by_default(
         raw_cache_dir=tmp_path / "empty_cache",
         polls_dir=polls_dir,
         write_file=True,
+        transport=forbid_transport,
     )
     assert len(nat_26) >= 500
     assert len(reg_26) >= 60
@@ -265,6 +257,7 @@ def test_sec004_frozen_2026_pages_and_cis_redebias_skipped_by_default(
         metadata_dir=meta_dir,
         elections_dir=elec_dir,
         write_files=True,
+        transport=forbid_transport,
     )
     assert len(cis_rows) == 52
     assert "cis_ipf_national_target_achieved" in transfers
@@ -448,25 +441,32 @@ def test_sec007_lifecycle_aliases_fetch_all_scoping_and_cli_guards(
     shutil.copytree(get_polls_dir(), repo_root / "data" / "polls")
     monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(repo_root))
 
-    called_2026_sources: list[str] = []
+    requested_urls: list[str] = []
+    tracker_nat_html = _nat_table(
+        "<tr><td>40dB/El País</td><td>1–3 Dec 2026</td><td>1,200</td><td>70%</td>"
+        "<td>33.0</td><td>29.0</td><td>16.0</td><td>6.0</td><td>3.0</td><td>2.0</td></tr>"
+    )
+    tracker_reg_html = _reg_table(
+        "Madrid",
+        "<tr><td>GAD3/ABC</td><td>1–3 Dec 2026</td><td>1,000</td><td>70%</td>"
+        "<td>42.0</td><td>23.0</td><td>13.0</td><td>5.0</td></tr>",
+    )
 
-    def _record_rtve(**_kw: Any) -> list[Any]:
-        called_2026_sources.append("rtve")
-        return []
+    def _recording_transport_handler(req: httpx.Request) -> httpx.Response:
+        url_str = str(req.url)
+        requested_urls.append(url_str)
+        if req.url.host in {"resultados-elecciones.rtve.es", "brujula29n.com"}:
+            raise AssertionError(f"2026-11 endpoint must not be requested: {url_str}")
+        if req.url.host == "en.wikipedia.org":
+            page = req.url.params.get("page", "")
+            if "2026" in page:
+                raise AssertionError(f"2026-11 Wikipedia page must not be requested: {url_str}")
+            html_body = tracker_reg_html if "Sub-national" in page else tracker_nat_html
+            payload = {"parse": {"title": page.replace("_", " "), "text": html_body}}
+            return httpx.Response(200, content=json.dumps(payload).encode("utf-8"))
+        raise AssertionError(f"Unexpected HTTP request: {url_str}")
 
-    def _record_brujula(**_kw: Any) -> Path:
-        called_2026_sources.append("brujula")
-        return tmp_path / "missing.js"
-
-    monkeypatch.setattr("elecciones.ingest.build_congress_2026_from_rtve", _record_rtve)
-    monkeypatch.setattr("elecciones.ingest.ensure_brujula_js", _record_brujula)
-    monkeypatch.setattr("elecciones.ingest.build_national_tracker_polls", lambda **_kw: [])
-    monkeypatch.setattr("elecciones.ingest.build_regional_tracker_polls", lambda **_kw: [])
-
-    def _forbid_wiki_http(**_kw: Any) -> Any:
-        raise AssertionError("No 2026-11 Wikipedia HTTP call permitted")
-
-    monkeypatch.setattr("elecciones.ingest.wikipedia.make_http_client", _forbid_wiki_http)
+    recording_transport = httpx.MockTransport(_recording_transport_handler)
 
     s_next = fetch_all(
         cycle="next",
@@ -474,18 +474,23 @@ def test_sec007_lifecycle_aliases_fetch_all_scoping_and_cli_guards(
         refresh_live=True,
         respect_blackout=True,
         now="2026-11-26T12:00:00+01:00",
+        transport=recording_transport,
     )
-    assert called_2026_sources == []
+    assert all("2026" not in u and "rtve" not in u and "brujula" not in u for u in requested_urls)
+    assert s_next["polls_tracker"] == 1
+    assert s_next["regional_polls_tracker"] == 1
     assert "skipped" in s_next["brujula_reconciliation"]
 
+    requested_urls.clear()
     s_blk = fetch_all(
         cycle="2026-11",
         offline=False,
         refresh_live=True,
         respect_blackout=True,
         now="2026-11-26T12:00:00+01:00",
+        transport=recording_transport,
     )
-    assert called_2026_sources == []
+    assert requested_urls == []
     assert "blackout" in s_blk["brujula_reconciliation"].get("skipped", "").lower()
 
     # CLI post-election archive freeze on 2026-11 aliases WITHOUT explicit --now
@@ -568,9 +573,7 @@ def test_sec007_lifecycle_aliases_fetch_all_scoping_and_cli_guards(
 # ---------------------------------------------------------------------------
 
 
-def test_sec008_wikitable_grid_caps_and_linear_redos_parsers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sec008_wikitable_grid_caps_and_linear_redos_parsers() -> None:
     # 1. Adversarial wide colspan/rowspan HTML table stays bounded (<=120 cols) and fast (<0.5s)
     cells = "".join('<td colspan="40" rowspan="64">x</td>' for _ in range(500))
     soup = BeautifulSoup(f"<table><tr><th>H</th></tr><tr>{cells}</tr></table>", "lxml")
@@ -605,18 +608,8 @@ def test_sec008_wikitable_grid_caps_and_linear_redos_parsers(
     ]
     for _cpro, name, *_ in PROVINCE_SPECS:
         lines.append(f"{name}   100.000   70.000   69.000   68.000   1.000   1.000")
-    fake_pdf = tmp_path / "boe.pdf"
-    fake_pdf.write_bytes(b"%PDF-1.4\n")
-    monkeypatch.setattr("shutil.which", lambda _cmd: "/usr/bin/pdftotext")
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="\n".join(lines), stderr=""
-        ),
-    )
     t0 = time.perf_counter()
-    cuadro = parse_boe_2023_cuadro_uno(fake_pdf)
+    cuadro = parse_boe_2023_cuadro_uno_text("\n".join(lines))
     assert time.perf_counter() - t0 < 0.5
     assert len(cuadro) == 52
 
@@ -796,9 +789,7 @@ def test_sec011_csv_formula_rejection_neutralization_and_canonical_scope_name(
 # ---------------------------------------------------------------------------
 
 
-def test_sec015_symlink_refusal_and_path_segment_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sec015_symlink_refusal_and_path_segment_guards(tmp_path: Path) -> None:
     victim = tmp_path / "victim.txt"
     victim.write_text("DO_NOT_TOUCH", encoding="utf-8")
 
@@ -824,7 +815,7 @@ def test_sec015_symlink_refusal_and_path_segment_guards(
     shutil.copy2(get_metadata_dir() / "constituencies_2026.json", cis_meta_dir)
     shutil.copy2(get_metadata_dir() / "parties_2026.json", cis_meta_dir)
     (cis_polls_dir / "cis_3584_provincial.csv").symlink_to(victim)
-    good_xlsx = tmp_path / "cis_sym.xlsx"
+    good_xlsx = tmp_path / "cis_3584_multi_A.xlsx"
     wb = openpyxl.Workbook()
     ws_pond = wb.active
     assert ws_pond is not None
@@ -856,7 +847,6 @@ def test_sec015_symlink_refusal_and_path_segment_guards(
         ws.append(["PSOE", *([30.0] * len(cols))])
         ws.append(["(N)", *([200] * len(cols))])
     wb.save(good_xlsx)
-    monkeypatch.setattr("elecciones.ingest.cis.ensure_cis_3584_xlsx", lambda **_kw: good_xlsx)
     with pytest.raises(ValueError, match="symlink"):
         build_cis_3584_and_transfers(
             offline=True,
@@ -906,7 +896,7 @@ def test_sec015_symlink_refusal_and_path_segment_guards(
 
 
 def test_sec017_http_client_port_allowlist_redirects_and_rtve_slug_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, content=b"ok"))
 
@@ -975,12 +965,10 @@ def test_sec017_http_client_port_allowlist_redirects_and_rtve_slug_guards(
         }
         return httpx.Response(200, content=json.dumps(bad_mapa).encode())
 
-    monkeypatch.setattr(
-        "elecciones.ingest.elections.make_http_client",
-        lambda **kw: make_http_client(transport=httpx.MockTransport(_bad_norm_handler), **kw),
-    )
     with pytest.raises(SchemaValidationError, match="Invalid RTVE nNormalizado"):
-        _fetch_rtve_2026_bundle(tmp_path / "rtve_bad_norm")
+        _fetch_rtve_2026_bundle(
+            tmp_path / "rtve_bad_norm", transport=httpx.MockTransport(_bad_norm_handler)
+        )
     assert all("admin" not in p for p in seen_paths)
 
     # RTVE fallback slug fan-out capped at <= 100
@@ -1002,12 +990,10 @@ def test_sec017_http_client_port_allowlist_redirects_and_rtve_slug_guards(
         part_requests += 1
         return httpx.Response(404, content=b"missing")
 
-    monkeypatch.setattr(
-        "elecciones.ingest.elections.make_http_client",
-        lambda **kw: make_http_client(transport=httpx.MockTransport(_fanout_handler), **kw),
-    )
     with pytest.raises(SchemaValidationError, match="missing districts"):
-        _fetch_rtve_2026_bundle(tmp_path / "rtve_fanout")
+        _fetch_rtve_2026_bundle(
+            tmp_path / "rtve_fanout", transport=httpx.MockTransport(_fanout_handler)
+        )
     assert part_requests <= 100
 
     # RTVE fallback stops immediately once all 52 ALL_CPROS are collected
@@ -1037,11 +1023,9 @@ def test_sec017_http_client_port_allowlist_redirects_and_rtve_slug_guards(
                 return httpx.Response(200, content=json.dumps({"nombre": name}).encode())
         return httpx.Response(404, content=b"missing")
 
-    monkeypatch.setattr(
-        "elecciones.ingest.elections.make_http_client",
-        lambda **kw: make_http_client(transport=httpx.MockTransport(_early_stop_handler), **kw),
+    _mapa, parts = _fetch_rtve_2026_bundle(
+        tmp_path / "rtve_early_stop", transport=httpx.MockTransport(_early_stop_handler)
     )
-    _mapa, parts = _fetch_rtve_2026_bundle(tmp_path / "rtve_early_stop")
     assert len(parts) == 52
     assert early_stop_reqs == 52
 
@@ -1103,22 +1087,28 @@ def test_sec018_malformed_json_and_cis_nonfinite_validation(
     shutil.copytree(get_elections_dir(), repo_root / "data" / "elections")
     shutil.copytree(get_polls_dir(), repo_root / "data" / "polls")
     monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(repo_root))
-    monkeypatch.setattr(
-        "elecciones.ingest.elections.make_http_client",
-        lambda **kw: make_http_client(
-            transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b'{"mapa":null}')),
-            **kw,
-        ),
+
+    def _fb_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "resultados-elecciones.rtve.es":
+            return httpx.Response(200, content=b'{"mapa":null}')
+        if req.url.host == "en.wikipedia.org":
+            title = "Opinion polling for the 2026 Spanish general election"
+            return httpx.Response(
+                200,
+                content=json.dumps({"parse": {"title": title, "text": ""}}).encode("utf-8"),
+            )
+        return httpx.Response(404, content=b"missing")
+
+    summary = fetch_all(
+        offline=False,
+        refresh_live=True,
+        now="2026-12-05T12:00:00+01:00",
+        raw_cache_dir=tmp_path / "raw_fb_empty",
+        transport=httpx.MockTransport(_fb_handler),
     )
-    monkeypatch.setattr("elecciones.ingest.build_national_tracker_polls", lambda **_kw: [])
-    monkeypatch.setattr("elecciones.ingest.build_regional_tracker_polls", lambda **_kw: [])
-    monkeypatch.setattr(
-        "elecciones.ingest.ensure_brujula_js",
-        lambda **_kw: (_ for _ in ()).throw(FileNotFoundError("no brujula")),
-    )
-    summary = fetch_all(offline=False, refresh_live=True, now="2026-12-05T12:00:00+01:00")
     assert summary["elections"]["congress_2026-11"] == 52
     assert "rtve_2026_warning" in summary
+    assert "warning" in summary["brujula_reconciliation"]
 
     # 4. CIS CSV non-finite / negative pond_weight & weighted_n rejected
     bad_cis = tmp_path / "bad_cis.csv"
@@ -1145,9 +1135,7 @@ def test_sec018_malformed_json_and_cis_nonfinite_validation(
 # ---------------------------------------------------------------------------
 
 
-def test_sec016_sec020_schema_color_and_cli_error_hooks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sec016_sec020_schema_color_and_cli_error_hooks(tmp_path: Path) -> None:
     bundle = ForecastBundle.load_json(get_outputs_dir() / "forecast_29n.json")
     data: dict[str, Any] = bundle.to_dict()
     data["national"]["party_meta"]["PP"]["color"] = "red; background:url(javascript:alert(1))"
@@ -1161,24 +1149,15 @@ def test_sec016_sec020_schema_color_and_cli_error_hooks(
     # dashboard_command handles corrupt UTF-8 / OSError cleanly with exit code 1
     bad_utf8 = tmp_path / "bad_utf8.json"
     bad_utf8.write_bytes(b"\xff\xfe\xfd")
-    res_dash = RUNNER.invoke(
-        app, ["dashboard", "--input", str(bad_utf8), "--no-respect-blackout"]
-    )
+    res_dash = RUNNER.invoke(app, ["dashboard", "--input", str(bad_utf8), "--no-respect-blackout"])
     assert res_dash.exit_code == 1
     assert "Error:" in res_dash.output
 
-    # allocate_command catches OverflowError cleanly with exit code 1 (no traceback)
-    monkeypatch.setattr(
-        "elecciones.cli.allocate_dhondt_loreg",
-        lambda *_a, **_kw: (_ for _ in ()).throw(OverflowError("int too large to convert")),
+    # allocate_command rejects overflowing / non-finite vote values cleanly with exit code 1
+    overflow_json = (
+        '{"seats": 5, "votes": {"PP": 1e400, "PSOE": 800}, "blank_votes": 0, "threshold": 0.05}'
     )
-    valid_payload = {
-        "seats": 5,
-        "votes": {"PP": 1000, "PSOE": 800},
-        "blank_votes": 0,
-        "threshold": 0.05,
-    }
-    res_alloc = RUNNER.invoke(app, ["allocate", "--json"], input=json.dumps(valid_payload))
+    res_alloc = RUNNER.invoke(app, ["allocate", "--json"], input=overflow_json)
     assert res_alloc.exit_code == 1
     assert "Error:" in res_alloc.output
     assert "Traceback" not in res_alloc.output

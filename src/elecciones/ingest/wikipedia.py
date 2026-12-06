@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
+import httpx
 from bs4 import BeautifulSoup, Tag
 
 from elecciones.config import (
@@ -223,6 +224,7 @@ def ensure_wiki_html(
     refresh_live: bool = True,
     refresh_static: bool = False,
     raw_cache_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> Path:
     """Return local path to cached MediaWiki HTML, fetching if missing or live refresh."""
     title, is_live = WIKI_POLL_PAGES[cache_key]
@@ -245,7 +247,7 @@ def ensure_wiki_html(
         "https://en.wikipedia.org/w/api.php?action=parse"
         f"&page={encoded_title}&redirects=1&prop=text&formatversion=2&format=json"
     )
-    with make_http_client(timeout=45.0) as client:
+    with make_http_client(timeout=45.0, transport=transport) as client:
         raw_bytes = stream_download_bytes(client, url, max_bytes=20 * 1024 * 1024)
         payload = json.loads(raw_bytes)
     if "error" in payload or "parse" not in payload:
@@ -833,24 +835,34 @@ _MAX_SCRAPED_FIELDWORK_SPAN_DAYS: Final[int] = 60
 _MAX_POLLS_PER_PAGE: Final[int] = 2_500
 
 
+def _resolve_reference_date(now: date | datetime | None = None) -> date:
+    if now is None:
+        return datetime.now(MADRID_TZ).date()
+    if isinstance(now, datetime):
+        return now.astimezone(MADRID_TZ).date() if now.tzinfo is not None else now.date()
+    return now
+
+
 def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table parser
     html_path: Path,
     *,
     page_key: str,
     target_election_id: str,
+    now: date | datetime | None = None,
 ) -> list[PollRecord]:
     """Parse all valid ``Voting intention estimates`` tables from a Wikipedia poll page."""
+    ref_date = _resolve_reference_date(now)
     soup = BeautifulSoup(html_path.read_text(encoding="utf-8"), "lxml")
     tables = soup.find_all("table", class_="wikitable")
     top_years = _PAGE_TABLE_TOP_YEARS.get(
         page_key,
-        (datetime.now(MADRID_TZ).year, datetime.now(MADRID_TZ).year),
+        (ref_date.year, ref_date.year),
     )
     if target_election_id in _CYCLE_WINDOWS:
         low_date, high_date = _CYCLE_WINDOWS[target_election_id]
     elif target_election_id == CURRENT_TRACKER_CYCLE_ID:
         low_date = TRACKER_CYCLE_START_DATE
-        high_date = datetime.now(MADRID_TZ).date() + timedelta(days=2)
+        high_date = ref_date + timedelta(days=2)
     else:
         raise KeyError(f"Unsupported election cycle window: {target_election_id!r}")
 
@@ -871,7 +883,7 @@ def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table par
     if _is_redirected_prior_cycle(html_path, page_key):
         return []
 
-    now_madrid_year = max(2026, datetime.now(MADRID_TZ).year)
+    now_madrid_year = max(2026, ref_date.year)
     for tbl_idx, tbl in enumerate(voting_tables):
         if target_election_id == CURRENT_TRACKER_CYCLE_ID:
             cur_year = _infer_tracker_heading_year(tbl, now_madrid_year)
@@ -941,7 +953,7 @@ def parse_national_wiki_html(  # noqa: C901 — complex Wikipedia poll table par
             d_start, d_end, cur_year = date_parsed
             if target_election_id == CURRENT_TRACKER_CYCLE_ID:
                 tracker_ceiling = (
-                    datetime.now(MADRID_TZ).date() + timedelta(days=2)
+                    ref_date + timedelta(days=2)
                     if high_date.year >= 2090
                     else high_date
                 )
@@ -1088,8 +1100,10 @@ def parse_regional_wiki_html(  # noqa: C901 — subnational Wikipedia poll table
     *,
     min_date: date = date(2023, 7, 24),
     max_date: date | None = BLACKOUT_CUTOFF_DATE_2026,
+    now: date | datetime | None = None,
 ) -> list[RegionalPollRecord]:
     """Parse sub-national Wikipedia tables keeping validated vote-% polls only."""
+    ref_date = _resolve_reference_date(now)
     soup = BeautifulSoup(html_path.read_text(encoding="utf-8"), "lxml")
     tables = soup.find_all("table", class_="wikitable")
     records: list[RegionalPollRecord] = []
@@ -1114,7 +1128,7 @@ def parse_regional_wiki_html(  # noqa: C901 — subnational Wikipedia poll table
             and _is_redirected_prior_cycle(html_path, "next-sub")
         ):
             return []
-        cur_year = datetime.now(MADRID_TZ).year if max_date is None else max_date.year
+        cur_year = ref_date.year if max_date is None else max_date.year
         if max_date is None:
             cur_year = _infer_tracker_heading_year(tbl, max(2026, cur_year))
         prev_end_month: int | None = None
@@ -1149,7 +1163,7 @@ def parse_regional_wiki_html(  # noqa: C901 — subnational Wikipedia poll table
                 continue
             d_start, d_end, cur_year = date_parsed
             if max_date is None and min_date >= TRACKER_CYCLE_START_DATE:
-                reg_ceiling = datetime.now(MADRID_TZ).date() + timedelta(days=2)
+                reg_ceiling = ref_date + timedelta(days=2)
                 while (
                     d_end > reg_ceiling
                     and cur_year > 2026
@@ -1415,6 +1429,7 @@ def build_national_2015_2023_polls(
     polls_dir: Path | None = None,
     write_file: bool = True,
     force_overwrite: bool = False,
+    transport: httpx.BaseTransport | None = None,
 ) -> list[PollRecord]:
     """Build ``data/polls/national_2015_2023.csv`` across selected general elections."""
     out_path = (polls_dir or get_polls_dir()) / "national_2015_2023.csv"
@@ -1425,34 +1440,44 @@ def build_national_2015_2023_polls(
     try:
         all_records: list[PollRecord] = list(preserved_older)
         if since <= 2015:
-            p15 = ensure_wiki_html("2015-12", offline=offline, raw_cache_dir=raw_cache_dir)
+            p15 = ensure_wiki_html(
+                "2015-12", offline=offline, raw_cache_dir=raw_cache_dir, transport=transport
+            )
             all_records.extend(
                 parse_national_wiki_html(p15, page_key="2015-12", target_election_id="2015-12")
             )
         if since <= 2016:
-            p16 = ensure_wiki_html("2016-06", offline=offline, raw_cache_dir=raw_cache_dir)
+            p16 = ensure_wiki_html(
+                "2016-06", offline=offline, raw_cache_dir=raw_cache_dir, transport=transport
+            )
             all_records.extend(
                 parse_national_wiki_html(p16, page_key="2016-06", target_election_id="2016-06")
             )
         if since <= 2019:
-            p19a = ensure_wiki_html("2019-04", offline=offline, raw_cache_dir=raw_cache_dir)
+            p19a = ensure_wiki_html(
+                "2019-04", offline=offline, raw_cache_dir=raw_cache_dir, transport=transport
+            )
             all_records.extend(
                 parse_national_wiki_html(p19a, page_key="2019-04", target_election_id="2019-04")
             )
-            p19n = ensure_wiki_html("2019-11", offline=offline, raw_cache_dir=raw_cache_dir)
+            p19n = ensure_wiki_html(
+                "2019-11", offline=offline, raw_cache_dir=raw_cache_dir, transport=transport
+            )
             all_records.extend(
                 parse_national_wiki_html(p19n, page_key="2019-11", target_election_id="2019-11")
             )
         if since <= 2023:
             p23_early = ensure_wiki_html(
-                "2023-07-early", offline=offline, raw_cache_dir=raw_cache_dir
+                "2023-07-early", offline=offline, raw_cache_dir=raw_cache_dir, transport=transport
             )
             all_records.extend(
                 parse_national_wiki_html(
                     p23_early, page_key="2023-07-early", target_election_id="2023-07"
                 )
             )
-            p23 = ensure_wiki_html("2023-07", offline=offline, raw_cache_dir=raw_cache_dir)
+            p23 = ensure_wiki_html(
+                "2023-07", offline=offline, raw_cache_dir=raw_cache_dir, transport=transport
+            )
             all_records.extend(
                 parse_national_wiki_html(p23, page_key="2023-07", target_election_id="2023-07")
             )
@@ -1482,6 +1507,7 @@ def build_national_2026_polls(
     polls_dir: Path | None = None,
     write_file: bool = True,
     force_overwrite: bool = False,
+    transport: httpx.BaseTransport | None = None,
 ) -> list[PollRecord]:
     """Build ``data/polls/national_2026.csv`` (frozen snapshot unless ``refresh_static=True``)."""
     out_path = (polls_dir or get_polls_dir()) / "national_2026.csv"
@@ -1495,6 +1521,7 @@ def build_national_2026_polls(
             refresh_live=refresh_live,
             refresh_static=refresh_static,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
         p26 = ensure_wiki_html(
             "2026-11",
@@ -1502,6 +1529,7 @@ def build_national_2026_polls(
             refresh_live=refresh_live,
             refresh_static=refresh_static,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
     except FileNotFoundError:
         if offline and out_path.is_file():
@@ -1532,6 +1560,7 @@ def build_regional_2026_polls(
     polls_dir: Path | None = None,
     write_file: bool = True,
     force_overwrite: bool = False,
+    transport: httpx.BaseTransport | None = None,
 ) -> list[RegionalPollRecord]:
     """Build ``data/polls/regional_2026.csv`` (frozen snapshot unless ``refresh_static=True``)."""
     out_path = (polls_dir or get_polls_dir()) / "regional_2026.csv"
@@ -1547,6 +1576,7 @@ def build_regional_2026_polls(
             refresh_live=refresh_live,
             refresh_static=refresh_static,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
     except FileNotFoundError:
         if offline and out_path.is_file():
@@ -1576,6 +1606,8 @@ def build_national_tracker_polls(
     polls_dir: Path | None = None,
     write_file: bool = True,
     force_overwrite: bool = False,
+    transport: httpx.BaseTransport | None = None,
+    now: date | datetime | None = None,
 ) -> list[PollRecord]:
     """Build ``data/polls/national_tracker.csv`` from ongoing post-29-N Wikipedia tables."""
     out_path = (polls_dir or get_polls_dir()) / "national_tracker.csv"
@@ -1586,6 +1618,7 @@ def build_national_tracker_polls(
             offline=offline,
             refresh_live=refresh_live,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
         if _is_redirected_prior_cycle(p_next, "next"):
             if existing:
@@ -1593,7 +1626,7 @@ def build_national_tracker_polls(
             records: list[PollRecord] = []
         else:
             records = parse_national_wiki_html(
-                p_next, page_key="next", target_election_id=CURRENT_TRACKER_CYCLE_ID
+                p_next, page_key="next", target_election_id=CURRENT_TRACKER_CYCLE_ID, now=now
             )
     except FileNotFoundError:
         if out_path.is_file():
@@ -1618,6 +1651,8 @@ def build_regional_tracker_polls(
     polls_dir: Path | None = None,
     write_file: bool = True,
     force_overwrite: bool = False,
+    transport: httpx.BaseTransport | None = None,
+    now: date | datetime | None = None,
 ) -> list[RegionalPollRecord]:
     """Build ``data/polls/regional_tracker.csv`` from post-29-N sub-national Wikipedia tables."""
     out_path = (polls_dir or get_polls_dir()) / "regional_tracker.csv"
@@ -1630,6 +1665,7 @@ def build_regional_tracker_polls(
             offline=offline,
             refresh_live=refresh_live,
             raw_cache_dir=raw_cache_dir,
+            transport=transport,
         )
         if _is_redirected_prior_cycle(p_sub, "next-sub"):
             if existing:
@@ -1640,6 +1676,7 @@ def build_regional_tracker_polls(
                 p_sub,
                 min_date=TRACKER_CYCLE_START_DATE,
                 max_date=None,
+                now=now,
             )
     except FileNotFoundError:
         if out_path.is_file():

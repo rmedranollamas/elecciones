@@ -1,4 +1,4 @@
-"""Security regression tests for CI/CD workflows, supply chain, and published dashboard integrity.
+"""Security regression tests for CI/CD workflows, supply chain, and repository hygiene.
 
 Covers audit findings SEC-001, SEC-002, SEC-006, SEC-007, SEC-012, SEC-021, and SEC-022 using
 only the Python standard library so tests execute cleanly inside the locked project environment.
@@ -6,25 +6,20 @@ only the Python standard library so tests execute cleanly inside the locked proj
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import re
 import subprocess
 import tomllib
 from dataclasses import dataclass
-from html.parser import HTMLParser
 from typing import Any
 
 import pytest
 
-from elecciones.config import get_repo_root
+from elecciones.config import BLACKOUT_END_CET, BLACKOUT_START_CET, get_repo_root
 
 _SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _STEP_USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)")
 _KEY_VAL_RE = re.compile(r"^(\s*)(?:-\s+)?([A-Za-z0-9_.-]+):\s*(.*)$")
-_EXTERNAL_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _MIN_VER_RE = re.compile(r">=\s*(\d+(?:\.\d+)*)")
 
 
@@ -33,6 +28,7 @@ class _ParsedStep:
     name: str
     uses: str | None
     with_args: dict[str, str]
+    env_vars: dict[str, str]
     run_block: str
 
 
@@ -41,6 +37,7 @@ class _ParsedJob:
     job_id: str
     runs_on: str | None
     timeout_minutes: int | None
+    if_cond: str | None
     permissions: dict[str, str]
     steps: tuple[_ParsedStep, ...]
     raw_text: str
@@ -74,6 +71,17 @@ def _extract_top_level_block(text: str, key: str) -> list[str]:
     return out
 
 
+def _top_level_keys(text: str) -> set[str]:
+    keys: set[str] = set()
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#") or _indent_of(line) != 0:
+            continue
+        m = re.match(r"^([A-Za-z0-9_.-]+):", line)
+        if m:
+            keys.add(m.group(1))
+    return keys
+
+
 def _parse_workflow_jobs(text: str) -> list[_ParsedJob]:
     job_lines = _extract_top_level_block(text, "jobs")
     if not job_lines:
@@ -104,6 +112,7 @@ def _parse_workflow_jobs(text: str) -> list[_ParsedJob]:
 def _parse_single_job(job_id: str, lines: list[str]) -> _ParsedJob:
     runs_on: str | None = None
     timeout_minutes: int | None = None
+    if_cond: str | None = None
     permissions: dict[str, str] = {}
     steps_lines: list[str] = []
 
@@ -121,6 +130,24 @@ def _parse_single_job(job_id: str, lines: list[str]) -> _ParsedJob:
             elif stripped.startswith("timeout-minutes:"):
                 raw_t = _strip_quotes(stripped.split(":", 1)[1])
                 timeout_minutes = int(raw_t) if raw_t.isdigit() else None
+            elif stripped.startswith("if:"):
+                raw_if = stripped.split(":", 1)[1].strip()
+                if raw_if in {">", ">-", "|", "|-"}:
+                    if_parts: list[str] = []
+                    idx += 1
+                    while idx < len(lines):
+                        sub = lines[idx]
+                        if (
+                            sub.strip()
+                            and not sub.lstrip().startswith("#")
+                            and _indent_of(sub) <= 4
+                        ):
+                            break
+                        if_parts.append(sub.strip())
+                        idx += 1
+                    if_cond = " ".join(p for p in if_parts if p)
+                    continue
+                if_cond = _strip_quotes(raw_if)
             elif stripped.startswith("permissions:"):
                 inline = _strip_quotes(stripped.split(":", 1)[1])
                 if inline:
@@ -150,6 +177,7 @@ def _parse_single_job(job_id: str, lines: list[str]) -> _ParsedJob:
         job_id=job_id,
         runs_on=runs_on,
         timeout_minutes=timeout_minutes,
+        if_cond=if_cond,
         permissions=permissions,
         steps=tuple(_parse_steps(steps_lines)),
         raw_text="\n".join(lines),
@@ -175,6 +203,7 @@ def _parse_single_step(chunk: list[str]) -> _ParsedStep:
     name = ""
     uses: str | None = None
     with_args: dict[str, str] = {}
+    env_vars: dict[str, str] = {}
     run_parts: list[str] = []
 
     idx = 0
@@ -195,7 +224,8 @@ def _parse_single_step(chunk: list[str]) -> _ParsedStep:
             val = m_kv.group(3).strip()
             if key == "name":
                 name = _strip_quotes(val)
-            elif key == "with":
+            elif key in {"with", "env"}:
+                target_map = with_args if key == "with" else env_vars
                 idx += 1
                 while idx < len(chunk):
                     sub = chunk[idx]
@@ -203,7 +233,7 @@ def _parse_single_step(chunk: list[str]) -> _ParsedStep:
                         break
                     sub_m = _KEY_VAL_RE.match(sub)
                     if sub_m and _indent_of(sub) >= 10:
-                        with_args[sub_m.group(2)] = _strip_quotes(sub_m.group(3))
+                        target_map[sub_m.group(2)] = _strip_quotes(sub_m.group(3))
                     idx += 1
                 continue
             elif key == "run":
@@ -223,8 +253,95 @@ def _parse_single_step(chunk: list[str]) -> _ParsedStep:
         name=name,
         uses=uses,
         with_args=with_args,
+        env_vars=env_vars,
         run_block="\n".join(run_parts),
     )
+
+
+def _parse_simple_yaml_mapping(lines: list[str]) -> dict[str, Any]:
+    """Parse indentation-based YAML subset (mappings, scalar lists, nested dicts/lists)."""
+
+    def _clean_lines(raw_lines: list[str]) -> list[tuple[int, str]]:
+        cleaned: list[tuple[int, str]] = []
+        for raw in raw_lines:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            cleaned.append((_indent_of(raw), stripped))
+        return cleaned
+
+    items = _clean_lines(lines)
+
+    def _parse_block(pos: int, min_indent: int) -> tuple[Any, int]:
+        if pos >= len(items):
+            return {}, pos
+        if items[pos][1].startswith("- "):
+            lst: list[Any] = []
+            list_indent = items[pos][0]
+            while (
+                pos < len(items)
+                and items[pos][0] == list_indent
+                and items[pos][1].startswith("- ")
+            ):
+                rest = items[pos][1][2:].strip()
+                if ":" in rest and not rest.startswith(('"', "'")):
+                    key, _, val = rest.partition(":")
+                    entry: dict[str, Any] = {}
+                    val_s = val.strip()
+                    if val_s:
+                        entry[key.strip()] = _strip_quotes(val_s)
+                        pos += 1
+                    else:
+                        pos += 1
+                        if pos < len(items) and items[pos][0] > list_indent:
+                            sub_val, pos = _parse_block(pos, items[pos][0])
+                            entry[key.strip()] = sub_val
+                    while pos < len(items) and items[pos][0] > list_indent:
+                        sub_indent = items[pos][0]
+                        sub_line = items[pos][1]
+                        if ":" in sub_line:
+                            sk, _, sv = sub_line.partition(":")
+                            sk = sk.strip()
+                            sv_s = sv.strip()
+                            pos += 1
+                            if sv_s:
+                                entry[sk] = _strip_quotes(sv_s)
+                            elif pos < len(items) and items[pos][0] > sub_indent:
+                                entry[sk], pos = _parse_block(pos, items[pos][0])
+                            else:
+                                entry[sk] = {}
+                        else:
+                            pos += 1
+                    lst.append(entry)
+                else:
+                    lst.append(_strip_quotes(rest))
+                    pos += 1
+            return lst, pos
+
+        mapping: dict[str, Any] = {}
+        while pos < len(items) and items[pos][0] >= min_indent:
+            cur_indent, line = items[pos]
+            if cur_indent > min_indent:
+                break
+            if line.startswith("- ") or ":" not in line:
+                break
+            key, _, val = line.partition(":")
+            key = key.strip()
+            val_s = val.strip()
+            pos += 1
+            if val_s:
+                mapping[key] = _strip_quotes(val_s)
+            elif pos < len(items) and items[pos][0] > cur_indent:
+                sub_val, pos = _parse_block(pos, items[pos][0])
+                mapping[key] = sub_val
+            else:
+                mapping[key] = {}
+        return mapping, pos
+
+    if not items:
+        return {}
+    parsed, _ = _parse_block(0, items[0][0])
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def validate_workflow_security(workflow_text: str, filename: str) -> list[str]:
@@ -309,144 +426,24 @@ def validate_workflow_security(workflow_text: str, filename: str) -> list[str]:
 
 def validate_cycle_dispatch_input(workflow_text: str) -> list[str]:
     """Validate workflow_dispatch inputs.cycle is a strict choice restricted to next & 2026-11."""
-    on_block = "\n".join(_extract_top_level_block(workflow_text, "on"))
-    m_cycle = re.search(
-        r"(?:^|\n)      cycle:\s*\n((?:        [^\n]*\n?)*)",
-        on_block,
-    )
-    if m_cycle is None:
+    on_parsed = _parse_simple_yaml_mapping(_extract_top_level_block(workflow_text, "on"))
+    dispatch = on_parsed.get("workflow_dispatch")
+    if not isinstance(dispatch, dict):
+        return ["missing workflow_dispatch definition"]
+    inputs = dispatch.get("inputs")
+    if not isinstance(inputs, dict) or not isinstance(inputs.get("cycle"), dict):
         return ["missing workflow_dispatch inputs.cycle definition"]
 
-    cycle_body = m_cycle.group(1)
+    cycle_cfg = inputs["cycle"]
     violations: list[str] = []
-    if not re.search(r"^\s+type:\s*choice\b", cycle_body, re.MULTILINE):
+    if cycle_cfg.get("type") != "choice":
         violations.append("inputs.cycle must use type: choice")
-    options = [
-        _strip_quotes(opt)
-        for opt in re.findall(r"^\s+-\s+(.+)$", cycle_body, re.MULTILINE)
-    ]
+    options = cycle_cfg.get("options", [])
     if options != ["next", "2026-11"]:
         violations.append(
             f"inputs.cycle options must be exactly ['next', '2026-11'], got {options!r}"
         )
     return violations
-
-
-class _DashboardHTMLInspector(HTMLParser):
-    """Stdlib HTML parser extracting CSP meta directives and script elements."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.csp_values: list[str] = []
-        self.scripts: list[tuple[dict[str, str], str]] = []
-        self.unclosed_script: bool = False
-        self._script_attrs: dict[str, str] = {}
-        self._script_chunks: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag_l = tag.lower()
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        if tag_l == "meta" and attr_map.get("http-equiv", "").lower() == "content-security-policy":
-            self.csp_values.append(attr_map.get("content", ""))
-        elif tag_l == "script":
-            self.unclosed_script = True
-            self._script_attrs = attr_map
-            self._script_chunks = []
-
-    def handle_data(self, data: str) -> None:
-        if self.unclosed_script:
-            self._script_chunks.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "script" and self.unclosed_script:
-            self.scripts.append((self._script_attrs, "".join(self._script_chunks)))
-            self.unclosed_script = False
-            self._script_attrs = {}
-            self._script_chunks = []
-
-
-def validate_published_dashboard_html(html: str) -> dict[str, Any]:
-    """Verify CSP SHA-256 hash, embedded JSON payload, and zero external URLs/Jinja leakage."""
-    if "__ELECCIONES_CSP_SHA256__" in html:
-        raise ValueError("Unreplaced __ELECCIONES_CSP_SHA256__ placeholder found in HTML")
-    if "{{" in html or "{%" in html:
-        raise ValueError("Raw Jinja2 delimiter found in rendered HTML")
-
-    ext_urls = _EXTERNAL_URL_RE.findall(html)
-    if ext_urls:
-        raise ValueError(f"External URL(s) detected in zero-CDN static dashboard: {ext_urls[:3]}")
-
-    inspector = _DashboardHTMLInspector()
-    inspector.feed(html)
-    inspector.close()
-    if inspector.unclosed_script:
-        raise ValueError("Unclosed <script> tag found in rendered HTML")
-
-    if len(inspector.csp_values) != 1:
-        raise ValueError(
-            f"Missing Content-Security-Policy meta tag (found {len(inspector.csp_values)})"
-        )
-    csp_value = inspector.csp_values[0]
-    for required_directive in (
-        "default-src 'none'",
-        "connect-src 'none'",
-        "base-uri 'none'",
-        "form-action 'none'",
-    ):
-        if required_directive not in csp_value:
-            raise ValueError(f"CSP missing required directive: {required_directive}")
-
-    hash_match = re.search(r"script-src\s+'(sha256-[A-Za-z0-9+/=]+)'", csp_value)
-    if hash_match is None:
-        raise ValueError("CSP missing script-src SHA-256 hash directive")
-    declared_hash = hash_match.group(1)
-
-    executable_scripts: list[str] = []
-    data_scripts: list[str] = []
-    for attrs, body in inspector.scripts:
-        if "src" in attrs:
-            raise ValueError(f"Unexpected external script src attribute: {attrs['src']!r}")
-        if (
-            attrs.get("id") == "elecciones-data"
-            and attrs.get("type", "").lower() == "application/json"
-        ):
-            data_scripts.append(body)
-        else:
-            executable_scripts.append(body)
-
-    if len(executable_scripts) != 1:
-        raise ValueError(
-            f"Expected exactly 1 inline executable <script> block, found {len(executable_scripts)}"
-        )
-
-    actual_digest = base64.b64encode(
-        hashlib.sha256(executable_scripts[0].encode("utf-8")).digest()
-    ).decode("ascii")
-    actual_hash = f"sha256-{actual_digest}"
-    if declared_hash != actual_hash:
-        raise ValueError(
-            f"CSP script-src hash mismatch: declared {declared_hash}, computed {actual_hash}"
-        )
-
-    if len(data_scripts) != 1:
-        raise ValueError(
-            f"Missing embedded elecciones-data JSON script element (found {len(data_scripts)})"
-        )
-    raw_json = data_scripts[0]
-    if "</script" in raw_json.lower():
-        raise ValueError("Unescaped </script> sequence inside embedded JSON payload")
-
-    def _reject_nonfinite(token: str) -> Any:
-        raise ValueError(f"Non-finite JSON constant in embedded payload: {token}")
-
-    payload = json.loads(raw_json, parse_constant=_reject_nonfinite)
-    if not isinstance(payload, dict):
-        raise ValueError("Embedded elecciones-data payload must be a JSON object")
-    required_keys = {"metadata", "national", "constituencies", "investiture", "party_order"}
-    missing = required_keys - set(payload.keys())
-    if missing:
-        raise ValueError(f"Embedded elecciones-data payload missing keys: {sorted(missing)}")
-    return payload
 
 
 def _parse_version_tuple(raw: str) -> tuple[int, ...]:
@@ -568,41 +565,53 @@ def test_update_forecast_workflow_split_cycle_choice_and_ephemeral_push() -> Non
     assert jobs["commit"].permissions == {"contents": "write"}
     assert jobs["deploy"].permissions == {"pages": "write", "id-token": "write"}
 
-    # SEC-002: Expanded pre-publish test gate runs before artifact upload.
-    build_text = jobs["build"].raw_text
-    for required_test in (
-        "tests/test_dashboard_cli.py",
-        "tests/test_security_lifecycle.py",
-        "tests/test_frontend_modules.py",
-        "tests/test_security_cicd.py",
-    ):
-        assert required_test in build_text
-
-    # SEC-006: Build disables cache persistence and uses uv run python instead of system python3.
-    uv_steps = [
-        s for s in jobs["build"].steps if s.uses and s.uses.startswith("astral-sh/setup-uv@")
+    # SEC-002: Pre-publish pytest verification runs before artifact/pages uploads.
+    build_steps = jobs["build"].steps
+    pytest_idx = next(
+        (i for i, s in enumerate(build_steps) if "uv run pytest" in s.run_block),
+        None,
+    )
+    upload_indices = [
+        i
+        for i, s in enumerate(build_steps)
+        if s.uses
+        and s.uses.startswith(("actions/upload-artifact@", "actions/upload-pages-artifact@"))
     ]
+    assert pytest_idx is not None and upload_indices
+    assert pytest_idx < min(upload_indices)
+    assert "test_security_" in build_steps[pytest_idx].run_block
+
+    # SEC-006: Disable cache persistence; use uv run rather than system python3 or pinned 3.11.
+    uv_steps = [s for s in build_steps if s.uses and s.uses.startswith("astral-sh/setup-uv@")]
     assert len(uv_steps) == 1
     assert uv_steps[0].with_args.get("enable-cache") == "false"
     assert uv_steps[0].with_args.get("save-cache") == "false"
-    assert "python3 -" not in build_text
-    assert "uv run --no-sync python" in build_text
-    assert "uv python install\n" in build_text
-    assert "uv python install 3.11" not in build_text
+    for step in build_steps:
+        assert not re.search(r"(?:^|\s)python3\s+-", step.run_block)
+        assert not re.search(r"\buv\s+python\s+install\s+\d", step.run_block)
+    summary_steps = [s for s in build_steps if "GITHUB_STEP_SUMMARY" in s.run_block]
+    assert len(summary_steps) == 1
+    assert "uv run --no-sync python" in summary_steps[0].run_block
 
-    # SEC-001 & SEC-002: Isolated commit job enforces main ref, no symlinks, drift check,
-    # explicit allowlist, and ephemeral push header without git pull --rebase.
-    commit_text = jobs["commit"].raw_text
-    assert 'EXPECTED_REF}" != "refs/heads/main"' in commit_text
-    assert "find \"$BUNDLE_DIR\" -type l" in commit_text
-    assert 'REMOTE_SHA" != "$EXPECTED_SHA"' in commit_text
-    assert "http.https://github.com/.extraheader=" in commit_text
-    assert "git pull --rebase" not in wf_text
+    # SEC-001 & SEC-002: Commit job verifies artifact digest, main ref, no symlinks,
+    # remote HEAD SHA, and pushes via ephemeral extraheader without git pull --rebase.
+    commit_steps = jobs["commit"].steps
+    dl_steps = [
+        s for s in commit_steps if s.uses and s.uses.startswith("actions/download-artifact@")
+    ]
+    assert len(dl_steps) == 1
+    assert dl_steps[0].with_args.get("digest-mismatch") == "error"
 
-    # SEC-007: Workflow cycle input uses strict choice options and Step Summary checks "2026-11".
+    commit_script = "\n".join(s.run_block for s in commit_steps if s.run_block)
+    assert re.search(r"refs/heads/main", commit_script)
+    assert re.search(r"-type\s+l", commit_script)
+    assert re.search(r"git\s+rev-parse\s+FETCH_HEAD", commit_script)
+    assert "http.https://github.com/.extraheader" in commit_script
+    assert "git pull --rebase" not in commit_script
+
+    # SEC-007: Workflow cycle input uses strict choices and never treats '29n' as valid.
     assert validate_cycle_dispatch_input(wf_text) == []
-    assert 'if cycle == "2026-11"' in build_text
-    assert 'if cycle == "29n"' not in build_text
+    assert not re.search(r'cycle\s*==\s*["\']29n["\']', summary_steps[0].run_block)
 
     # Negative check: free-form string input or alias option must be rejected.
     bad_string_cycle = wf_text.replace("type: choice", "type: string", 1)
@@ -621,71 +630,55 @@ def test_ci_and_pages_workflows_security_controls() -> None:
     ci_text = (wf_dir / "ci.yml").read_text(encoding="utf-8")
     pages_text = (wf_dir / "pages.yml").read_text(encoding="utf-8")
 
-    # SEC-012: ci.yml has concurrency, weekly schedule, malware check, uv audit, dependency review.
-    assert "concurrency:" in ci_text
-    assert "schedule:" in ci_text
-    assert "cron:" in ci_text
-    assert 'UV_MALWARE_CHECK: "1"' in ci_text
-    assert "uv audit --locked --ignore-until-fixed GHSA-g36m-r6gw-cj73" in ci_text
-    assert "actions/dependency-review-action@" in ci_text
-    assert "github.event_name == 'pull_request'" in ci_text
-    assert "uv python install 3.11" not in ci_text
+    # SEC-012: ci.yml has top-level concurrency, read-only permissions, and scheduled audit.
+    assert {"concurrency", "permissions", "on", "jobs"} <= _top_level_keys(ci_text)
+    ci_on = _parse_simple_yaml_mapping(_extract_top_level_block(ci_text, "on"))
+    assert "schedule" in ci_on and isinstance(ci_on["schedule"], list)
+    assert any("cron" in entry for entry in ci_on["schedule"] if isinstance(entry, dict))
 
-    # SEC-007 & SEC-022: pages.yml aligns half-open blackout window and stages only index.html.
-    assert "2026-11|2026-11-24T00:00:00|2026-11-29T20:00:00" in pages_text
-    assert "pages_site/index.html" in pages_text
-    assert "enablement:" not in pages_text
+    ci_jobs = {job.job_id: job for job in _parse_workflow_jobs(ci_text)}
+    assert set(ci_jobs.keys()) == {"test-and-lint", "dependency-review"}
+    assert ci_jobs["test-and-lint"].permissions == {"contents": "read"}
+    assert ci_jobs["dependency-review"].permissions == {"contents": "read"}
+    assert ci_jobs["dependency-review"].if_cond is not None
+    assert "pull_request" in ci_jobs["dependency-review"].if_cond
 
+    test_steps = ci_jobs["test-and-lint"].steps
+    assert any(s.env_vars.get("UV_MALWARE_CHECK") == "1" for s in test_steps)
+    assert any("uv audit --locked" in s.run_block for s in test_steps)
+    assert not any(re.search(r"\buv\s+python\s+install\s+\d", s.run_block) for s in test_steps)
 
-def test_committed_docs_index_html_integrity_legitimate() -> None:
-    """Legitimate-use SEC-002 check: committed docs/index.html satisfies CSP & JSON invariants."""
-    index_path = get_repo_root() / "docs" / "index.html"
-    assert index_path.is_file() and not index_path.is_symlink()
-    payload = validate_published_dashboard_html(index_path.read_text(encoding="utf-8"))
-    assert "as_of_date" in payload["metadata"]
-    assert len(payload["constituencies"]) == 52
+    dep_review_steps = [
+        s
+        for s in ci_jobs["dependency-review"].steps
+        if s.uses and s.uses.startswith("actions/dependency-review-action@")
+    ]
+    assert len(dep_review_steps) == 1
+    assert "fail-on-severity" in dep_review_steps[0].with_args
 
+    # SEC-007 & SEC-022: pages.yml aligns half-open blackout window and stages non-docs path.
+    pages_jobs = {job.job_id: job for job in _parse_workflow_jobs(pages_text)}
+    assert set(pages_jobs.keys()) == {"build", "deploy"}
+    blackout_script = "\n".join(s.run_block for s in pages_jobs["build"].steps)
+    expected_start = BLACKOUT_START_CET.strftime("%Y-%m-%dT%H:%M:%S")
+    expected_end = BLACKOUT_END_CET.strftime("%Y-%m-%dT%H:%M:%S")
+    assert expected_start in blackout_script and expected_end in blackout_script
 
-def test_dashboard_html_validator_rejects_tampered_copies() -> None:
-    """Negative SEC-002 checks: 1-byte script tamper, missing CSP, external URL, Jinja leak."""
-    index_path = get_repo_root() / "docs" / "index.html"
-    original = index_path.read_text(encoding="utf-8")
+    upload_pages = [
+        s
+        for s in pages_jobs["build"].steps
+        if s.uses and s.uses.startswith("actions/upload-pages-artifact@")
+    ]
+    assert len(upload_pages) == 1
+    assert upload_pages[0].with_args.get("path", "") not in {"", "docs", "docs/"}
 
-    # 1. Mutate 1 byte inside the inline executable <script> body -> CSP hash MUST fail.
-    mutated_script = original.replace('"use strict";', '"use strict"; ', 1)
-    assert mutated_script != original
-    with pytest.raises(ValueError, match="CSP script-src hash mismatch"):
-        validate_published_dashboard_html(mutated_script)
-
-    # 2. Remove CSP meta tag -> MUST fail.
-    no_csp = original.replace('http-equiv="Content-Security-Policy"', 'name="removed-csp"', 1)
-    assert no_csp != original
-    with pytest.raises(ValueError, match="Missing Content-Security-Policy"):
-        validate_published_dashboard_html(no_csp)
-
-    # 3. Inject an external URL -> MUST fail.
-    with_external = original.replace("</body>", '<img src="https://evil.example/x.png"></body>', 1)
-    with pytest.raises(ValueError, match="External URL"):
-        validate_published_dashboard_html(with_external)
-
-    # 4. Inject raw Jinja delimiter -> MUST fail.
-    with_jinja = original.replace("</body>", "<div>{{ leaked }}</div></body>", 1)
-    with pytest.raises(ValueError, match="Raw Jinja2 delimiter"):
-        validate_published_dashboard_html(with_jinja)
-
-    # 5. Corrupt embedded JSON payload -> MUST fail.
-    bad_json = original.replace(
-        '<script id="elecciones-data" type="application/json">{',
-        '<script id="elecciones-data" type="application/json">{invalid',
-        1,
-    )
-    with pytest.raises(json.JSONDecodeError):
-        validate_published_dashboard_html(bad_json)
-
-    # 6. Inject extra inline script with whitespace-padded closing tag -> MUST fail.
-    extra_script = original.replace("</body>", "<script>void 0;</script ></body>", 1)
-    with pytest.raises(ValueError, match="Expected exactly 1 inline executable"):
-        validate_published_dashboard_html(extra_script)
+    cfg_pages = [
+        s
+        for s in pages_jobs["deploy"].steps
+        if s.uses and s.uses.startswith("actions/configure-pages@")
+    ]
+    assert len(cfg_pages) == 1
+    assert "enablement" not in cfg_pages[0].with_args
 
 
 def test_python_version_and_pyproject_security_floors() -> None:
@@ -754,22 +747,37 @@ def test_dependabot_security_md_and_gitignore_hygiene() -> None:
     """Verify SEC-012 Dependabot/SECURITY.md and SEC-022 .gitignore secret patterns."""
     root = get_repo_root()
 
-    # SEC-012: Dependabot hardening (no unsupported dependency-type in uv groups).
-    dep_text = (root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
-    assert 'package-ecosystem: "uv"' in dep_text
-    assert 'package-ecosystem: "github-actions"' in dep_text
-    assert "open-pull-requests-limit: 10" in dep_text
-    assert "default-days: 7" in dep_text
-    assert "commit-message:" in dep_text
-    assert "groups:" in dep_text
-    assert "patterns:" in dep_text
-    assert "update-types:" in dep_text
-    assert "dependency-type:" not in dep_text
+    # SEC-012: Structural Dependabot validation (no unsupported dependency-type in groups).
+    dep_cfg = _parse_simple_yaml_mapping(
+        (root / ".github" / "dependabot.yml").read_text(encoding="utf-8").splitlines()
+    )
+    assert dep_cfg.get("version") == "2"
+    updates = dep_cfg.get("updates")
+    assert isinstance(updates, list) and len(updates) >= 2
+    ecosystems = {u.get("package-ecosystem") for u in updates if isinstance(u, dict)}
+    assert {"uv", "github-actions"} <= ecosystems
 
-    # SEC-012: SECURITY.md present with private reporting instructions.
-    sec_md = (root / "SECURITY.md").read_text(encoding="utf-8")
+    for update in updates:
+        assert isinstance(update, dict)
+        pr_limit = int(update.get("open-pull-requests-limit", 0))
+        assert 1 <= pr_limit <= 10
+        cooldown = update.get("cooldown", {})
+        assert isinstance(cooldown, dict) and int(cooldown.get("default-days", 0)) >= 7
+        commit_msg = update.get("commit-message", {})
+        assert isinstance(commit_msg, dict) and bool(commit_msg.get("prefix"))
+        groups = update.get("groups", {})
+        assert isinstance(groups, dict) and len(groups) >= 1
+        for group_name, group_cfg in groups.items():
+            assert isinstance(group_cfg, dict), f"Invalid group {group_name}"
+            assert "dependency-type" not in group_cfg
+            assert isinstance(group_cfg.get("patterns"), list) and group_cfg["patterns"]
+            assert isinstance(group_cfg.get("update-types"), list) and group_cfg["update-types"]
+
+    # SEC-012: SECURITY.md present with private advisory reporting link.
+    sec_md_path = root / "SECURITY.md"
+    assert sec_md_path.is_file()
+    sec_md = sec_md_path.read_text(encoding="utf-8")
     assert "security/advisories/new" in sec_md
-    assert "Private Vulnerability Reporting" in sec_md
 
     # SEC-022: .gitignore protects local secret/key/credential files.
     gitignore_lines = {

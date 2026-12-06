@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from datetime import date, datetime
 from pathlib import Path
 
@@ -35,6 +34,7 @@ from elecciones.ingest.elections import (
     _parse_wikitext_regional_overall,
     build_congress_from_dat,
     parse_boe_2023_cuadro_uno,
+    parse_boe_2023_cuadro_uno_text,
     parse_boe_2026_candidacy_mask,
     parse_boe_2026_seats,
     resolve_cpro_from_name,
@@ -78,10 +78,25 @@ def test_parse_boe_2026_seats_and_candidacy_mask_with_errata(tmp_path: Path) -> 
     seats_xml = tmp_path / "boe_seats.xml"
     # Build table with number words matching PROVINCE_SPECS[cpro].seats_2023
     num_words = {
-        1: "uno", 2: "dos", 3: "tres", 4: "cuatro", 5: "cinco", 6: "seis",
-        7: "siete", 8: "ocho", 9: "nueve", 10: "diez", 11: "once", 12: "doce",
-        13: "trece", 14: "catorce", 15: "quince", 16: "dieciséis",
-        32: "treinta y dos", 37: "treinta y siete", 38: "treinta y ocho",
+        1: "uno",
+        2: "dos",
+        3: "tres",
+        4: "cuatro",
+        5: "cinco",
+        6: "seis",
+        7: "siete",
+        8: "ocho",
+        9: "nueve",
+        10: "diez",
+        11: "once",
+        12: "doce",
+        13: "trece",
+        14: "catorce",
+        15: "quince",
+        16: "dieciséis",
+        32: "treinta y dos",
+        37: "treinta y siete",
+        38: "treinta y ocho",
     }
     all_rows = "\n".join(
         f"<tr><td>{name}.</td><td>"
@@ -126,7 +141,7 @@ def test_parse_boe_2026_seats_and_candidacy_mask_with_errata(tmp_path: Path) -> 
     mask = parse_boe_2026_candidacy_mask(cand_xml, err_xml)
     assert mask["28"]["PP"] == 1
     assert mask["31"].get("EH_BILDU") == 1
-    assert "CF" not in cand_blocks or mask["28"].get("CF", 0) == 0
+    assert mask["28"].get("CF", 0) == 0
 
 
 def test_parse_boe_2023_cuadro_uno_and_dat_fixed_width(
@@ -135,30 +150,25 @@ def test_parse_boe_2023_cuadro_uno_and_dat_fixed_width(
     lines = ["CUADRO I", "PROVINCIA   CENSO   VOTANTES   VALIDOS   CAND   BLANCOS   NULOS"]
     for _cpro, name, *_rest in PROVINCE_SPECS:
         lines.append(f"{name}   100.000   70.000   69.000   68.000   1.000   1.000")
-    fake_stdout = "\n".join(lines)
-
-    fake_pdf = tmp_path / "cuadro.pdf"
-    fake_pdf.write_bytes(b"%PDF-1.4\n")
-    monkeypatch.setattr("shutil.which", lambda _cmd: "/usr/bin/pdftotext")
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess(
-            args=[], returncode=0, stdout=fake_stdout, stderr=""
-        ),
-    )
-    cuadro = parse_boe_2023_cuadro_uno(fake_pdf)
+    cuadro = parse_boe_2023_cuadro_uno_text("\n".join(lines))
     assert len(cuadro) == 52
     assert cuadro["28"]["validos"] == 69_000
     assert cuadro["51"]["blancos"] == 1_000
+
+    # Real missing-pdftotext error check via empty PATH
+    fake_pdf = tmp_path / "cuadro.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n")
+    monkeypatch.setenv("PATH", str(tmp_path / "no_bins"))
+    with pytest.raises(FileNotFoundError, match="pdftotext"):
+        parse_boe_2023_cuadro_uno(fake_pdf)
 
     # Fixed-width Infoelectoral .DAT parser roundtrip
     cache_dir = tmp_path / "raw_cache"
     dat_dir = cache_dir / "infoelectoral" / "02202307"
     dat_dir.mkdir(parents=True)
     # 03: [8:14] code, [14:64] siglas, [64:214] denom
-    line_03_a = ("02202307" + "000001" + "PP".ljust(50) + "PARTIDO POPULAR".ljust(150))
-    line_03_b = ("02202307" + "000002" + "PSOE".ljust(50) + "PSOE".ljust(150))
+    line_03_a = "02202307" + "000001" + "PP".ljust(50) + "PARTIDO POPULAR".ljust(150)
+    line_03_b = "02202307" + "000002" + "PSOE".ljust(50) + "PSOE".ljust(150)
     (dat_dir / "03022307.DAT").write_text(f"{line_03_a}\n{line_03_b}\n", encoding="latin-1")
 
     lines_07: list[str] = []
@@ -271,9 +281,7 @@ def test_wikipedia_parsers_grid_dates_and_wikitext(tmp_path: Path) -> None:
         """,
         encoding="utf-8",
     )
-    polls = parse_national_wiki_html(
-        nat_html, page_key="2026-11", target_election_id="2026-11"
-    )
+    polls = parse_national_wiki_html(nat_html, page_key="2026-11", target_election_id="2026-11")
     assert len(polls) == 1
     assert polls[0].pollster == "Sigma Dos"
     assert polls[0].media == "El Mundo"
@@ -362,9 +370,7 @@ def test_cis_3584_xlsx_parsing_consensus_and_ipf_debias(tmp_path: Path) -> None:
     for cpro, name, *_rest in PROVINCE_SPECS:
         ws_pond.append([int(cpro), name, 200, 180, 1.0, 3.5])
 
-    def _populate_question_sheet(
-        title: str, header_hint: str, *, include_total: bool
-    ) -> None:
+    def _populate_question_sheet(title: str, header_hint: str, *, include_total: bool) -> None:
         ws = wb.create_sheet(title)
         ws.append([header_hint])
         col_headers: list[str] = (
@@ -474,9 +480,7 @@ def test_brujula_reconciliation_manual_overlays_and_party_registry(tmp_path: Pat
 
     assert resolve_party("PP") == "PP"
     assert (
-        map_dat_candidacy_to_canonical(
-            "2016-06", "46", "PODEMOS-COMPROMIS", "A LA VALENCIANA", 9
-        )
+        map_dat_candidacy_to_canonical("2016-06", "46", "PODEMOS-COMPROMIS", "A LA VALENCIANA", 9)
         == "UP"
     )
     assert map_regional_party_token("EH Bildu", "Basque 2024") == "EH_BILDU"

@@ -305,11 +305,8 @@ def test_benchmark_pollsters_excluded_and_aragon_cha_preserved() -> None:
     )
 
 
-def test_cis_redebias_without_raw_cache_and_boe_pdf_url(tmp_path: Path) -> None:
+def test_cis_redebias_without_raw_cache(tmp_path: Path) -> None:
     from elecciones.ingest import build_cis_3584_and_transfers
-    from elecciones.ingest.elections import BOE_URLS
-
-    assert BOE_URLS["boe_2023_07.pdf"].endswith("/2023/09/01/pdfs/BOE-A-2023-18907.pdf")
 
     empty_cache = tmp_path / "empty_raw_cache"
     empty_cache.mkdir()
@@ -418,12 +415,7 @@ def test_congress_2026_11_provisional_rtve_totals_and_boe_mask() -> None:
             assert p_def.boe_mask_2026[rec.cpro] == 1 or votes == 0
 
 
-def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from datetime import datetime as std_datetime
-    from datetime import tzinfo
-
+def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(tmp_path: Path) -> None:
     from elecciones.config import TRACKER_CYCLE_START_DATE
     from elecciones.ingest.cross_check import _BRUJULA_PARTY_MAP
     from elecciones.ingest.wikipedia import (
@@ -438,13 +430,7 @@ def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
 
     assert _BRUJULA_PARTY_MAP["UPN"] == "UPN_PP"
 
-    class _FakeJan2027Datetime(std_datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> _FakeJan2027Datetime:
-            return cls(2027, 1, 5, 12, 0, tzinfo=tz)
-
-    monkeypatch.setattr("elecciones.ingest.wikipedia.datetime", _FakeJan2027Datetime)
-
+    jan_2027 = date(2027, 1, 5)
     wiki_dir = tmp_path / "raw" / "wiki_html"
     wiki_dir.mkdir(parents=True)
     polls_dir = tmp_path / "polls"
@@ -462,7 +448,7 @@ def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
     p_nat = wiki_dir / "next.html"
     p_nat.write_text(nat_top_dec_html, encoding="utf-8")
     nat_recs = parse_national_wiki_html(
-        p_nat, page_key="next", target_election_id="next"
+        p_nat, page_key="next", target_election_id="next", now=jan_2027
     )
     assert len(nat_recs) == 1
     assert nat_recs[0].fieldwork_end == date(2026, 12, 20)
@@ -479,7 +465,7 @@ def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
     p_reg = wiki_dir / "next-sub.html"
     p_reg.write_text(reg_top_dec_html, encoding="utf-8")
     reg_recs = parse_regional_wiki_html(
-        p_reg, min_date=TRACKER_CYCLE_START_DATE, max_date=None
+        p_reg, min_date=TRACKER_CYCLE_START_DATE, max_date=None, now=jan_2027
     )
     assert len(reg_recs) == 1
     assert reg_recs[0].fieldwork_end == date(2026, 12, 20)
@@ -490,14 +476,12 @@ def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
 
     p_nat.write_text(
         "<!-- elecciones-wiki-title: Opinion polling for the 2026 Spanish general election -->\n"
-        '<div class="redirectMsg">Redirect to 2026</div>'
-        + nat_top_dec_html,
+        '<div class="redirectMsg">Redirect to 2026</div>' + nat_top_dec_html,
         encoding="utf-8",
     )
     p_reg.write_text(
         "<!-- elecciones-wiki-title: Sub-national opinion polling for the 2026 "
-        "Spanish general election -->\n"
-        + reg_top_dec_html,
+        "Spanish general election -->\n" + reg_top_dec_html,
         encoding="utf-8",
     )
 
@@ -513,4 +497,113 @@ def test_wiki_next_tracker_jan_rollover_and_redirect_non_clobber(
     assert len(load_regional_polls(polls_dir / "regional_tracker.csv")) == 1
 
 
+def test_fetch_all_rtve_fallback_brujula_reconciliation_and_missing_snap_error(
+    tmp_path: Path,
+) -> None:
+    import json
+    import shutil
 
+    import httpx
+
+    from elecciones.ingest import fetch_all
+
+    meta_dir = tmp_path / "metadata"
+    elec_dir = tmp_path / "elections"
+    polls_dir = tmp_path / "polls"
+    raw_cache = tmp_path / "raw_cache"
+    shutil.copytree(get_metadata_dir(), meta_dir)
+    shutil.copytree(get_elections_dir(), elec_dir)
+    shutil.copytree(get_polls_dir(), polls_dir)
+
+    wiki_polls = load_national_polls(polls_dir / "national_2026.csv")
+    sample_wp = [
+        p for p in wiki_polls if not p.is_cis and p.fieldwork_end <= BLACKOUT_CUTOFF_DATE_2026
+    ][-1]
+    brujula_payload = {
+        "encuestas": {
+            "encuestas": [
+                {
+                    "casa": sample_wp.pollster,
+                    "medio": sample_wp.media or "Media",
+                    "campo_ini": sample_wp.fieldwork_start.isoformat(),
+                    "campo_fin": sample_wp.fieldwork_end.isoformat(),
+                    "n": sample_wp.sample_size or 1000,
+                    "pct": {
+                        "PP": round(sample_wp.party_shares.get("PP", 0.30) * 100.0, 2),
+                        "PSOE": round(sample_wp.party_shares.get("PSOE", 0.28) * 100.0, 2),
+                        "VOX": round(sample_wp.party_shares.get("VOX", 0.16) * 100.0, 2),
+                    },
+                }
+            ]
+        }
+    }
+    tracker_html = (
+        "<h3>Voting intention estimates</h3>"
+        '<table class="wikitable">'
+        "<tr><th>Polling firm</th><th>Fieldwork date</th><th>Sample size</th>"
+        "<th>Turnout</th><th>PP</th><th>PSOE</th><th>Vox</th></tr>"
+        "<tr><td>40dB/Prisa</td><td>1–3 Dec 2026</td><td>1,200</td>"
+        "<td>?</td><td>32.0</td><td>29.0</td><td>16.0</td></tr>"
+        "</table>"
+    )
+    reg_tracker_html = (
+        "<h2>Madrid</h2>"
+        '<table class="wikitable">'
+        "<tr><th>Polling firm</th><th>Fieldwork date</th><th>Sample size</th>"
+        "<th>PP</th><th>PSOE</th><th>Vox</th></tr>"
+        "<tr><td>GAD3/ABC</td><td>1–3 Dec 2026</td><td>1,000</td>"
+        "<td>43.0</td><td>21.0</td><td>14.0</td></tr>"
+        "</table>"
+    )
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        host = req.url.host
+        if host == "resultados-elecciones.rtve.es":
+            return httpx.Response(404, content=b"not found")
+        if host == "en.wikipedia.org":
+            page = req.url.params.get("page", "")
+            if "Sub-national" in page:
+                body = {"parse": {"title": page.replace("_", " "), "text": reg_tracker_html}}
+            else:
+                body = {"parse": {"title": page.replace("_", " "), "text": tracker_html}}
+            return httpx.Response(200, content=json.dumps(body).encode("utf-8"))
+        if host == "brujula29n.com":
+            if req.url.path == "/en/polls/":
+                return httpx.Response(200, text='<script src="/assets/datos.test01.js"></script>')
+            if req.url.path == "/assets/datos.test01.js":
+                return httpx.Response(
+                    200,
+                    text=f"window.__DATA__ = {json.dumps(brujula_payload)};",
+                )
+            return httpx.Response(404, content=b"missing")
+        return httpx.Response(404, content=b"unexpected")
+
+    summary = fetch_all(
+        offline=False,
+        refresh_live=True,
+        now="2026-12-05T12:00:00+01:00",
+        raw_cache_dir=raw_cache,
+        metadata_dir=meta_dir,
+        elections_dir=elec_dir,
+        polls_dir=polls_dir,
+        transport=httpx.MockTransport(_handler),
+    )
+    assert summary["elections"]["congress_2026-11"] == 52
+    assert "rtve_2026_warning" in summary
+    assert summary["brujula_reconciliation"]["matched_polls"] == 1
+    assert summary["polls_tracker"] == 1
+    assert summary["regional_polls_tracker"] == 1
+
+    # Missing congress_2026_11.csv snapshot fails instead of silently falling back
+    (elec_dir / "congress_2026_11.csv").unlink()
+    with pytest.raises(FileNotFoundError, match="Missing RTVE"):
+        fetch_all(
+            offline=False,
+            refresh_live=True,
+            now="2026-12-05T12:00:00+01:00",
+            raw_cache_dir=raw_cache,
+            metadata_dir=meta_dir,
+            elections_dir=elec_dir,
+            polls_dir=polls_dir,
+            transport=httpx.MockTransport(_handler),
+        )

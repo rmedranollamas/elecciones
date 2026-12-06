@@ -21,6 +21,7 @@ from elecciones.config import (
     is_in_blackout_window,
 )
 from elecciones.models.dhondt import (
+    allocate_active_matrix_chunk,
     allocate_batch_vectorized,
     allocate_dhondt_loreg,
     allocate_packed_chunk_inplace,
@@ -352,7 +353,21 @@ def test_exact_equal_votes_tie_uses_canonical_order_alternation() -> None:
         canonical_order=["PP", "PSOE"],
     )
     assert gap_res.last_seat_battle is not None
-    assert gap_res.last_seat_battle.runners_up[0].vote_gap_abs >= 1
+    assert gap_res.last_seat_battle.holder == "PSOE"
+    assert gap_res.last_seat_battle.runners_up[0].party == "PP"
+    assert gap_res.last_seat_battle.runners_up[0].vote_gap_abs == 10_000
+
+    # 1-seat equal-vote tie: canonical second party needs +1 vote to overtake first
+    gap_1seat = allocate_dhondt_loreg(
+        {"PP": 10_000, "PSOE": 10_000},
+        seats=1,
+        threshold=0.05,
+        canonical_order=["PP", "PSOE"],
+    )
+    assert gap_1seat.last_seat_battle is not None
+    assert gap_1seat.last_seat_battle.holder == "PP"
+    assert gap_1seat.last_seat_battle.runners_up[0].party == "PSOE"
+    assert gap_1seat.last_seat_battle.runners_up[0].vote_gap_abs == 1
 
 
 def test_non_cutoff_ties_above_seat_limit_do_not_increment_ties_broken() -> None:
@@ -539,17 +554,30 @@ def test_d4_packed_chunk_inplace_valid_chunk_and_dirty_buffer_reuse() -> None:
     assert reused_out[0, 0].tolist() == [0, 34, 1, 0]
 
 
-def test_d5_fixed_valid_votes_docstring_and_runner_up_gap() -> None:
-    assert "valid_votes" in (allocate_dhondt_loreg.__doc__ or "")
-    assert "valid_votes" in (RunnerUpGap.__doc__ or "")
+def test_d5_fixed_valid_votes_runner_up_gap_exact() -> None:
+    # valid_votes = 40_000 + 39_500 + 15_000 + 1_500 = 96_000; 3% barrier = 2_880.
+    # Seats (4): PP(40k), PSOE(39.5k), PP/2(20k), PSOE/2(19.75k) -> PSOE holds 4th seat at 19_750.
+    # VOX (15_000) has fewer total votes than PSOE (39_500), so matching 19_750 loses tie:
+    # needs 19_751 votes -> gap_abs = 19_751 - 15_000 = 4_751.
+    # PP (2 seats, next divisor=3) needs ceil(39_500 * 3 / 2) = 59_250 (> 39_500 so wins tie):
+    # gap_abs = 59_250 - 40_000 = 19_250.
     res = allocate_dhondt_loreg(
         {"PP": 40_000, "PSOE": 39_500, "VOX": 15_000},
         seats=4,
         blank_votes=1_500,
     )
+    assert res.valid_votes == 96_000
+    assert res.seats == {"PP": 2, "PSOE": 2, "VOX": 0}
     assert res.last_seat_battle is not None
-    assert res.last_seat_battle.runners_up
-    assert res.last_seat_battle.runners_up[0].vote_gap_abs > 0
+    assert res.last_seat_battle.holder == "PSOE"
+    assert res.last_seat_battle.cutoff_quotient == 19_750.0
+    runners = res.last_seat_battle.runners_up
+    assert len(runners) == 2
+    assert runners[0].party == "VOX"
+    assert runners[0].vote_gap_abs == 4_751
+    assert runners[0].vote_gap_pp == round(100 * 4_751 / 96_000, 6)
+    assert runners[1].party == "PP"
+    assert runners[1].vote_gap_abs == 19_250
 
 
 def test_d6_compensated_float_threshold_exact_boundary() -> None:
@@ -982,8 +1010,11 @@ def test_cli_allocate_invalid_input_exits_nonzero(tmp_path: Path) -> None:
     assert res_bad_json.exit_code == 1
 
 
-def test_cli_all_eight_helps_have_zero_ellipsis_without_columns() -> None:
-    clean_env = {k: v for k, v in os.environ.items() if k not in ("COLUMNS", "TERMINAL_WIDTH")}
+def test_cli_all_eight_helps_have_zero_ellipsis_without_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COLUMNS", raising=False)
+    monkeypatch.delenv("TERMINAL_WIDTH", raising=False)
     subs: tuple[list[str], ...] = (
         [],
         ["allocate"],
@@ -995,15 +1026,13 @@ def test_cli_all_eight_helps_have_zero_ellipsis_without_columns() -> None:
         ["run-all"],
     )
     for sub in subs:
-        proc = subprocess.run(
-            [sys.executable, "-m", "elecciones.cli", *sub, "--help"],
-            capture_output=True,
-            text=True,
-            env=clean_env,
-            check=False,
+        res = RUNNER.invoke(
+            app,
+            [*sub, "--help"],
+            env={"COLUMNS": "160", "TERMINAL_WIDTH": "160"},
         )
-        assert proc.returncode == 0, (sub, proc.stderr)
-        assert "…" not in proc.stdout, (sub, proc.stdout)
+        assert res.exit_code == 0, (sub, res.output)
+        assert "…" not in res.stdout, (sub, res.stdout)
 
 
 def test_cli_blackout_guard_skips_fetch_and_run_all() -> None:
@@ -1025,3 +1054,554 @@ def test_cli_blackout_guard_skips_fetch_and_run_all() -> None:
     )
     assert res_override.exit_code == 0
     assert "LOREG Art. 69.7" not in res_override.stdout
+
+
+# ---------------------------------------------------------------------------
+# 6. Additional LOREG scalar/vectorized D'Hondt edge cases & chunk coverage
+# ---------------------------------------------------------------------------
+
+
+def test_scalar_dhondt_float_no_quotients_exhaustion_and_validation() -> None:
+    # Float mode with include_quotients=False omits quotients and battle fields
+    res_no_q = allocate_dhondt_loreg(
+        {"PP": 0.48, "PSOE": 0.32, "VOX": 0.16},
+        seats=5,
+        blank_votes=0.04,
+        include_quotients=False,
+    )
+    assert res_no_q.seats == {"PP": 3, "PSOE": 2, "VOX": 0}
+    assert res_no_q.quotients is None
+    assert res_no_q.quotient_table is None
+    assert res_no_q.last_seat_battle is None
+
+    # Float mode total-votes tie break (0.4/2 == 0.2/1 -> A wins on 0.4 > 0.2)
+    res_f_tie = allocate_dhondt_loreg({"A": 0.4, "B": 0.2}, seats=3, blank_votes=0.4)
+    assert res_f_tie.seats == {"A": 2, "B": 1}
+    assert res_f_tie.ties_broken == 1
+
+    # Float mode autonomous city equal-vote tie with sorteo_rng
+    rng = np.random.default_rng(7)
+    city_tie = allocate_dhondt_loreg(
+        {"A": 0.5, "B": 0.5},
+        seats=1,
+        is_autonomous_city=True,
+        sorteo_rng=rng,
+    )
+    assert sum(city_tie.seats.values()) == 1
+    assert city_tie.ties_broken == 1
+
+    # Float mode exhaustion (non-strict without quotients and strict raising)
+    exh_f = allocate_dhondt_loreg(
+        {"A": 0.01, "B": 0.01},
+        seats=3,
+        blank_votes=0.98,
+        threshold=0.05,
+        raise_on_exhaustion=False,
+        include_quotients=False,
+    )
+    assert exh_f.seats == {"A": 0, "B": 0}
+    assert exh_f.eligible_parties == ()
+    assert exh_f.quotients is None
+    with pytest.raises(ThresholdExhaustionError):
+        allocate_dhondt_loreg(
+            {"A": 0.01, "B": 0.01},
+            seats=3,
+            blank_votes=0.98,
+            threshold=0.05,
+            raise_on_exhaustion=True,
+        )
+
+    # Validation guards for threshold, null_votes, seats, and zero valid_votes
+    with pytest.raises(SchemaValidationError, match="numeric"):
+        allocate_dhondt_loreg({"A": 100}, seats=2, threshold=True)
+    with pytest.raises(SchemaValidationError, match="null_votes"):
+        allocate_dhondt_loreg({"A": 100}, seats=2, null_votes=True)
+    with pytest.raises(SchemaValidationError, match="null_votes"):
+        allocate_dhondt_loreg({"A": 100}, seats=2, null_votes=-1)
+    with pytest.raises(SchemaValidationError, match="seats"):
+        allocate_dhondt_loreg({"A": 100})
+    with pytest.raises(SchemaValidationError, match="valid_votes"):
+        allocate_dhondt_loreg({"A": 0, "B": 0}, seats=2, blank_votes=0)
+    with pytest.raises(SchemaValidationError, match="valid_votes"):
+        allocate_dhondt_loreg({"A": 0.0, "B": 0.0}, seats=2, blank_votes=0.0)
+
+
+def test_packed_chunk_large_batch_integer_and_float_ties() -> None:
+    # m > 64 triggers vectorized float64 path for small integer votes + valid_chunk + tie-breaks
+    m = 70
+    votes_int = np.full((m, 2, 3), 0, dtype=np.int64)
+    # District 0 (3 seats): row 0..34 exact quotient tie 200/2 == 100/1 -> [2, 1, 0];
+    # row 35..69 exact equal votes 50_000 vs 50_000 -> cyclic alternation [1, 2, 0]
+    votes_int[:35, 0] = [200, 100, 1]
+    votes_int[35:, 0] = [50_000, 50_000, 100]
+    # District 1 (1 seat, autonomous city): equal top votes in row 60..69
+    votes_int[:60, 1] = [1000, 800, 200]
+    votes_int[60:, 1] = [5000, 5000, 200]
+
+    valid_chunk = np.full((m, 2), 100_100, dtype=np.int64)
+    valid_chunk[:35, 0] = 301
+    out_int = np.zeros((m, 2, 3), dtype=np.int16)
+    allocate_packed_chunk_inplace(
+        votes_int,
+        out_int,
+        np.array([3, 1], dtype=np.int32),
+        np.array([False, True], dtype=bool),
+        [np.array([0, 1, 2], dtype=np.intp), np.array([0, 1, 2], dtype=np.intp)],
+        valid_chunk=valid_chunk,
+        is_int_mode=True,
+    )
+    assert np.all(out_int[:35, 0] == np.array([2, 1, 0]))
+    # LOREG equal-vote cyclic alternation for 3 seats across 2 equal lists -> [1, 2, 0]
+    assert np.all(out_int[35:, 0] == np.array([1, 2, 0]))
+    assert np.all(out_int[:60, 1] == np.array([1, 0, 0]))
+    assert np.all(out_int[60:, 1].sum(axis=1) == 1)
+
+    # Also test m > 64 integer mode with blank_chunk and no blank/valid chunk
+    out_b = np.zeros((m, 1, 3), dtype=np.int16)
+    allocate_packed_chunk_inplace(
+        votes_int[:, :1, :],
+        out_b,
+        np.array([3], dtype=np.int32),
+        np.array([False], dtype=bool),
+        [np.array([0, 1, 2], dtype=np.intp)],
+        blank_chunk=np.full((m, 1), 10, dtype=np.int64),
+        is_int_mode=True,
+    )
+    assert np.all(out_b[:, 0].sum(axis=1) == 3)
+
+    out_nb = np.zeros((m, 1, 3), dtype=np.int16)
+    allocate_packed_chunk_inplace(
+        votes_int[:, :1, :],
+        out_nb,
+        np.array([3], dtype=np.int32),
+        np.array([False], dtype=bool),
+        [np.array([0, 1, 2], dtype=np.intp)],
+        is_int_mode=True,
+    )
+    assert np.all(out_nb[:, 0].sum(axis=1) == 3)
+
+    # Float mode with valid_chunk, extreme scales, all-below-threshold draw, and dup_cols equal tie
+    v_float = np.array(
+        [
+            [[3e160, 1e160, 0.0], [1e-160, 1e-160, 0.0]],
+            [[0.02, 0.02, 0.02], [2.0, 2.0, 1.0]],
+            [[0.0, 0.0, 0.0], [0.4, 0.2, 0.0]],
+        ],
+        dtype=np.float64,
+    )
+    val_f = np.array([[4e160, 2e-160], [1.0, 5.0], [1.0, 1.0]], dtype=np.float64)
+    out_f = np.zeros_like(v_float, dtype=np.int16)
+    allocate_packed_chunk_inplace(
+        v_float,
+        out_f,
+        np.array([4, 3], dtype=np.int32),
+        np.array([False, False], dtype=bool),
+        [np.array([0, 1, 2], dtype=np.intp), np.array([0, 1, 2], dtype=np.intp)],
+        valid_chunk=val_f,
+        is_int_mode=False,
+    )
+    assert out_f[0, 0].tolist() == [3, 1, 0]
+    assert out_f[0, 1].tolist() == [1, 2, 0]
+    assert out_f[1, 0].sum() == 0
+    assert out_f[2, 0].sum() == 0
+    assert out_f[2, 1].tolist() == [2, 1, 0]
+
+
+def test_packed_chunk_validation_rejections() -> None:
+    out = np.zeros((2, 1, 2), dtype=np.int16)
+    cols = [np.array([0, 1], dtype=np.intp)]
+    seats_ok = np.array([2], dtype=np.int32)
+    city_ok = np.array([False], dtype=bool)
+    v_ok = np.array([[[0.6, 0.4]], [[0.7, 0.3]]], dtype=np.float64)
+
+    with pytest.raises(SchemaValidationError, match="seats"):
+        allocate_packed_chunk_inplace(
+            v_ok, out, np.array([0], dtype=np.int32), city_ok, cols
+        )
+    with pytest.raises(SchemaValidationError, match="boolean"):
+        allocate_packed_chunk_inplace(
+            np.ones((2, 1, 2), dtype=bool), out, seats_ok, city_ok, cols
+        )
+    with pytest.raises(SchemaValidationError, match="boolean"):
+        allocate_packed_chunk_inplace(
+            v_ok, out, seats_ok, city_ok, cols, blank_chunk=np.zeros((2, 1), dtype=bool)
+        )
+    with pytest.raises(SchemaValidationError, match="boolean"):
+        allocate_packed_chunk_inplace(
+            v_ok, out, seats_ok, city_ok, cols, valid_chunk=np.ones((2, 1), dtype=bool)
+        )
+    with pytest.raises(SchemaValidationError, match="Non-finite"):
+        allocate_packed_chunk_inplace(
+            np.array([[[np.nan, 0.5]], [[0.5, 0.5]]], dtype=np.float64),
+            out,
+            seats_ok,
+            city_ok,
+            cols,
+        )
+    with pytest.raises(SchemaValidationError, match="blank_chunk"):
+        allocate_packed_chunk_inplace(
+            v_ok, out, seats_ok, city_ok, cols, blank_chunk=np.array([[np.nan], [0.0]])
+        )
+    with pytest.raises(SchemaValidationError, match="blank_chunk"):
+        allocate_packed_chunk_inplace(
+            v_ok, out, seats_ok, city_ok, cols, blank_chunk=np.array([[-0.1], [0.0]])
+        )
+    with pytest.raises(SchemaValidationError, match="valid_chunk"):
+        allocate_packed_chunk_inplace(
+            v_ok, out, seats_ok, city_ok, cols, valid_chunk=np.array([[np.inf], [1.0]])
+        )
+    with pytest.raises(SchemaValidationError, match="valid_chunk"):
+        allocate_packed_chunk_inplace(
+            v_ok, out, seats_ok, city_ok, cols, valid_chunk=np.array([[-1.0], [1.0]])
+        )
+
+    # Large integer mode (>64) negative/non-finite valid_chunk & blank_chunk rejections
+    v_int_70 = np.full((70, 1, 2), 100, dtype=np.int64)
+    out_70 = np.zeros((70, 1, 2), dtype=np.int16)
+    bad_val_70 = np.ones((70, 1), dtype=np.float64)
+    bad_val_70[0, 0] = -1.0
+    with pytest.raises(SchemaValidationError, match="valid_chunk"):
+        allocate_packed_chunk_inplace(
+            v_int_70, out_70, seats_ok, city_ok, cols, valid_chunk=bad_val_70, is_int_mode=True
+        )
+    bad_blk_70 = np.zeros((70, 1), dtype=np.float64)
+    bad_blk_70[0, 0] = -1.0
+    with pytest.raises(SchemaValidationError, match="blank_chunk"):
+        allocate_packed_chunk_inplace(
+            v_int_70, out_70, seats_ok, city_ok, cols, blank_chunk=bad_blk_70, is_int_mode=True
+        )
+
+
+def test_active_matrix_chunk_ties_sorteo_and_zero_eligible() -> None:
+    from typing import Any
+
+    # 3 districts:
+    # c0 (3 seats, province): draw 0 equal votes [0.45, 0.45] -> sorteo_rng breaks tie;
+    #                         draw 1 quotient tie [0.40, 0.20] -> A wins on total votes;
+    #                         draw 2 all below threshold [0.01, 0.01] -> 0 seats
+    # c1 (2 seats, province): 0 active parties (cs == ce) -> skipped cleanly
+    # c2 (1 seat, city): draw 0 has only non_seat party > 0 -> 0 seats; draw 1 normal city win
+    eta_t: Any = np.array(
+        [
+            [0.45, 0.40, 0.01],  # c0, p0
+            [0.45, 0.20, 0.01],  # c0, p1
+            [0.90, 0.00, 0.10],  # c2, p0 (non_seat!)
+            [0.00, 0.50, 0.20],  # c2, p1
+        ],
+        dtype=np.float64,
+    )
+    valid_t: Any = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    out_prov = np.zeros((3, 3, 3), dtype=np.int16)
+    out_nat = np.zeros((3, 3), dtype=np.int16)
+    seats_vec = np.array([3, 2, 1], dtype=np.int32)
+    city_vec = np.array([False, False, True], dtype=bool)
+    active_cols = [
+        np.array([0, 1], dtype=np.intp),
+        np.array([], dtype=np.intp),
+        np.array([1, 2], dtype=np.intp),
+    ]
+    c_starts = np.array([0, 2, 2, 4], dtype=np.intp)
+    act_r = np.array([0, 0, 2, 2], dtype=np.intp)
+    non_seat_a = np.array([False, False, True, False], dtype=bool)
+
+    allocate_active_matrix_chunk(
+        eta_t,
+        valid_t,
+        out_prov,
+        out_nat,
+        seats_vec,
+        city_vec,
+        active_cols,
+        c_starts,
+        act_r,
+        non_seat_a,
+        sorteo_rng=np.random.default_rng(123),
+    )
+    assert int(out_prov[0, 0].sum()) == 3
+    assert out_prov[1, 0].tolist() == [2, 1, 0]
+    assert out_prov[2, 0].tolist() == [0, 0, 0]
+    assert out_prov[:, 1].sum() == 0
+    # c2 draw 0: only non-seat party had votes -> 0 seats; draw 1 -> p1 (col 2) wins 1 seat
+    assert out_prov[0, 2].tolist() == [0, 0, 0]
+    assert out_prov[1, 2].tolist() == [0, 0, 1]
+    assert np.all(out_nat == out_prov.sum(axis=1))
+
+    # Empty n_act == 0 early return
+    out_p0 = np.zeros((2, 1, 2), dtype=np.int16)
+    out_n0 = np.zeros((2, 2), dtype=np.int16)
+    empty_f: Any = np.zeros((0, 2), dtype=np.float64)
+    empty_v: Any = np.zeros((1, 2), dtype=np.float64)
+    allocate_active_matrix_chunk(
+        empty_f,
+        empty_v,
+        out_p0,
+        out_n0,
+        np.array([2], dtype=np.int32),
+        np.array([False], dtype=bool),
+        [np.array([], dtype=np.intp)],
+        np.array([0, 0], dtype=np.intp),
+        np.array([], dtype=np.intp),
+        np.array([], dtype=bool),
+    )
+    assert out_p0.sum() == 0
+
+
+def test_batch_vectorized_int32_large_seats_1d_blanks_and_rejections() -> None:
+    # >30,000 seats returns int32 output without int16 overflow
+    big_seats = allocate_batch_vectorized(
+        np.array([[[0.6, 0.4]]], dtype=np.float64),
+        [35_000],
+        blank_votes_or_shares=np.array([0.0], dtype=np.float64),
+    )
+    assert big_seats.dtype == np.int32
+    assert big_seats[0, 0].tolist() == [21_000, 14_000]
+
+    # Rejections for boolean and mismatched shapes
+    with pytest.raises(SchemaValidationError, match="boolean"):
+        allocate_batch_vectorized(np.ones((1, 1, 2), dtype=bool), [2])
+    with pytest.raises(SchemaValidationError, match="is_autonomous_city"):
+        allocate_batch_vectorized(
+            np.ones((1, 2, 2), dtype=np.float64), [2, 2], is_autonomous_city=[True]
+        )
+    with pytest.raises(SchemaValidationError, match="boolean"):
+        allocate_batch_vectorized(
+            np.ones((1, 1, 2), dtype=np.float64), [2], blank_votes_or_shares=True
+        )
+    with pytest.raises(SchemaValidationError, match="numeric"):
+        allocate_batch_vectorized(
+            np.ones((1, 1, 2), dtype=np.float64), [2], blank_votes_or_shares="0.1"  # type: ignore[arg-type]
+        )
+    with pytest.raises(SchemaValidationError, match="boolean"):
+        allocate_batch_vectorized(
+            np.ones((1, 1, 2), dtype=np.float64), [2], blank_votes_or_shares=np.array([False])
+        )
+    with pytest.raises(SchemaValidationError, match="blank_votes_or_shares shape"):
+        allocate_batch_vectorized(
+            np.ones((2, 1, 2), dtype=np.float64), [2], blank_votes_or_shares=np.zeros((3, 1))
+        )
+    with pytest.raises(SchemaValidationError, match="active_mask shape"):
+        allocate_batch_vectorized(
+            np.ones((2, 1, 2), dtype=np.float64),
+            [2],
+            active_mask=np.ones((5, 5), dtype=bool),
+        )
+
+
+def test_scalar_dhondt_int_no_quotients_many_parties_city_tie_and_float_gap_round() -> None:
+    # 1. Integer mode with include_quotients=False omits quotients and battle fields
+    res_int_no_q = allocate_dhondt_loreg(
+        {"PP": 60_000, "PSOE": 40_000}, seats=5, include_quotients=False
+    )
+    assert res_int_no_q.seats == {"PP": 3, "PSOE": 2}
+    assert res_int_no_q.quotients is None
+    assert res_int_no_q.last_seat_battle is None
+
+    # 2. Integer mode autonomous city equal-vote tie increments ties_broken
+    city_int_tie = allocate_dhondt_loreg(
+        {"PP": 5_000, "PSOE": 5_000},
+        seats=1,
+        is_autonomous_city=True,
+        sorteo_rng=np.random.default_rng(11),
+    )
+    assert sum(city_int_tie.seats.values()) == 1
+    assert city_int_tie.ties_broken == 1
+
+    # 3. >10 parties with 0 votes skip zero-vote runners in both integer and float battle gaps
+    many_int = {f"P{i}": (10_000 if i < 3 else 0) for i in range(12)}
+    res_many_int = allocate_dhondt_loreg(many_int, seats=3)
+    assert res_many_int.last_seat_battle is not None
+    assert all(r.party in {"P0", "P1", "P2"} for r in res_many_int.last_seat_battle.runners_up)
+
+    many_float = {f"P{i}": (10_000.0 if i < 3 else 0.0) for i in range(12)}
+    res_many_float = allocate_dhondt_loreg(many_float, seats=3)
+    assert res_many_float.last_seat_battle is not None
+    assert all(r.party in {"P0", "P1", "P2"} for r in res_many_float.last_seat_battle.runners_up)
+
+    # 4. Float mode rounding gap: PSOE=99.7 vs PP=100.0 (valid > 10) rounds gap_abs to >=1
+    res_round_gap = allocate_dhondt_loreg(
+        {"PSOE": 99.7, "PP": 100.0}, seats=1, blank_votes=0.0
+    )
+    assert res_round_gap.seats == {"PP": 1, "PSOE": 0}
+    assert res_round_gap.last_seat_battle is not None
+    assert res_round_gap.last_seat_battle.runners_up[0].party == "PSOE"
+    assert res_round_gap.last_seat_battle.runners_up[0].vote_gap_abs == 1
+
+
+def test_small_and_large_packed_chunk_and_active_matrix_zero_eligible_edges() -> None:
+    from typing import Any
+
+    # 1. Small-batch (m <= 64) integer packed chunk: no blank/valid chunk, zero valid, below barrier
+    small_v = np.array(
+        [
+            [[60_000, 40_000, 100]],
+            [[0, 0, 0]],
+            [[100, 100, 100]],
+            [[50_000, 50_000, 100]],
+        ],
+        dtype=np.int64,
+    )
+    out_small = np.zeros_like(small_v, dtype=np.int16)
+    allocate_packed_chunk_inplace(
+        small_v,
+        out_small,
+        np.array([3], dtype=np.int32),
+        np.array([False], dtype=bool),
+        [np.array([0, 1, 2], dtype=np.intp)],
+        is_int_mode=True,
+    )
+    assert out_small[0, 0].tolist() == [2, 1, 0]
+    assert out_small[1, 0].tolist() == [0, 0, 0]
+    assert out_small[2, 0].tolist() == [1, 1, 1]
+    assert out_small[3, 0].tolist() == [1, 2, 0]
+
+    # Verify below-barrier with explicit blank_votes via allocate_batch_vectorized (m <= 64)
+    below_vec = allocate_batch_vectorized(
+        np.array([[[10, 10]], [[0, 0]]], dtype=np.int64),
+        [2],
+        blank_votes_or_shares=np.array([[980], [0]], dtype=np.int64),
+        n_workers=1,
+    )
+    assert below_vec.tolist() == [[[0, 0]], [[0, 0]]]
+
+    # 2. Object-dtype integer validation errors via allocate_batch_vectorized
+    for bad_obj in (True, 1.5, "not_int", -5):
+        arr_bad = np.empty((1, 1, 2), dtype=object)
+        arr_bad[0, 0, 0] = 100
+        arr_bad[0, 0, 1] = bad_obj
+        with pytest.raises(SchemaValidationError):
+            allocate_batch_vectorized(arr_bad, [2])
+
+    # Scalar integer quotient tie (200/2 == 100/1) coexisting with equal-vote dup_cols (50==50)
+    int_dup_q = allocate_batch_vectorized(
+        np.array([[[200, 100, 50, 50]]], dtype=np.int64), [4], n_workers=1
+    )
+    assert int_dup_q[0, 0].tolist() == [3, 1, 0, 0]
+
+    # Float autonomous city equal-vote tie via vectorized batch (hits _scalar_dhondt_row is_city)
+    city_f_tie = allocate_batch_vectorized(
+        np.array([[[0.5, 0.5]]], dtype=np.float64), [1], is_autonomous_city=[True], n_workers=1
+    )
+    assert city_f_tie[0, 0].tolist() == [1, 0]
+
+    # 3. Large integer mode (m > 64) where later candidate wins cross-multiplied tie [100, 200]
+    m = 70
+    v_swap = np.zeros((m, 1, 2), dtype=np.int64)
+    v_swap[:, 0, 0] = 100
+    v_swap[:, 0, 1] = 200
+    out_swap = np.zeros((m, 1, 2), dtype=np.int16)
+    allocate_packed_chunk_inplace(
+        v_swap,
+        out_swap,
+        np.array([3], dtype=np.int32),
+        np.array([False], dtype=bool),
+        [np.array([0, 1], dtype=np.intp)],
+        is_int_mode=True,
+    )
+    assert np.all(out_swap[:, 0] == np.array([1, 2]))
+
+    # m > 64 integer mode non-finite valid_chunk / blank_chunk rejections
+    bad_val_inf = np.full((m, 1), 300.0, dtype=np.float64)
+    bad_val_inf[0, 0] = float("inf")
+    with pytest.raises(SchemaValidationError, match="valid_chunk"):
+        allocate_packed_chunk_inplace(
+            v_swap,
+            out_swap,
+            np.array([3], dtype=np.int32),
+            np.array([False], dtype=bool),
+            [np.array([0, 1], dtype=np.intp)],
+            valid_chunk=bad_val_inf,
+            is_int_mode=True,
+        )
+    bad_blk_nan = np.zeros((m, 1), dtype=np.float64)
+    bad_blk_nan[0, 0] = float("nan")
+    with pytest.raises(SchemaValidationError, match="blank_chunk"):
+        allocate_packed_chunk_inplace(
+            v_swap,
+            out_swap,
+            np.array([3], dtype=np.int32),
+            np.array([False], dtype=bool),
+            [np.array([0, 1], dtype=np.intp)],
+            blank_chunk=bad_blk_nan,
+            is_int_mode=True,
+        )
+
+    # 4. Packed-chunk float mode: ka==0 empty district, normal valid_chunk, and
+    # dup_cols row with both equal votes (0.05==0.05) and distinct-votes tie (0.40/2==0.20/1)
+    v_f = np.array(
+        [
+            [[0.01, 0.01, 0.0, 0.0], [0.40, 0.20, 0.05, 0.05]],
+            [[0.01, 0.01, 0.0, 0.0], [0.50, 0.40, 0.0, 0.0]],
+        ],
+        dtype=np.float64,
+    )
+    val_f = np.array([[1.0, 1.0], [1.0, 1.0]], dtype=np.float64)
+    out_f = np.zeros_like(v_f, dtype=np.int16)
+    allocate_packed_chunk_inplace(
+        v_f,
+        out_f,
+        np.array([3, 3], dtype=np.int32),
+        np.array([False, False], dtype=bool),
+        [np.array([], dtype=np.intp), np.array([0, 1, 2, 3], dtype=np.intp)],
+        valid_chunk=val_f,
+        is_int_mode=False,
+    )
+    assert out_f[:, 0].sum() == 0
+    assert out_f[0, 1].tolist() == [2, 1, 0, 0]
+    assert out_f[1, 1].tolist() == [2, 1, 0, 0]
+
+    # All-below-threshold draw across whole float chunk (nonzero_mask all False)
+    out_zero = np.zeros((2, 1, 2), dtype=np.int16)
+    allocate_packed_chunk_inplace(
+        np.array([[[0.01, 0.01]], [[0.02, 0.02]]], dtype=np.float64),
+        out_zero,
+        np.array([3], dtype=np.int32),
+        np.array([False], dtype=bool),
+        [np.array([0, 1], dtype=np.intp)],
+        valid_chunk=np.array([[1.0], [1.0]], dtype=np.float64),
+        is_int_mode=False,
+    )
+    assert out_zero.sum() == 0
+
+    # 5. allocate_active_matrix_chunk: city all-non-seat, province all below, & all-nonzero prov
+    eta_zero: Any = np.array(
+        [
+            [0.95, 0.90],  # c0 (city), non_seat -> city_sub <= 0 -> pos all False
+            [0.01, 0.01],  # c1 (province), below 3% -> q_sums all 0
+            [0.01, 0.01],  # c1 (province), below 3%
+            [0.60, 0.55],  # c2 (province), all draws nonzero
+            [0.40, 0.45],  # c2 (province), all draws nonzero
+        ],
+        dtype=np.float64,
+    )
+    val_zero: Any = np.ones((3, 2), dtype=np.float64)
+    out_pz = np.zeros((2, 3, 2), dtype=np.int16)
+    out_nz = np.zeros((2, 2), dtype=np.int16)
+    allocate_active_matrix_chunk(
+        eta_zero,
+        val_zero,
+        out_pz,
+        out_nz,
+        np.array([1, 3, 3], dtype=np.int32),
+        np.array([True, False, False], dtype=bool),
+        [
+            np.array([0], dtype=np.intp),
+            np.array([0, 1], dtype=np.intp),
+            np.array([0, 1], dtype=np.intp),
+        ],
+        np.array([0, 1, 3, 5], dtype=np.intp),
+        np.array([0, 1, 1, 2, 2], dtype=np.intp),
+        np.array([True, False, False, False, False], dtype=bool),
+    )
+    assert out_pz[:, :2].sum() == 0
+    assert out_pz[0, 2].tolist() == [2, 1]
+    assert out_pz[1, 2].tolist() == [2, 1]
+    assert np.all(out_nz == out_pz.sum(axis=1))
+
+
