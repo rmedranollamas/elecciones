@@ -568,9 +568,7 @@ def test_rtve_strict_json_string_cpro_static_slugs_and_error_paths(tmp_path: Pat
         return httpx.Response(500, content=b"boom")
 
     with pytest.raises(httpx.HTTPStatusError):
-        _fetch_rtve_2026_bundle(
-            tmp_path / "rtve_idx_fail", transport=httpx.MockTransport(_index_fail_handler)
-        )
+        _fetch_rtve_2026_bundle(transport=httpx.MockTransport(_index_fail_handler))
 
     # Corrupt cached participacion list raises SchemaValidationError
     bad_cache = tmp_path / "bad_rtve_cache"
@@ -864,7 +862,6 @@ def test_elections_wave3_constituency_assembly_boe_ep_wikitext_and_rtve_edges(
     # 7. RTVE validation edges: non-str nNormalizado, non-dict participacion, missing district
     with pytest.raises(SchemaValidationError, match="Invalid RTVE nNormalizado type"):
         _fetch_rtve_2026_bundle(
-            tmp_path / "rtve_bad_type",
             transport=httpx.MockTransport(
                 lambda _r: httpx.Response(
                     200,
@@ -877,7 +874,6 @@ def test_elections_wave3_constituency_assembly_boe_ep_wikitext_and_rtve_edges(
 
     with pytest.raises(SchemaValidationError, match="must be a JSON object"):
         _fetch_rtve_2026_bundle(
-            tmp_path / "rtve_part_list",
             transport=httpx.MockTransport(
                 lambda req: (
                     httpx.Response(
@@ -930,9 +926,7 @@ def test_elections_wave3_constituency_assembly_boe_ep_wikitext_and_rtve_edges(
         return httpx.Response(500, content=b"err")
 
     with pytest.raises(SchemaValidationError, match="missing districts"):
-        _fetch_rtve_2026_bundle(
-            tmp_path / "rtve_partial_500", transport=httpx.MockTransport(_partial_then_500)
-        )
+        _fetch_rtve_2026_bundle(transport=httpx.MockTransport(_partial_then_500))
 
     # build_congress_2026_from_rtve missing zona & missing participacion object
     incomplete_rtve = tmp_path / "inc_rtve"

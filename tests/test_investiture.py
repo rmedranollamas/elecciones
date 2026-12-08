@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import date
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from typer.testing import CliRunner
 
 from elecciones.backtest import run_backtest
 from elecciones.cli import app
-from elecciones.config import get_outputs_dir
+from elecciones.config import get_outputs_dir, get_polls_dir
 from elecciones.ingest.cross_check import MANUAL_POLLS_COLUMNS
 from elecciones.models import (
     compute_investiture_summary,
@@ -366,11 +367,20 @@ def test_loocv_backtest_summary_and_cli_commands(tmp_path: Path) -> None:
     assert BacktestSummary.from_dict(data).total_constituency_races == 312
 
     # Post-29N continuous tracker simulation (Day-0 baseline + synthetic Dec poll overlay)
+    tracker_polls_dir = tmp_path / "tracker_polls"
+    shutil.copytree(get_polls_dir(), tracker_polls_dir)
+    for fname in ("national_tracker.csv", "regional_tracker.csv", "manual_polls_next.csv"):
+        tracker_csv = tracker_polls_dir / fname
+        if tracker_csv.is_file():
+            header = tracker_csv.read_text(encoding="utf-8").splitlines()[0]
+            tracker_csv.write_text(header + "\n", encoding="utf-8")
+
     b_day0 = run_forecast_simulation(
         as_of=date(2026, 12, 1),
         cycle="next",
         n_sims=2000,
         seed=20261129,
+        polls_dir=tracker_polls_dir,
         write_output=False,
     )
     assert b_day0.metadata.tracker_mode is True
@@ -415,6 +425,7 @@ def test_loocv_backtest_summary_and_cli_commands(tmp_path: Path) -> None:
         cycle="next",
         n_sims=2000,
         seed=20261129,
+        polls_dir=tracker_polls_dir,
         manual_polls_path=manual_next,
         write_output=False,
     )

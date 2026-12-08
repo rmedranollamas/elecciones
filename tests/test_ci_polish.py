@@ -454,13 +454,25 @@ def test_cli_fetch_and_run_all_surface_brujula_warnings(
     assert bt_out.stat().st_ino == bt_stat_before.st_ino
 
     # 3. Real `run-all --offline --cycle next` reuses cached backtest & writes valid tracker outputs
+    from elecciones.ingest.cross_check import apply_manual_poll_overlay, load_manual_overlays
+    from elecciones.ingest.wikipedia import load_national_polls
+
+    base_tracker_polls = load_national_polls(polls_dir / "national_tracker.csv")
+    manual_next_csv = polls_dir / "manual_polls_next.csv"
+    overlays_next = load_manual_overlays(manual_next_csv) if manual_next_csv.is_file() else []
+    expected_tracker = len(
+        apply_manual_poll_overlay(base_tracker_polls, overlays_next)
+        if overlays_next
+        else base_tracker_polls
+    )
+
     run_next_res = runner.invoke(
         app,
         ["run-all", "--offline", "--cycle", "next", "--n-sims", "200", "--backtest-sims", "40"],
     )
     assert run_next_res.exit_code == 0, run_next_res.output
     norm_next = " ".join(ansi_re.sub("", run_next_res.output).split())
-    assert "Next tracker: 0" in norm_next
+    assert f"Next tracker: {expected_tracker}" in norm_next
     assert "Reusing cached LOOCV calibration" in norm_next
     assert "Pipeline complete" in norm_next
     assert bt_out.stat().st_mtime_ns == bt_stat_before.st_mtime_ns
