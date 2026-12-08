@@ -2123,12 +2123,10 @@ def _extract_rtve_zonas(mapa_json: Any) -> list[dict[str, Any]]:
 
 
 def _fetch_rtve_2026_bundle(
-    cache_dir: Path,
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Download RTVE 2026-11 Congress mapa + 52-district participacion JSONs safely."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
     all_cpros_set = set(ALL_CPROS)
     with make_http_client(timeout=30.0, transport=transport) as client:
         mapa_json = _loads_strict_json(
@@ -2222,11 +2220,6 @@ def _fetch_rtve_2026_bundle(
         missing = sorted(all_cpros_set - set(part_by_cpro.keys()))
         raise SchemaValidationError(f"RTVE 2026-11 participacion missing districts: {missing}")
 
-    atomic_write_text(cache_dir / "2026-mapa.json", json.dumps(mapa_json, ensure_ascii=False))
-    atomic_write_text(
-        cache_dir / "2026-participacion-all.json",
-        json.dumps(part_by_cpro, ensure_ascii=False),
-    )
     return mapa_json, part_by_cpro
 
 
@@ -2244,6 +2237,7 @@ def build_congress_2026_from_rtve(
     cache_dir = (raw_cache_dir or get_raw_cache_dir()) / "rtve_2026"
     mapa_path = cache_dir / "2026-mapa.json"
     part_bundle_path = cache_dir / "2026-participacion-all.json"
+    fetched_live = False
 
     if refresh or not mapa_path.is_file() or not part_bundle_path.is_file():
         if offline:
@@ -2252,7 +2246,8 @@ def build_congress_2026_from_rtve(
             raise FileNotFoundError(
                 f"Missing RTVE 2026-11 cache ({mapa_path}, {part_bundle_path}) in offline mode."
             )
-        mapa_json, part_by_cpro = _fetch_rtve_2026_bundle(cache_dir, transport=transport)
+        mapa_json, part_by_cpro = _fetch_rtve_2026_bundle(transport=transport)
+        fetched_live = True
     else:
         mapa_json = _loads_strict_json(mapa_path.read_text(encoding="utf-8"), str(mapa_path))
         part_by_cpro_raw = _loads_strict_json(
@@ -2335,6 +2330,11 @@ def build_congress_2026_from_rtve(
         raise SchemaValidationError(
             f"2026-11 RTVE LOREG verification found {seat_mismatches} seat discrepancies"
         )
+
+    if fetched_live:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(mapa_path, json.dumps(mapa_json, ensure_ascii=False))
+        atomic_write_text(part_bundle_path, json.dumps(part_by_cpro, ensure_ascii=False))
 
     if write_file:
         _write_congress_csv(results, snap_path)

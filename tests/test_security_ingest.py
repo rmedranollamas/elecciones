@@ -510,18 +510,44 @@ def test_sec007_lifecycle_aliases_fetch_all_scoping_and_cli_guards(
         assert res_blk.exit_code == 0, res_blk.output
         assert BLACKOUT_BANNER in res_blk.output
 
-    # Explicit --force-post-election overrides archival freeze cleanly
-    res_force = RUNNER.invoke(
-        app,
-        [
-            "fetch",
-            "--cycle",
-            "2026-11",
-            "--force-post-election",
-            "--now",
-            "2026-12-05T12:00:00+01:00",
-        ],
-    )
+    # Explicit --force-post-election overrides archival freeze cleanly (with mocked HTTP)
+    def _force_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host in {"resultados-elecciones.rtve.es", "brujula29n.com"}:
+            return httpx.Response(503, text="simulated outage")
+        raise AssertionError(f"Unexpected HTTP request: {req.url}")
+
+    def _mock_force_http_client(
+        timeout: float = 30.0,
+        *,
+        allowed_hosts: frozenset[str] | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> httpx.Client:
+        del transport
+        mock_transport = httpx.MockTransport(_force_handler)
+        if allowed_hosts is None:
+            return make_http_client(timeout=timeout, transport=mock_transport)
+        return make_http_client(
+            timeout=timeout, allowed_hosts=allowed_hosts, transport=mock_transport
+        )
+
+    with monkeypatch.context() as mp:
+        for mod in (
+            "elecciones.ingest.elections.make_http_client",
+            "elecciones.ingest.cross_check.make_http_client",
+            "elecciones.ingest.wikipedia.make_http_client",
+        ):
+            mp.setattr(mod, _mock_force_http_client)
+        res_force = RUNNER.invoke(
+            app,
+            [
+                "fetch",
+                "--cycle",
+                "2026-11",
+                "--force-post-election",
+                "--now",
+                "2026-12-05T12:00:00+01:00",
+            ],
+        )
     assert res_force.exit_code == 0, res_force.output
     assert "Data Ingestion Summary" in res_force.output
 
@@ -966,9 +992,7 @@ def test_sec017_http_client_port_allowlist_redirects_and_rtve_slug_guards(
         return httpx.Response(200, content=json.dumps(bad_mapa).encode())
 
     with pytest.raises(SchemaValidationError, match="Invalid RTVE nNormalizado"):
-        _fetch_rtve_2026_bundle(
-            tmp_path / "rtve_bad_norm", transport=httpx.MockTransport(_bad_norm_handler)
-        )
+        _fetch_rtve_2026_bundle(transport=httpx.MockTransport(_bad_norm_handler))
     assert all("admin" not in p for p in seen_paths)
 
     # RTVE fallback slug fan-out capped at <= 100
@@ -991,9 +1015,7 @@ def test_sec017_http_client_port_allowlist_redirects_and_rtve_slug_guards(
         return httpx.Response(404, content=b"missing")
 
     with pytest.raises(SchemaValidationError, match="missing districts"):
-        _fetch_rtve_2026_bundle(
-            tmp_path / "rtve_fanout", transport=httpx.MockTransport(_fanout_handler)
-        )
+        _fetch_rtve_2026_bundle(transport=httpx.MockTransport(_fanout_handler))
     assert part_requests <= 100
 
     # RTVE fallback stops immediately once all 52 ALL_CPROS are collected
@@ -1024,7 +1046,7 @@ def test_sec017_http_client_port_allowlist_redirects_and_rtve_slug_guards(
         return httpx.Response(404, content=b"missing")
 
     _mapa, parts = _fetch_rtve_2026_bundle(
-        tmp_path / "rtve_early_stop", transport=httpx.MockTransport(_early_stop_handler)
+        transport=httpx.MockTransport(_early_stop_handler)
     )
     assert len(parts) == 52
     assert early_stop_reqs == 52
@@ -1128,6 +1150,89 @@ def test_sec018_malformed_json_and_cis_nonfinite_validation(
     bad_cis.write_text("\n".join([src_lines[0], ",".join(row1_neg), *src_lines[2:]]) + "\n")
     with pytest.raises(SchemaValidationError, match="weighted_n"):
         load_cis_3584_provincial(bad_cis)
+
+
+def test_rtve_loreg_mismatch_does_not_poison_offline_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = tmp_path / "repo_rtve_poison"
+    shutil.copytree(get_metadata_dir(), repo_root / "data" / "metadata")
+    shutil.copytree(get_elections_dir(), repo_root / "data" / "elections")
+    shutil.copytree(get_polls_dir(), repo_root / "data" / "polls")
+    monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(repo_root))
+
+    zonas: list[dict[str, Any]] = []
+    part_by_slug: dict[str, dict[str, Any]] = {}
+    for cpro, name, *_rest in PROVINCE_SPECS:
+        is_cm = cpro in ("51", "52")
+        slug = f"p-{cpro}"
+        if cpro == "51":
+            partidos = [
+                {"siglas_n": "PP", "votos": 12_000, "escanos": 0},
+                {"siglas_n": "PSOE", "votos": 8_000, "escanos": 1},
+            ]
+        elif is_cm:
+            partidos = [
+                {"siglas_n": "PP", "votos": 12_000, "escanos": 1},
+                {"siglas_n": "PSOE", "votos": 8_000, "escanos": 0},
+            ]
+        else:
+            partidos = [
+                {"siglas_n": "PP", "votos": 50_000, "escanos": 2},
+                {"siglas_n": "PSOE", "votos": 30_000, "escanos": 1},
+            ]
+        zonas.append(
+            {
+                "id_autonomia": 12,
+                "id_provincia": int(cpro),
+                "nombre": name,
+                "nNormalizado": slug,
+                "escanos_total": 1 if is_cm else 3,
+                "partidos": partidos,
+            }
+        )
+        part_by_slug[slug] = {
+            "nombre": name,
+            "escrutado_absoluto": 50_000 if is_cm else 120_000,
+            "participacion_absoluto": 21_000 if is_cm else 82_000,
+            "nulos_absoluto": 500 if is_cm else 1_000,
+            "en_blanco_absoluto": 500 if is_cm else 1_000,
+        }
+
+    def _mismatch_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "resultados-elecciones.rtve.es":
+            if req.url.path.endswith("/2026-mapa.json"):
+                return httpx.Response(200, content=json.dumps({"mapa": {"zonas": zonas}}).encode())
+            for slug, payload in part_by_slug.items():
+                if req.url.path.endswith(
+                    f"/comunidad-de-madrid/{slug}/2026-participacion-comunidad-de-madrid-{slug}.json"
+                ):
+                    return httpx.Response(200, content=json.dumps(payload).encode())
+            return httpx.Response(404, content=b"missing")
+        if req.url.host == "brujula29n.com":
+            return httpx.Response(503, text="Brujula unavailable")
+        raise AssertionError(f"Unexpected HTTP request: {req.url}")
+
+    summary = fetch_all(
+        cycle="2026-11",
+        offline=False,
+        refresh_live=True,
+        now="2026-12-05T12:00:00+01:00",
+        transport=httpx.MockTransport(_mismatch_handler),
+    )
+    assert summary["elections"]["congress_2026-11"] == 52
+    assert "seat discrepancies" in summary["rtve_2026_warning"]
+
+    rtve_cache_dir = repo_root / "data" / "raw_cache" / "rtve_2026"
+    assert not (rtve_cache_dir / "2026-mapa.json").exists()
+    assert not (rtve_cache_dir / "2026-participacion-all.json").exists()
+
+    summary_off = fetch_all(
+        cycle="next",
+        offline=True,
+        now="2026-12-05T12:00:00+01:00",
+    )
+    assert summary_off["elections"]["congress_2026-11"] == 52
 
 
 # ---------------------------------------------------------------------------

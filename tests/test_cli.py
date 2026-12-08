@@ -255,6 +255,11 @@ def test_cli_forecast_cycle_autodetect_custom_paths_and_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     iso_root = _create_isolated_repo(tmp_path, copy_outputs=True)
+    for fname in ("national_tracker.csv", "regional_tracker.csv", "manual_polls_next.csv"):
+        tracker_csv = iso_root / "data" / "polls" / fname
+        if tracker_csv.is_file():
+            header = tracker_csv.read_text(encoding="utf-8").splitlines()[0]
+            tracker_csv.write_text(header + "\n", encoding="utf-8")
     monkeypatch.setenv("ELECCIONES_REPO_ROOT", str(iso_root))
     runner = CliRunner()
 
