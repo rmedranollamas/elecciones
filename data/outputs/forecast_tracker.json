@@ -1,6 +1,6 @@
 {
   "metadata": {
-    "generated_at": "2026-12-20T14:30:25+01:00",
+    "generated_at": "2026-12-20T23:32:13+01:00",
     "as_of_date": "2026-12-20",
     "election_date": "2026-12-20",
     "n_sims": 50000,
@@ -8,7 +8,7 @@
     "engine": "ensemble",
     "exclude_cis_headline": false,
     "blackout_active": false,
-    "simulation_runtime_ms": 1138.57,
+    "simulation_runtime_ms": 1255.83,
     "latest_poll": {
       "pollster": "EM-Analytics",
       "media": "Electomanía",
