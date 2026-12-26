@@ -1,6 +1,6 @@
 {
   "metadata": {
-    "generated_at": "2026-12-26T18:26:03+01:00",
+    "generated_at": "2026-12-26T23:50:58+01:00",
     "as_of_date": "2026-12-26",
     "election_date": "2026-12-26",
     "n_sims": 50000,
@@ -8,7 +8,7 @@
     "engine": "ensemble",
     "exclude_cis_headline": false,
     "blackout_active": false,
-    "simulation_runtime_ms": 1351.59,
+    "simulation_runtime_ms": 1336.38,
     "latest_poll": {
       "pollster": "Target Point",
       "media": "El Debate",
